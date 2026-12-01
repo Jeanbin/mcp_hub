@@ -25,7 +25,7 @@ fi
 
 echo "[update] Checking GitHub Releases for $GITHUB_REPO ..."
 
-if [ -f "$INSTALL_DIR/hub.py" ]; then
+if [ -f "$INSTALL_DIR/hub.py" ] && grep -q -- '--update' "$INSTALL_DIR/hub.py"; then
   ARGS=(--github-repo "$GITHUB_REPO" --update)
   if [ -n "$TARGET_TAG" ]; then
     ARGS+=(--target-version "$TARGET_TAG")
@@ -66,7 +66,8 @@ PY
   fi
   curl -fsSL "$DL_URL" -o "$TMP_DIR/release.tar.gz"
   tar -xzf "$TMP_DIR/release.tar.gz" -C "$TMP_DIR"
-  SRC_ROOT=$(find "$TMP_DIR" -maxdepth 2 -name hub.py -printf '%h\n' | head -n 1)
+  HUB_MATCH=$(find "$TMP_DIR" -maxdepth 2 -name hub.py | head -n 1 || true)
+  SRC_ROOT=$([ -n "$HUB_MATCH" ] && dirname "$HUB_MATCH" || true)
   if [ -z "$SRC_ROOT" ]; then
     echo "[update] hub.py not found in release archive." >&2
     exit 1
@@ -82,6 +83,7 @@ if [ -f "$ENV_FILE" ]; then
 fi
 PORT="${MCP_HUB_PORT:-8787}"
 if command -v curl >/dev/null 2>&1; then
+  sleep 1
   echo "[update] Health check:"
   curl -sS "http://127.0.0.1:${PORT}/health" || true
   echo ""

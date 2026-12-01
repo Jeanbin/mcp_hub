@@ -73,7 +73,8 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now "$SERVICE_NAME"
+  systemctl enable "$SERVICE_NAME"
+  systemctl restart "$SERVICE_NAME"
   sleep 1
   systemctl status "$SERVICE_NAME" --no-pager -l || true
 else
@@ -86,8 +87,11 @@ else
   sleep 1
 fi
 
+HEALTH_PORT=$(grep -E '^MCP_HUB_PORT=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)
+HEALTH_PORT="${HEALTH_PORT:-$PORT}"
+
 echo ""
 echo "=== Ops MCP Hub Ready ==="
 grep -E '^(MCP_HUB_PORT|MCP_HUB_TOKEN|MCP_HUB_PUBLIC_URL)=' "$ENV_FILE"
-curl -sS "http://127.0.0.1:${PORT}/health" || true
+curl -sS "http://127.0.0.1:${HEALTH_PORT}/health" || true
 echo ""
