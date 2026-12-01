@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Zero-dependency outbound remote agent (Python 3.7+ stdlib)."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import json
+import os
+import platform
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+_STOP_REQUESTED = False
+
+
+def _handle_signal(_signum, _frame):
+    global _STOP_REQUESTED
+    _STOP_REQUESTED = True
+
+
+def _http_json(
+    url: str,
+    method: str = "GET",
+    payload: dict | None = None,
+    token: str = "",
+    timeout: int = 35,
+    ssl_ctx: ssl.SSLContext | None = None,
+) -> tuple[int, dict | None, str]:
+    headers = {"Accept": "application/json"}
+    data: bytes | None = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            if not raw:
+                return resp.status, None, ""
+            try:
+                return resp.status, json.loads(raw), ""
+            except Exception:
+                return resp.status, None, raw
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        parsed = None
+        try:
+            parsed = json.loads(raw) if raw else None
+        except Exception:
+            parsed = None
+        return exc.code, parsed, raw
+    except Exception as exc:
+        return 0, None, str(exc)
+
+
+def _truncate_bytes(data: bytes, max_bytes: int) -> tuple[str, bool]:
+    if len(data) <= max_bytes:
+        return data.decode("utf-8", errors="replace"), False
+    return data[:max_bytes].decode("utf-8", errors="replace"), True
+
+
+def _exec_cmd(task: dict) -> dict:
+    cmd = str(task.get("cmd") or "")
+    timeout_s = max(1, min(120, int(task.get("timeout_seconds", 30))))
+    max_bytes = max(512, min(262144, int(task.get("max_bytes", 32768))))
+    cwd = str(task.get("cwd") or "").strip() or None
+
+    if cwd and not os.path.isdir(cwd):
+        return {"ok": False, "exit_code": 1, "error": f"cwd does not exist: {cwd}"}
+
+    shell_cmd = ["cmd", "/c", cmd] if os.name == "nt" else ["/bin/sh", "-c", cmd]
+    try:
+        proc = subprocess.run(
+            shell_cmd,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_s,
+        )
+        half = max(256, max_bytes // 2)
+        out_str, out_trunc = _truncate_bytes(proc.stdout or b"", max_bytes)
+        remaining = max(256, max_bytes - len(out_str.encode("utf-8", errors="replace")))
+        err_str, err_trunc = _truncate_bytes(proc.stderr or b"", min(half, remaining) if out_trunc else remaining)
+        return {
+            "ok": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "stdout": out_str,
+            "stderr": err_str,
+            "truncated": out_trunc or err_trunc,
+        }
+    except subprocess.TimeoutExpired as exc:
+        out_str, _ = _truncate_bytes(exc.stdout or b"", max_bytes // 2)
+        err_str, _ = _truncate_bytes(exc.stderr or b"", max_bytes // 2)
+        return {
+            "ok": False,
+            "exit_code": 124,
+            "stdout": out_str,
+            "stderr": err_str,
+            "truncated": True,
+            "error": f"command timed out after {timeout_s}s",
+        }
+    except Exception as exc:
+        return {"ok": False, "exit_code": 1, "error": str(exc)}
+
+
+def _read_file(task: dict) -> dict:
+    path = str(task.get("path") or "").strip()
+    if not path:
+        return {"ok": False, "error": "path is required"}
+    if not os.path.isfile(path):
+        return {"ok": False, "error": f"file not found: {path}"}
+
+    tail_lines = max(1, min(5000, int(task.get("tail_lines", 200))))
+    start_line = task.get("start_line")
+    end_line = task.get("end_line")
+    grep_text = str(task.get("grep") or "")
+    max_bytes = max(512, min(262144, int(task.get("max_bytes", 65536))))
+
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+    total_lines = len(lines)
+    if start_line is not None or end_line is not None:
+        s_idx = max(1, int(start_line or 1)) - 1
+        e_idx = int(end_line) if end_line is not None else total_lines
+        selected = lines[s_idx:e_idx]
+        if grep_text:
+            selected = [ln for ln in selected if grep_text in ln]
+    else:
+        filtered = [ln for ln in lines if grep_text in ln] if grep_text else lines
+        selected = filtered[-tail_lines:]
+
+    joined = "".join(selected)
+    raw_bytes = joined.encode("utf-8", errors="replace")
+    truncated = len(raw_bytes) > max_bytes
+    if truncated:
+        content = raw_bytes[-max_bytes:].decode("utf-8", errors="replace")
+    else:
+        content = joined
+
+    return {
+        "ok": True,
+        "path": path,
+        "total_lines": total_lines,
+        "returned_lines": len(selected),
+        "truncated": truncated,
+        "content": content,
+    }
+
+
+def _upload_file(task: dict) -> dict:
+    remote_path = str(task.get("remote_path") or "").strip()
+    if not remote_path:
+        return {"ok": False, "error": "remote_path is required"}
+
+    content = str(task.get("content") or "")
+    is_b64 = bool(task.get("is_base64", False))
+    chmod_str = str(task.get("chmod") or "").strip()
+
+    try:
+        parent = os.path.dirname(os.path.abspath(remote_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if is_b64:
+            raw = base64.b64decode(content.encode("ascii"))
+        else:
+            raw = content.encode("utf-8")
+        with open(remote_path, "wb") as fh:
+            fh.write(raw)
+        if chmod_str and os.name != "nt":
+            os.chmod(remote_path, int(chmod_str, 8))
+        return {
+            "ok": True,
+            "remote_path": remote_path,
+            "bytes_written": len(raw),
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _cleanup_workdir(workdir: str) -> None:
+    if not workdir:
+        return
+    try:
+        abs_dir = os.path.abspath(workdir)
+        if os.path.isdir(abs_dir) and os.path.basename(abs_dir).startswith("ops-agent-"):
+            shutil.rmtree(abs_dir, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Ops MCP Hub outbound Python agent")
+    parser.add_argument("--hub", required=True)
+    parser.add_argument("--code", required=True)
+    parser.add_argument("--name", default="")
+    parser.add_argument("--idle", type=int, default=30)
+    parser.add_argument("--workdir", default="")
+    parser.add_argument("--insecure", action="store_true")
+    args = parser.parse_args(argv)
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    hub = args.hub.rstrip("/")
+    ssl_ctx = None
+    if args.insecure:
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.check_hostname = False
+        ssl_ctx.verify_mode = ssl.CERT_NONE
+
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = os.environ.get("USER", os.environ.get("USERNAME", "unknown"))
+
+    reg_payload = {
+        "code": args.code,
+        "hostname": socket.gethostname(),
+        "name": args.name,
+        "os": f"{platform.system()} {platform.release()}",
+        "arch": platform.machine(),
+        "runtime": f"python-{platform.python_version()}",
+        "cwd": os.getcwd(),
+        "user": user,
+        "idle_minutes": args.idle,
+    }
+
+    status, resp, raw_err = _http_json(
+        f"{hub}/api/agent/register?proto=json",
+        method="POST",
+        payload=reg_payload,
+        timeout=15,
+        ssl_ctx=ssl_ctx,
+    )
+    if status != 200 or not resp or not resp.get("ok"):
+        err_msg = (resp or {}).get("error") if isinstance(resp, dict) else raw_err
+        print(f"REGISTER_FAILED status={status} error={err_msg}", file=sys.stderr, flush=True)
+        _cleanup_workdir(args.workdir)
+        return 1
+
+    agent_id = resp["agent_id"]
+    agent_token = resp["agent_token"]
+    target_name = resp["target_name"]
+    idle_seconds = max(60, int(resp.get("idle_minutes", args.idle)) * 60)
+
+    print(f"REGISTERED target={target_name} id={agent_id} runtime={reg_payload['runtime']}", flush=True)
+
+    last_task_at = time.monotonic()
+    consecutive_errors = 0
+
+    try:
+        while not _STOP_REQUESTED:
+            if (time.monotonic() - last_task_at) >= idle_seconds:
+                print(f"IDLE_TIMEOUT exiting after {idle_seconds}s", flush=True)
+                break
+
+            poll_status, poll_data, _ = _http_json(
+                f"{hub}/api/agent/poll?id={agent_id}&wait=25&proto=json",
+                method="GET",
+                token=agent_token,
+                timeout=35,
+                ssl_ctx=ssl_ctx,
+            )
+
+            if poll_status == 204:
+                consecutive_errors = 0
+                continue
+            if poll_status in (401, 410):
+                print(f"DISCONNECTED status={poll_status}", flush=True)
+                break
+            if poll_status != 200 or not isinstance(poll_data, dict):
+                consecutive_errors += 1
+                if consecutive_errors >= 12:
+                    print("TOO_MANY_POLL_ERRORS exiting", file=sys.stderr, flush=True)
+                    break
+                time.sleep(min(10, consecutive_errors * 2))
+                continue
+
+            consecutive_errors = 0
+            task = poll_data.get("task")
+            if not isinstance(task, dict):
+                continue
+
+            last_task_at = time.monotonic()
+            task_id = str(task.get("task_id") or "")
+            action = str(task.get("action") or "")
+
+            if action == "shutdown":
+                _http_json(
+                    f"{hub}/api/agent/result?proto=json",
+                    method="POST",
+                    payload={"agent_id": agent_id, "task_id": task_id, "result": {"ok": True, "stopping": True}},
+                    token=agent_token,
+                    timeout=10,
+                    ssl_ctx=ssl_ctx,
+                )
+                print("SHUTDOWN_BY_HUB exiting", flush=True)
+                break
+            elif action == "exec_cmd":
+                result = _exec_cmd(task)
+            elif action == "read_file":
+                result = _read_file(task)
+            elif action == "upload_file":
+                result = _upload_file(task)
+            else:
+                result = {"ok": False, "error": f"unsupported action: {action}"}
+
+            _http_json(
+                f"{hub}/api/agent/result?proto=json",
+                method="POST",
+                payload={"agent_id": agent_id, "task_id": task_id, "result": result},
+                token=agent_token,
+                timeout=20,
+                ssl_ctx=ssl_ctx,
+            )
+    finally:
+        _cleanup_workdir(args.workdir)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

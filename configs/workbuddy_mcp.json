@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "ops-hub-streamable": {
+      "type": "streamable-http",
+      "url": "https://你的域名或IP/mcp",
+      "headers": {
+        "Authorization": "Bearer 你的MCP_HUB_TOKEN"
+      }
+    },
+    "ops-hub-sse": {
+      "type": "sse",
+      "url": "https://你的域名或IP/sse?token=你的MCP_HUB_TOKEN"
+    },
+    "ops-hub-stdio": {
+      "type": "stdio",
+      "command": "python",
+      "args": [
+        "D:/tools/mcp_hub/mcp_stdio_bridge.py",
+        "--url",
+        "https://你的域名或IP/mcp",
+        "--token",
+        "你的MCP_HUB_TOKEN"
+      ]
+    }
+  }
+}

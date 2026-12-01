@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "ops-hub-http": {
+      "serverUrl": "https://你的域名或IP/mcp",
+      "headers": {
+        "Authorization": "Bearer 你的MCP_HUB_TOKEN"
+      }
+    },
+    "ops-hub-stdio": {
+      "command": "python",
+      "args": [
+        "D:/tools/mcp_hub/mcp_stdio_bridge.py",
+        "--url",
+        "https://你的域名或IP/mcp",
+        "--token",
+        "你的MCP_HUB_TOKEN"
+      ]
+    }
+  }
+}

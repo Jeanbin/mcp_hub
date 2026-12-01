@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.update_backup/
+*.zip
+*.tar.gz
+*.tgz
+.env
+*.log
+.DS_Store
+Thumbs.db

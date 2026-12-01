@@ -1,0 +1,2406 @@
+#!/usr/bin/env python3
+"""Ops MCP Hub: Zero-dependency HTTP/MCP hub for ephemeral TKE containers and Linux servers."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hmac
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import py_compile
+import queue
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from typing import Any
+import urllib.error
+from urllib.parse import parse_qs, urlparse
+import urllib.request
+import zipfile
+
+
+PROTOCOL_VERSION_STREAMABLE = "2025-03-26"
+PROTOCOL_VERSION_SSE = "2024-11-05"
+SERVER_NAME = "ops-mcp-hub"
+SERVER_VERSION = "0.2.0"
+
+DEFAULT_GITHUB_REPO = "Jeanbin/mcp_hub"
+GITHUB_API_BASE = "https://api.github.com"
+REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+MAX_RELEASE_ARCHIVE_BYTES = 50 * 1024 * 1024
+
+UPDATE_FILES = [
+    "hub.py",
+    "mcp_stdio_bridge.py",
+    "web/index.html",
+    "agents/join.sh",
+    "agents/agent.py",
+    "agents/agent.mjs",
+    "agents/agent.sh",
+    "deploy/deploy_server.sh",
+    "deploy/update_server.sh",
+    "deploy/Caddyfile.example",
+    "deploy/nginx.conf.example",
+    "deploy/Dockerfile",
+]
+EXECUTABLE_FILES = {
+    "hub.py",
+    "mcp_stdio_bridge.py",
+    "agents/join.sh",
+    "agents/agent.py",
+    "agents/agent.mjs",
+    "agents/agent.sh",
+    "deploy/deploy_server.sh",
+    "deploy/update_server.sh",
+}
+
+BASE_DIR = Path(__file__).resolve().parent
+AGENTS_DIR = BASE_DIR / "agents"
+WEB_DIR = BASE_DIR / "web"
+ALLOWED_DOWNLOADS = {
+    "agent.py": "text/x-python; charset=utf-8",
+    "agent.mjs": "application/javascript; charset=utf-8",
+    "agent.sh": "text/x-shellscript; charset=utf-8",
+}
+
+K8S_DEPLOY_RE = re.compile(r"^(.+)-(?:[a-f0-9]{7,10}|[a-z0-9]{8,10})-[a-z0-9]{5}$")
+SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+DANGEROUS_CMD_PATTERNS = [
+    (re.compile(r"(?:^|\s|;|&&|\|\|)rm\s+-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)\s+/(?:\s|$|\*)"), "refusing destructive 'rm -rf /' command"),
+    (re.compile(r"(?:^|\s|;|&&|\|\|)mkfs(?:\.[a-z0-9]+)?\s+"), "refusing filesystem format command (mkfs)"),
+    (re.compile(r"(?:^|\s|;|&&|\|\|)dd\s+if="), "refusing raw disk/stream overwrite command (dd if=)"),
+    (re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;?\s*:"), "refusing fork bomb pattern"),
+    (re.compile(r"(?:^|\s|;|&&|\|\|)(?:shutdown|reboot|halt|poweroff)(?:\s|$)"), "refusing host power/reboot command"),
+    (re.compile(r"(?:^|\s|;|&&|\|\|)init\s+[06](?:\s|$)"), "refusing init 0/6 command"),
+]
+
+
+def normalize_target_name(hostname: str, explicit_name: str = "") -> str:
+    """Normalize explicit name or K8s Pod hostname into a stable logical target name."""
+    raw = (explicit_name or "").strip()
+    if raw:
+        cleaned = SAFE_NAME_RE.sub("-", raw).strip("-.")
+        return cleaned or "target"
+
+    host = (hostname or "").strip()
+    if not host:
+        return "target"
+
+    m = K8S_DEPLOY_RE.match(host)
+    if m:
+        base = m.group(1)
+        cleaned = SAFE_NAME_RE.sub("-", base).strip("-.")
+        return cleaned or host
+
+    cleaned = SAFE_NAME_RE.sub("-", host).strip("-.")
+    return cleaned or "target"
+
+
+def validate_command(cmd: str) -> str | None:
+    """Return an error reason if command matches high-risk denylist patterns."""
+    if not cmd or not cmd.strip():
+        return "command must not be empty"
+    for pattern, reason in DANGEROUS_CMD_PATTERNS:
+        if pattern.search(cmd):
+            return reason
+    return None
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    val = os.environ.get(name, "").strip().lower()
+    if not val:
+        return default
+    return val in ("1", "true", "yes", "on")
+
+
+def _b64_encode(text: str) -> str:
+    return base64.b64encode(text.encode("utf-8", errors="replace")).decode("ascii")
+
+
+def _b64_decode(data: str) -> str:
+    if not data:
+        return ""
+    return base64.b64decode(data.encode("ascii")).decode("utf-8", errors="replace")
+
+
+def _parse_line_kv(body: bytes) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for raw_line in body.decode("utf-8", errors="replace").splitlines():
+        if "=" not in raw_line:
+            continue
+        key, val = raw_line.split("=", 1)
+        result[key.strip()] = val.strip()
+    return result
+
+
+def parse_version(version_str: str) -> tuple[int, ...]:
+    cleaned = (version_str or "").strip().lstrip("vV")
+    if not cleaned:
+        return (0,)
+    parts: list[int] = []
+    for seg in cleaned.split("."):
+        m = re.match(r"^(\d+)", seg.strip())
+        if not m:
+            break
+        parts.append(int(m.group(1)))
+    return tuple(parts) if parts else (0,)
+
+
+def is_newer_version(latest: str, current: str) -> bool:
+    latest_t = parse_version(latest)
+    current_t = parse_version(current)
+    max_len = max(len(latest_t), len(current_t))
+    latest_padded = latest_t + (0,) * (max_len - len(latest_t))
+    current_padded = current_t + (0,) * (max_len - len(current_t))
+    return latest_padded > current_padded
+
+
+def _github_headers(github_token: str = "") -> dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}",
+    }
+    tok = (github_token or os.environ.get("MCP_HUB_GITHUB_TOKEN", "")).strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    return headers
+
+
+def _github_get_json(url: str, headers: dict[str, str], timeout: int = 15) -> Any:
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        raw_err = exc.read().decode("utf-8", errors="replace")
+        msg = f"GitHub API HTTP {exc.code}"
+        try:
+            err_obj = json.loads(raw_err)
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                msg = f"{msg}: {err_obj['message']}"
+        except Exception:
+            if raw_err:
+                msg = f"{msg}: {raw_err[:200]}"
+        raise RuntimeError(msg) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"GitHub API request failed: {exc.reason}") from exc
+
+
+def _select_release_download_url(release_obj: dict[str, Any]) -> tuple[str, str]:
+    assets = release_obj.get("assets") or []
+    if isinstance(assets, list):
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "")
+            dl_url = str(asset.get("browser_download_url") or "")
+            if dl_url and name.lower().endswith((".tar.gz", ".tgz")):
+                return dl_url, name
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "")
+            dl_url = str(asset.get("browser_download_url") or "")
+            if dl_url and name.lower().endswith(".zip"):
+                return dl_url, name
+
+    tar_url = str(release_obj.get("tarball_url") or "")
+    if tar_url:
+        return tar_url, f"{release_obj.get('tag_name') or 'source'}.tar.gz"
+    zip_url = str(release_obj.get("zipball_url") or "")
+    if zip_url:
+        return zip_url, f"{release_obj.get('tag_name') or 'source'}.zip"
+    return "", ""
+
+
+def fetch_release_info(
+    repo: str,
+    tag: str = "",
+    github_token: str = "",
+    api_base: str = "",
+    include_releases: bool = False,
+    timeout: int = 15,
+) -> dict[str, Any]:
+    repo_clean = (repo or DEFAULT_GITHUB_REPO).strip()
+    if not REPO_NAME_RE.match(repo_clean):
+        raise ValueError(f"invalid GitHub repo format: '{repo_clean}' (expected owner/repo)")
+
+    base = (api_base or os.environ.get("MCP_HUB_GITHUB_API_BASE", "") or GITHUB_API_BASE).strip().rstrip("/")
+    headers = _github_headers(github_token)
+    tag_clean = (tag or "").strip()
+    if tag_clean:
+        release_url = f"{base}/repos/{repo_clean}/releases/tags/{tag_clean}"
+    else:
+        release_url = f"{base}/repos/{repo_clean}/releases/latest"
+
+    rel = _github_get_json(release_url, headers, timeout=timeout)
+    if not isinstance(rel, dict) or not rel.get("tag_name"):
+        raise RuntimeError("unexpected release response from GitHub API")
+
+    tag_name = str(rel.get("tag_name") or "")
+    latest_version = tag_name.lstrip("vV")
+    download_url, asset_name = _select_release_download_url(rel)
+    if not download_url:
+        raise RuntimeError(f"release '{tag_name}' has no downloadable archive")
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "repo": repo_clean,
+        "current_version": SERVER_VERSION,
+        "tag_name": tag_name,
+        "latest_version": latest_version,
+        "name": str(rel.get("name") or tag_name),
+        "release_notes": str(rel.get("body") or ""),
+        "html_url": str(rel.get("html_url") or f"https://github.com/{repo_clean}/releases/tag/{tag_name}"),
+        "published_at": str(rel.get("published_at") or ""),
+        "prerelease": bool(rel.get("prerelease", False)),
+        "download_url": download_url,
+        "asset_name": asset_name,
+        "has_update": is_newer_version(latest_version, SERVER_VERSION),
+    }
+
+    if include_releases:
+        releases_list: list[dict[str, Any]] = []
+        try:
+            raw_list = _github_get_json(f"{base}/repos/{repo_clean}/releases?per_page=10", headers, timeout=timeout)
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    if not isinstance(item, dict) or item.get("draft"):
+                        continue
+                    t = str(item.get("tag_name") or "")
+                    if not t:
+                        continue
+                    releases_list.append({
+                        "tag_name": t,
+                        "version": t.lstrip("vV"),
+                        "name": str(item.get("name") or t),
+                        "published_at": str(item.get("published_at") or ""),
+                        "html_url": str(item.get("html_url") or ""),
+                        "prerelease": bool(item.get("prerelease", False)),
+                    })
+        except Exception:
+            pass
+        result["releases"] = releases_list
+
+    return result
+
+
+def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> Path:
+    dest_resolved = dest_dir.resolve()
+
+    def _validate_target(rel_name: str) -> Path:
+        norm = rel_name.replace("\\", "/").lstrip("/")
+        if not norm or norm == ".":
+            return dest_resolved
+        target = (dest_resolved / norm).resolve()
+        if target != dest_resolved and dest_resolved not in target.parents:
+            raise ValueError(f"unsafe archive entry path: {rel_name}")
+        return target
+
+    if tarfile.is_tarfile(archive_path):
+        with tarfile.open(archive_path, "r:*") as tf:
+            for member in tf.getmembers():
+                if member.issym() or member.islnk():
+                    raise ValueError(f"refusing symlink/hardlink in archive: {member.name}")
+                if member.isdev() or member.isfifo() or member.ischr() or member.isblk():
+                    raise ValueError(f"refusing special device entry in archive: {member.name}")
+                target = _validate_target(member.name)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif member.isfile():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    src_f = tf.extractfile(member)
+                    if src_f is None:
+                        continue
+                    with src_f, open(target, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+    elif zipfile.is_zipfile(archive_path):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                    raise ValueError(f"refusing symlink in zip archive: {info.filename}")
+                target = _validate_target(info.filename)
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src_f, open(target, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+    else:
+        raise ValueError("unsupported release archive format (expected .tar.gz or .zip)")
+
+    if (dest_resolved / "hub.py").is_file():
+        return dest_resolved
+    for child in dest_resolved.iterdir():
+        if child.is_dir() and (child / "hub.py").is_file():
+            return child
+    raise ValueError("extracted archive does not contain hub.py")
+
+
+def apply_release_update(
+    repo: str,
+    tag: str = "",
+    target_dir: Path | None = None,
+    github_token: str = "",
+    api_base: str = "",
+    force: bool = False,
+    timeout: int = 60,
+) -> dict[str, Any]:
+    info = fetch_release_info(
+        repo=repo,
+        tag=tag,
+        github_token=github_token,
+        api_base=api_base,
+        include_releases=False,
+        timeout=min(timeout, 20),
+    )
+    tag_clean = (tag or "").strip()
+    if not tag_clean and not force and not info["has_update"]:
+        return {
+            "ok": True,
+            "updated": False,
+            "already_latest": True,
+            "current_version": SERVER_VERSION,
+            "latest_version": info["latest_version"],
+            "tag_name": info["tag_name"],
+            "html_url": info["html_url"],
+            "message": f"already on latest version ({SERVER_VERSION})",
+        }
+
+    dl_url = info["download_url"]
+    if not dl_url.startswith(("http://", "https://")):
+        raise ValueError(f"unsupported download URL scheme: {dl_url}")
+
+    dest = (target_dir or BASE_DIR).resolve()
+    headers = _github_headers(github_token)
+    headers["Accept"] = "application/octet-stream, */*"
+
+    with tempfile.TemporaryDirectory(prefix="ops_hub_upd_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        archive_name = info.get("asset_name") or "release.tar.gz"
+        archive_path = tmp_dir / archive_name
+
+        req = urllib.request.Request(dl_url, headers=headers, method="GET")
+        total_read = 0
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp, open(archive_path, "wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > MAX_RELEASE_ARCHIVE_BYTES:
+                        raise ValueError("release archive exceeds 50MB limit")
+                    out_f.write(chunk)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"failed to download release archive: HTTP {exc.code}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"failed to download release archive: {exc.reason}") from exc
+
+        extract_dir = tmp_dir / "extracted"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        pkg_root = _safe_extract_archive(archive_path, extract_dir)
+
+        hub_candidate = pkg_root / "hub.py"
+        if not hub_candidate.is_file() or not (pkg_root / "agents" / "join.sh").is_file():
+            raise ValueError("release archive is missing required files (hub.py or agents/join.sh)")
+        py_compile.compile(str(hub_candidate), doraise=True)
+
+        backup_dir = dest / ".update_backup"
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        backup_dir.mkdir(parents=True, exist_ok=True)
+
+        backed_up: list[str] = []
+        created_new: list[str] = []
+        updated_files: list[str] = []
+
+        for rel in UPDATE_FILES:
+            src = pkg_root / rel
+            if not src.is_file():
+                continue
+            dst = dest / rel
+            if dst.is_file():
+                bak = backup_dir / rel
+                bak.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dst, bak)
+                backed_up.append(rel)
+            else:
+                created_new.append(rel)
+
+        try:
+            for rel in UPDATE_FILES:
+                src = pkg_root / rel
+                if not src.is_file():
+                    continue
+                dst = dest / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if rel.endswith(".sh"):
+                    raw_text = src.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+                    dst.write_bytes(raw_text.encode("utf-8"))
+                else:
+                    shutil.copy2(src, dst)
+                if os.name != "nt" and rel in EXECUTABLE_FILES:
+                    os.chmod(dst, 0o755)
+                updated_files.append(rel)
+        except Exception:
+            for rel in backed_up:
+                bak = backup_dir / rel
+                dst = dest / rel
+                if bak.is_file():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(bak, dst)
+            for rel in created_new:
+                dst = dest / rel
+                if dst.is_file():
+                    dst.unlink(missing_ok=True)
+            raise
+
+    return {
+        "ok": True,
+        "updated": True,
+        "already_latest": False,
+        "previous_version": SERVER_VERSION,
+        "updated_version": info["latest_version"],
+        "tag_name": info["tag_name"],
+        "updated_files": updated_files,
+        "html_url": info["html_url"],
+        "release_notes": info["release_notes"],
+    }
+
+
+class AgentRecord:
+    """In-memory state for a connected remote target agent."""
+
+    def __init__(
+        self,
+        agent_id: str,
+        name: str,
+        agent_token: str,
+        hostname: str,
+        os_info: str,
+        arch: str,
+        runtime: str,
+        cwd: str,
+        user: str,
+        remote_ip: str,
+        idle_minutes: int,
+    ) -> None:
+        self.agent_id = agent_id
+        self.name = name
+        self.agent_token = agent_token
+        self.hostname = hostname
+        self.os_info = os_info
+        self.arch = arch
+        self.runtime = runtime
+        self.cwd = cwd
+        self.user = user
+        self.remote_ip = remote_ip
+        self.idle_minutes = idle_minutes
+        now = time.time()
+        self.registered_at = now
+        self.last_poll_at = now
+        self.last_task_at = now
+        self.disconnected = False
+        self.task_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self.pending_tasks: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+
+    def is_online(self, offline_after: int) -> bool:
+        if self.disconnected:
+            return False
+        return (time.time() - self.last_poll_at) <= offline_after
+
+    def to_summary(self, offline_after: int) -> dict[str, Any]:
+        online = self.is_online(offline_after)
+        now = time.time()
+        return {
+            "name": self.name,
+            "agent_id": self.agent_id,
+            "status": "online" if online else "offline",
+            "hostname": self.hostname,
+            "os": self.os_info,
+            "arch": self.arch,
+            "runtime": self.runtime,
+            "user": self.user,
+            "cwd": self.cwd,
+            "remote_ip": self.remote_ip,
+            "idle_minutes": self.idle_minutes,
+            "registered_seconds_ago": int(max(0, now - self.registered_at)),
+            "last_seen_seconds_ago": int(max(0, now - self.last_poll_at)),
+        }
+
+
+class HubState:
+    """Thread-safe coordinator for join codes, agents, tasks, and MCP sessions."""
+
+    def __init__(
+        self,
+        token: str,
+        public_url: str = "",
+        readonly: bool = False,
+        static_join_key: str = "",
+        offline_after: int = 45,
+        github_repo: str = DEFAULT_GITHUB_REPO,
+        github_token: str = "",
+        github_api_base: str = "",
+        install_dir: Path | None = None,
+    ) -> None:
+        self.token = token
+        self.public_url = public_url.rstrip("/")
+        self.readonly = readonly
+        self.static_join_key = static_join_key.strip()
+        self.offline_after = offline_after
+        self.github_repo = (github_repo or DEFAULT_GITHUB_REPO).strip()
+        self.github_token = (github_token or "").strip()
+        self.github_api_base = (github_api_base or "").strip()
+        self.install_dir = (install_dir or BASE_DIR).resolve()
+        self.lock = threading.RLock()
+        self.update_lock = threading.Lock()
+        self.started_at = time.time()
+        self.join_codes: dict[str, dict[str, Any]] = {}
+        self.agents: dict[str, AgentRecord] = {}
+        self.mcp_sessions: dict[str, dict[str, Any]] = {}
+        self.sse_sessions: dict[str, queue.Queue[tuple[str, str]]] = {}
+
+    @staticmethod
+    def _join_code_status(meta: dict[str, Any], now: float | None = None) -> str:
+        ts = time.time() if now is None else now
+        if meta.get("revoked"):
+            return "revoked"
+        if meta["uses"] >= meta["max_uses"]:
+            return "used"
+        if meta["expires_at"] <= ts:
+            return "expired"
+        return "active"
+
+    def cleanup_expired_codes(self) -> None:
+        now = time.time()
+        inactive: list[tuple[str, float]] = []
+        to_delete: list[str] = []
+        for code, meta in self.join_codes.items():
+            status = self._join_code_status(meta, now)
+            if status == "active":
+                continue
+            if meta["created_at"] < now - 86400:
+                to_delete.append(code)
+            else:
+                inactive.append((code, meta["created_at"]))
+
+        for code in to_delete:
+            del self.join_codes[code]
+
+        if len(inactive) > 200:
+            inactive.sort(key=lambda item: item[1])
+            for code, _ in inactive[: len(inactive) - 200]:
+                self.join_codes.pop(code, None)
+
+    def create_join_code(
+        self,
+        name_override: str = "",
+        ttl_minutes: int = 10,
+        idle_minutes: int = 30,
+        max_uses: int = 1,
+    ) -> dict[str, Any]:
+        ttl_minutes = max(1, min(1440, int(ttl_minutes)))
+        idle_minutes = max(1, min(1440, int(idle_minutes)))
+        max_uses = max(1, min(100, int(max_uses)))
+        code = f"{secrets.randbelow(900000) + 100000}"
+        now = time.time()
+        expires_at = now + ttl_minutes * 60
+        with self.lock:
+            self.cleanup_expired_codes()
+            while code in self.join_codes:
+                code = f"{secrets.randbelow(900000) + 100000}"
+            self.join_codes[code] = {
+                "code": code,
+                "created_at": now,
+                "expires_at": expires_at,
+                "ttl_minutes": ttl_minutes,
+                "max_uses": max_uses,
+                "uses": 0,
+                "name_override": name_override.strip(),
+                "idle_minutes": idle_minutes,
+                "revoked": False,
+                "revoked_at": None,
+                "renew_count": 0,
+                "last_renewed_at": None,
+                "registered_targets": [],
+            }
+        return {
+            "code": code,
+            "ttl_minutes": ttl_minutes,
+            "idle_minutes": idle_minutes,
+            "max_uses": max_uses,
+            "name_override": name_override.strip(),
+            "expires_at": expires_at,
+        }
+
+    def register_agent(
+        self,
+        code: str,
+        hostname: str,
+        explicit_name: str,
+        os_info: str,
+        arch: str,
+        runtime: str,
+        cwd: str,
+        user: str,
+        remote_ip: str,
+        idle_minutes: int | None = None,
+    ) -> tuple[AgentRecord | None, str | None]:
+        code = (code or "").strip()
+        if not code:
+            return None, "missing join code"
+
+        with self.lock:
+            self.cleanup_expired_codes()
+            now = time.time()
+            code_meta = self.join_codes.get(code)
+            if code_meta is not None:
+                status = self._join_code_status(code_meta, now)
+                if status == "revoked":
+                    return None, "join code has been revoked"
+                if status == "used":
+                    return None, "join code already used"
+                if status == "expired":
+                    return None, "invalid or expired join code"
+                code_meta["uses"] += 1
+                code_name_override = code_meta.get("name_override", "")
+                effective_idle = idle_minutes or code_meta.get("idle_minutes", 30)
+            elif self.static_join_key and hmac.compare_digest(code, self.static_join_key):
+                code_name_override = ""
+                effective_idle = idle_minutes or 30
+            else:
+                return None, "invalid or expired join code"
+
+            base_name = normalize_target_name(hostname, explicit_name or code_name_override)
+            assigned_name = self._assign_target_name_locked(base_name)
+            agent_id = f"agt_{secrets.token_hex(6)}"
+            agent_token = secrets.token_hex(24)
+            rec = AgentRecord(
+                agent_id=agent_id,
+                name=assigned_name,
+                agent_token=agent_token,
+                hostname=hostname or "unknown",
+                os_info=os_info or "unknown",
+                arch=arch or "unknown",
+                runtime=runtime or "unknown",
+                cwd=cwd or "/",
+                user=user or "unknown",
+                remote_ip=remote_ip,
+                idle_minutes=max(1, min(1440, int(effective_idle))),
+            )
+            self.agents[agent_id] = rec
+            if code_meta is not None:
+                code_meta["registered_targets"].append({
+                    "agent_id": rec.agent_id,
+                    "name": rec.name,
+                    "hostname": rec.hostname,
+                    "remote_ip": rec.remote_ip,
+                    "registered_at": rec.registered_at,
+                })
+            return rec, None
+
+    def _assign_target_name_locked(self, base_name: str) -> str:
+        # Remove offline agents sharing the base_name so a rebuilt pod takes over cleanly.
+        offline_same = [
+            aid
+            for aid, ag in self.agents.items()
+            if ag.name == base_name and not ag.is_online(self.offline_after)
+        ]
+        for aid in offline_same:
+            del self.agents[aid]
+
+        live_names = {
+            ag.name for ag in self.agents.values() if ag.is_online(self.offline_after)
+        }
+        if base_name not in live_names:
+            return base_name
+
+        idx = 2
+        while f"{base_name}-{idx}" in live_names:
+            idx += 1
+        return f"{base_name}-{idx}"
+
+    def authenticate_agent(self, agent_id: str, bearer_token: str) -> AgentRecord | None:
+        if not agent_id or not bearer_token:
+            return None
+        with self.lock:
+            ag = self.agents.get(agent_id)
+            if ag is None or ag.disconnected:
+                return None
+            if not hmac.compare_digest(ag.agent_token, bearer_token):
+                return None
+            return ag
+
+    def resolve_target(self, target: str) -> tuple[AgentRecord | None, str | None]:
+        key = (target or "").strip()
+        if not key:
+            return None, "target is required"
+        with self.lock:
+            if key in self.agents:
+                ag = self.agents[key]
+                if not ag.is_online(self.offline_after):
+                    return None, f"target '{ag.name}' ({ag.agent_id}) is offline"
+                return ag, None
+
+            online_matches = [
+                ag for ag in self.agents.values()
+                if ag.name == key and ag.is_online(self.offline_after)
+            ]
+            if online_matches:
+                online_matches.sort(key=lambda a: a.registered_at, reverse=True)
+                return online_matches[0], None
+
+            any_matches = [ag for ag in self.agents.values() if ag.name == key]
+            if any_matches:
+                return None, f"target '{key}' is offline"
+
+            online_names = sorted(
+                ag.name for ag in self.agents.values() if ag.is_online(self.offline_after)
+            )
+            hint = f" Online targets: {', '.join(online_names)}" if online_names else " No targets are currently online."
+            return None, f"target '{key}' not found.{hint}"
+
+    def list_targets(self, include_offline: bool = False) -> list[dict[str, Any]]:
+        with self.lock:
+            items = []
+            for ag in self.agents.values():
+                if include_offline or ag.is_online(self.offline_after):
+                    items.append(ag.to_summary(self.offline_after))
+            items.sort(key=lambda x: (0 if x["status"] == "online" else 1, x["name"]))
+            return items
+
+    def dispatch_task(
+        self,
+        agent: AgentRecord,
+        action: str,
+        payload: dict[str, Any],
+        wait_timeout: float = 35.0,
+    ) -> dict[str, Any]:
+        task_id = f"tsk_{secrets.token_hex(6)}"
+        done_event = threading.Event()
+        result_holder: dict[str, Any] = {}
+        task = {"task_id": task_id, "action": action, **payload}
+
+        with self.lock:
+            if agent.disconnected or not agent.is_online(self.offline_after):
+                return {"ok": False, "error": f"target '{agent.name}' is offline"}
+            agent.pending_tasks[task_id] = (done_event, result_holder)
+            agent.last_task_at = time.time()
+            agent.task_queue.put(task)
+
+        finished = done_event.wait(timeout=wait_timeout)
+        with self.lock:
+            agent.pending_tasks.pop(task_id, None)
+
+        if not finished:
+            return {
+                "ok": False,
+                "error": f"timed out after {wait_timeout:.1f}s waiting for '{agent.name}'",
+            }
+        return result_holder
+
+    def submit_task_result(self, agent: AgentRecord, task_id: str, result: dict[str, Any]) -> bool:
+        with self.lock:
+            entry = agent.pending_tasks.get(task_id)
+            if entry is None:
+                return False
+            ev, holder = entry
+            holder.update(result)
+            ev.set()
+            return True
+
+    def disconnect_target(self, target: str) -> dict[str, Any]:
+        ag, err = self.resolve_target(target)
+        if err or ag is None:
+            return {"ok": False, "error": err or "target not found"}
+
+        res = self.dispatch_task(ag, "shutdown", {}, wait_timeout=8.0)
+        with self.lock:
+            ag.disconnected = True
+            for tid, (ev, holder) in list(ag.pending_tasks.items()):
+                holder.update({"ok": False, "error": "target disconnected"})
+                ev.set()
+            ag.pending_tasks.clear()
+        return {
+            "ok": True,
+            "target": ag.name,
+            "agent_id": ag.agent_id,
+            "agent_ack": res,
+        }
+
+    def list_join_codes(
+        self,
+        hub_url: str = "",
+        include_inactive: bool = True,
+        status_filter: str = "",
+    ) -> dict[str, Any]:
+        status_filter = (status_filter or "").strip().lower()
+        now = time.time()
+        summary = {"total": 0, "active": 0, "used": 0, "expired": 0, "revoked": 0}
+        items: list[dict[str, Any]] = []
+
+        with self.lock:
+            self.cleanup_expired_codes()
+            for code, meta in self.join_codes.items():
+                st = self._join_code_status(meta, now)
+                summary["total"] += 1
+                if st in summary:
+                    summary[st] += 1
+
+                if not include_inactive and st != "active":
+                    continue
+                if status_filter and st != status_filter:
+                    continue
+
+                rem_sec = int(max(0, meta["expires_at"] - now)) if st == "active" else 0
+                rem_uses = max(0, meta["max_uses"] - meta["uses"]) if st == "active" else 0
+                cmds = (
+                    _build_join_commands(
+                        hub_url,
+                        code,
+                        meta.get("name_override", ""),
+                        meta.get("idle_minutes", 30),
+                    )
+                    if (hub_url and st == "active")
+                    else None
+                )
+                items.append({
+                    "code": code,
+                    "status": st,
+                    "uses": meta["uses"],
+                    "max_uses": meta["max_uses"],
+                    "remaining_uses": rem_uses,
+                    "name_override": meta.get("name_override", ""),
+                    "ttl_minutes": meta.get("ttl_minutes", 10),
+                    "idle_minutes": meta.get("idle_minutes", 30),
+                    "created_at": meta["created_at"],
+                    "expires_at": meta["expires_at"],
+                    "remaining_seconds": rem_sec,
+                    "revoked_at": meta.get("revoked_at"),
+                    "renew_count": int(meta.get("renew_count", 0)),
+                    "last_renewed_at": meta.get("last_renewed_at"),
+                    "can_renew": st in ("active", "expired"),
+                    "registered_targets": list(meta.get("registered_targets", [])),
+                    "commands": cmds,
+                })
+
+        items.sort(key=lambda x: (0 if x["status"] == "active" else 1, -x["created_at"]))
+        return {"summary": summary, "count": len(items), "codes": items}
+
+    def renew_join_code(self, code: str, extend_minutes: int = 30) -> dict[str, Any]:
+        code = (code or "").strip()
+        if not code:
+            return {"ok": False, "error": "code is required"}
+        extend_minutes = max(1, min(1440, int(extend_minutes)))
+        now = time.time()
+        with self.lock:
+            self.cleanup_expired_codes()
+            meta = self.join_codes.get(code)
+            if meta is None:
+                return {"ok": False, "error": f"join code '{code}' not found"}
+            st = self._join_code_status(meta, now)
+            if st == "revoked":
+                return {"ok": False, "error": f"join code '{code}' has been revoked and cannot be renewed"}
+            if st == "used":
+                return {"ok": False, "error": f"join code '{code}' is already used and cannot be renewed"}
+
+            base_ts = max(float(meta["expires_at"]), now)
+            meta["expires_at"] = base_ts + extend_minutes * 60
+            meta["ttl_minutes"] = int(meta.get("ttl_minutes", 10)) + extend_minutes
+            meta["renew_count"] = int(meta.get("renew_count", 0)) + 1
+            meta["last_renewed_at"] = now
+            rem_sec = int(max(0, meta["expires_at"] - now))
+            return {
+                "ok": True,
+                "code": code,
+                "status": "active",
+                "previous_status": st,
+                "extended_minutes": extend_minutes,
+                "ttl_minutes": meta["ttl_minutes"],
+                "expires_at": meta["expires_at"],
+                "remaining_seconds": rem_sec,
+                "renew_count": meta["renew_count"],
+                "name_override": meta.get("name_override", ""),
+                "idle_minutes": meta.get("idle_minutes", 30),
+            }
+
+    def revoke_join_code(self, code: str) -> dict[str, Any]:
+        code = (code or "").strip()
+        if not code:
+            return {"ok": False, "error": "code is required"}
+        now = time.time()
+        with self.lock:
+            self.cleanup_expired_codes()
+            meta = self.join_codes.get(code)
+            if meta is None:
+                return {"ok": False, "error": f"join code '{code}' not found"}
+            st = self._join_code_status(meta, now)
+            if st != "active":
+                return {"ok": False, "error": f"join code '{code}' is already {st}"}
+            meta["revoked"] = True
+            meta["revoked_at"] = now
+            return {"ok": True, "code": code, "status": "revoked"}
+
+    def purge_inactive_codes(self) -> int:
+        now = time.time()
+        with self.lock:
+            to_delete = [
+                code
+                for code, meta in self.join_codes.items()
+                if self._join_code_status(meta, now) != "active"
+            ]
+            for code in to_delete:
+                del self.join_codes[code]
+            return len(to_delete)
+
+    def purge_offline_targets(self) -> int:
+        with self.lock:
+            to_delete = [
+                aid
+                for aid, ag in self.agents.items()
+                if not ag.is_online(self.offline_after)
+            ]
+            for aid in to_delete:
+                del self.agents[aid]
+            return len(to_delete)
+
+    def get_overview(self, hub_url: str) -> dict[str, Any]:
+        now = time.time()
+        with self.lock:
+            self.cleanup_expired_codes()
+            online_targets = sum(1 for ag in self.agents.values() if ag.is_online(self.offline_after))
+            total_targets = len(self.agents)
+            code_counts = {"total": 0, "active": 0, "used": 0, "expired": 0, "revoked": 0}
+            for meta in self.join_codes.values():
+                st = self._join_code_status(meta, now)
+                code_counts["total"] += 1
+                if st in code_counts:
+                    code_counts[st] += 1
+            return {
+                "server": SERVER_NAME,
+                "version": SERVER_VERSION,
+                "readonly": self.readonly,
+                "public_url": hub_url,
+                "github_repo": self.github_repo,
+                "offline_after": self.offline_after,
+                "uptime_seconds": int(max(0, now - self.started_at)),
+                "online_targets": online_targets,
+                "offline_targets": total_targets - online_targets,
+                "total_targets": total_targets,
+                "code_counts": code_counts,
+                "mcp_sessions": len(self.mcp_sessions),
+                "sse_sessions": len(self.sse_sessions),
+            }
+
+    def check_update(self, tag: str = "", include_releases: bool = False) -> dict[str, Any]:
+        try:
+            return fetch_release_info(
+                repo=self.github_repo,
+                tag=tag,
+                github_token=self.github_token,
+                api_base=self.github_api_base,
+                include_releases=include_releases,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "repo": self.github_repo,
+                "current_version": SERVER_VERSION,
+                "error": str(exc),
+            }
+
+    def apply_update(self, tag: str = "", force: bool = False) -> dict[str, Any]:
+        if not self.update_lock.acquire(blocking=False):
+            return {"ok": False, "error": "an update is already in progress"}
+        try:
+            return apply_release_update(
+                repo=self.github_repo,
+                tag=tag,
+                target_dir=self.install_dir,
+                github_token=self.github_token,
+                api_base=self.github_api_base,
+                force=force,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "repo": self.github_repo,
+                "current_version": SERVER_VERSION,
+                "error": str(exc),
+            }
+        finally:
+            self.update_lock.release()
+
+
+MCP_TOOLS = [
+    {
+        "name": "create_join_command",
+        "description": (
+            "Generate a short-lived join code and one-line wget/curl commands to run inside a "
+            "TKE container or Linux server so it connects to this Hub."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Optional logical target name override. If omitted, K8s Pod suffixes are stripped automatically.",
+                },
+                "ttl_minutes": {
+                    "type": "integer",
+                    "description": "Code validity window in minutes (default 10).",
+                    "default": 10,
+                },
+                "idle_minutes": {
+                    "type": "integer",
+                    "description": "Auto-exit idle timeout for the remote agent in minutes (default 30).",
+                    "default": 30,
+                },
+                "max_uses": {
+                    "type": "integer",
+                    "description": "How many containers may register with this code (default 1).",
+                    "default": 1,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_targets",
+        "description": "List connected TKE containers and Linux servers currently registered with the Hub.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_offline": {
+                    "type": "boolean",
+                    "description": "Whether to include recently disconnected/offline targets.",
+                    "default": False,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "exec_cmd",
+        "description": "Execute a shell command on a connected target container or server.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Logical target name or agent_id."},
+                "cmd": {"type": "string", "description": "Shell command to execute."},
+                "timeout_seconds": {
+                    "type": "integer",
+                    "description": "Execution timeout in seconds (1-120, default 30).",
+                    "default": 30,
+                },
+                "cwd": {"type": "string", "description": "Optional working directory."},
+                "max_bytes": {
+                    "type": "integer",
+                    "description": "Maximum combined stdout/stderr bytes returned (default 32768).",
+                    "default": 32768,
+                },
+            },
+            "required": ["target", "cmd"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "read_file",
+        "description": "Read logs or config files from a connected target with optional tail, line range, or grep filter.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Logical target name or agent_id."},
+                "path": {"type": "string", "description": "Absolute or cwd-relative file path on the target."},
+                "tail_lines": {
+                    "type": "integer",
+                    "description": "Number of trailing lines to return when start_line/end_line are omitted (default 200).",
+                    "default": 200,
+                },
+                "start_line": {"type": "integer", "description": "Optional 1-based start line."},
+                "end_line": {"type": "integer", "description": "Optional 1-based end line."},
+                "grep": {"type": "string", "description": "Optional substring filter applied to lines."},
+                "max_bytes": {
+                    "type": "integer",
+                    "description": "Maximum output bytes returned (default 65536).",
+                    "default": 65536,
+                },
+            },
+            "required": ["target", "path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "upload_file",
+        "description": "Write or upload a file (e.g. diagnostic script or config) onto a connected target.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Logical target name or agent_id."},
+                "remote_path": {"type": "string", "description": "Destination path on the target."},
+                "content": {"type": "string", "description": "UTF-8 text or base64-encoded content."},
+                "is_base64": {
+                    "type": "boolean",
+                    "description": "Set true if content is base64 encoded.",
+                    "default": False,
+                },
+                "chmod": {
+                    "type": "string",
+                    "description": "Optional octal permissions string such as '0755'.",
+                },
+            },
+            "required": ["target", "remote_path", "content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "disconnect_target",
+        "description": "Gracefully stop the remote agent on a target and clean up its temporary /tmp directory.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Logical target name or agent_id."},
+            },
+            "required": ["target"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_join_codes",
+        "description": "List generated join codes, their statuses (active/used/expired/revoked), usage counts, remaining TTL, and registered targets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_inactive": {
+                    "type": "boolean",
+                    "description": "Include used, expired, and revoked codes (default true).",
+                    "default": True,
+                },
+                "status": {
+                    "type": "string",
+                    "description": "Optional status filter: active, used, expired, or revoked.",
+                    "enum": ["", "active", "used", "expired", "revoked"],
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "revoke_join_code",
+        "description": "Revoke an active join code immediately so it can no longer be used to register targets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "6-digit join code to revoke."},
+            },
+            "required": ["code"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "renew_join_code",
+        "description": "Extend the expiration time of an unused, non-revoked join code by 30 minutes (or a specified number of minutes).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "6-digit join code to renew."},
+                "extend_minutes": {
+                    "type": "integer",
+                    "description": "Minutes to extend validity by (default 30).",
+                    "default": 30,
+                },
+            },
+            "required": ["code"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "check_hub_update",
+        "description": "Check GitHub Releases for a newer version of Ops MCP Hub.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_releases": {
+                    "type": "boolean",
+                    "description": "Include recent release tags list (default false).",
+                    "default": False,
+                },
+                "tag": {
+                    "type": "string",
+                    "description": "Optional specific release tag to inspect (e.g. v0.2.0).",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def _tool_result(data: Any, is_error: bool = False) -> dict[str, Any]:
+    text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, indent=2)
+    return {
+        "content": [{"type": "text", "text": text}],
+        "isError": is_error,
+    }
+
+
+def _build_join_commands(hub_url: str, code: str, name_override: str, idle_minutes: int) -> dict[str, str]:
+    extra = ""
+    if name_override:
+        extra += f" --name {name_override}"
+    if idle_minutes != 30:
+        extra += f" --idle {idle_minutes}"
+    wget_cmd = f"wget -qO- {hub_url}/join.sh | sh -s -- --code {code}{extra}"
+    curl_cmd = f"curl -fsSL {hub_url}/join.sh | sh -s -- --code {code}{extra}"
+    return {"wget": wget_cmd, "curl": curl_cmd}
+
+
+def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str) -> dict[str, Any]:
+    if name == "create_join_command":
+        info = state.create_join_code(
+            name_override=str(args.get("name") or ""),
+            ttl_minutes=int(args.get("ttl_minutes", 10)),
+            idle_minutes=int(args.get("idle_minutes", 30)),
+            max_uses=int(args.get("max_uses", 1)),
+        )
+        cmds = _build_join_commands(
+            hub_url,
+            info["code"],
+            info["name_override"],
+            info["idle_minutes"],
+        )
+        return _tool_result({**info, "hub_url": hub_url, "commands": cmds})
+
+    if name == "list_targets":
+        include_offline = bool(args.get("include_offline", False))
+        targets = state.list_targets(include_offline=include_offline)
+        return _tool_result({
+            "readonly_mode": state.readonly,
+            "count": len(targets),
+            "targets": targets,
+        })
+
+    if name == "exec_cmd":
+        target = str(args.get("target") or "")
+        cmd = str(args.get("cmd") or "")
+        deny_reason = validate_command(cmd)
+        if deny_reason:
+            return _tool_result({"ok": False, "error": deny_reason}, is_error=True)
+
+        ag, err = state.resolve_target(target)
+        if err or ag is None:
+            return _tool_result({"ok": False, "error": err}, is_error=True)
+
+        timeout_s = max(1, min(120, int(args.get("timeout_seconds", 30))))
+        max_bytes = max(512, min(262144, int(args.get("max_bytes", 32768))))
+        cwd = str(args.get("cwd") or "")
+        res = state.dispatch_task(
+            ag,
+            "exec_cmd",
+            {
+                "cmd": cmd,
+                "timeout_seconds": timeout_s,
+                "cwd": cwd,
+                "max_bytes": max_bytes,
+            },
+            wait_timeout=timeout_s + 10.0,
+        )
+        is_err = not bool(res.get("ok", False))
+        return _tool_result({"target": ag.name, "agent_id": ag.agent_id, **res}, is_error=is_err)
+
+    if name == "read_file":
+        target = str(args.get("target") or "")
+        path = str(args.get("path") or "").strip()
+        if not path:
+            return _tool_result({"ok": False, "error": "path is required"}, is_error=True)
+
+        ag, err = state.resolve_target(target)
+        if err or ag is None:
+            return _tool_result({"ok": False, "error": err}, is_error=True)
+
+        payload: dict[str, Any] = {
+            "path": path,
+            "tail_lines": max(1, min(5000, int(args.get("tail_lines", 200)))),
+            "max_bytes": max(512, min(262144, int(args.get("max_bytes", 65536)))),
+        }
+        if args.get("start_line") is not None:
+            payload["start_line"] = int(args["start_line"])
+        if args.get("end_line") is not None:
+            payload["end_line"] = int(args["end_line"])
+        if args.get("grep"):
+            payload["grep"] = str(args["grep"])
+
+        res = state.dispatch_task(ag, "read_file", payload, wait_timeout=25.0)
+        is_err = not bool(res.get("ok", False))
+        return _tool_result({"target": ag.name, "agent_id": ag.agent_id, **res}, is_error=is_err)
+
+    if name == "upload_file":
+        if state.readonly:
+            return _tool_result(
+                {"ok": False, "error": "hub is running in --readonly mode; upload_file is disabled"},
+                is_error=True,
+            )
+        target = str(args.get("target") or "")
+        remote_path = str(args.get("remote_path") or "").strip()
+        if not remote_path:
+            return _tool_result({"ok": False, "error": "remote_path is required"}, is_error=True)
+
+        ag, err = state.resolve_target(target)
+        if err or ag is None:
+            return _tool_result({"ok": False, "error": err}, is_error=True)
+
+        payload = {
+            "remote_path": remote_path,
+            "content": str(args.get("content") or ""),
+            "is_base64": bool(args.get("is_base64", False)),
+            "chmod": str(args.get("chmod") or ""),
+        }
+        res = state.dispatch_task(ag, "upload_file", payload, wait_timeout=25.0)
+        is_err = not bool(res.get("ok", False))
+        return _tool_result({"target": ag.name, "agent_id": ag.agent_id, **res}, is_error=is_err)
+
+    if name == "disconnect_target":
+        target = str(args.get("target") or "")
+        res = state.disconnect_target(target)
+        return _tool_result(res, is_error=not bool(res.get("ok", False)))
+
+    if name == "list_join_codes":
+        include_inactive = bool(args.get("include_inactive", True))
+        status_filter = str(args.get("status") or "")
+        res = state.list_join_codes(
+            hub_url=hub_url,
+            include_inactive=include_inactive,
+            status_filter=status_filter,
+        )
+        return _tool_result(res)
+
+    if name == "revoke_join_code":
+        code = str(args.get("code") or "")
+        res = state.revoke_join_code(code)
+        return _tool_result(res, is_error=not bool(res.get("ok", False)))
+
+    if name == "renew_join_code":
+        code = str(args.get("code") or "")
+        extend_minutes = int(args.get("extend_minutes", 30))
+        res = state.renew_join_code(code, extend_minutes=extend_minutes)
+        if res.get("ok"):
+            cmds = _build_join_commands(
+                hub_url,
+                res["code"],
+                res.get("name_override", ""),
+                res.get("idle_minutes", 30),
+            )
+            res = {**res, "hub_url": hub_url, "commands": cmds}
+        return _tool_result(res, is_error=not bool(res.get("ok", False)))
+
+    if name == "check_hub_update":
+        include_releases = bool(args.get("include_releases", False))
+        tag = str(args.get("tag") or "")
+        res = state.check_update(tag=tag, include_releases=include_releases)
+        return _tool_result(res, is_error=not bool(res.get("ok", False)))
+
+    return _tool_result({"ok": False, "error": f"unknown tool: {name}"}, is_error=True)
+
+
+def handle_jsonrpc(
+    state: HubState,
+    msg: dict[str, Any],
+    hub_url: str,
+    protocol_version: str = PROTOCOL_VERSION_STREAMABLE,
+) -> dict[str, Any] | None:
+    """Process one JSON-RPC 2.0 request or notification and return response or None."""
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if not method:
+        if req_id is None:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32600, "message": "Invalid Request"},
+        }
+
+    # Notifications (no id) or initialized notification
+    if req_id is None:
+        return None
+
+    if method == "initialize":
+        client_proto = params.get("protocolVersion") or protocol_version
+        chosen_proto = client_proto if client_proto in (PROTOCOL_VERSION_STREAMABLE, PROTOCOL_VERSION_SSE, "2025-06-18") else protocol_version
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": chosen_proto,
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                },
+                "serverInfo": {
+                    "name": SERVER_NAME,
+                    "version": SERVER_VERSION,
+                },
+                "instructions": (
+                    "Ops MCP Hub manages remote TKE containers and Linux servers via outbound agents. "
+                    "Use create_join_command to generate a one-line wget command, list_join_codes/renew_join_code/revoke_join_code "
+                    "to inspect, extend (+30m), or revoke join codes, list_targets to inspect online targets, "
+                    "exec_cmd/read_file/upload_file to troubleshoot or deploy, check_hub_update to check GitHub Releases, "
+                    "and disconnect_target when finished."
+                    + (" [READONLY MODE: upload_file disabled]" if state.readonly else "")
+                ),
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+
+    if method == "tools/call":
+        tool_name = str(params.get("name") or "")
+        arguments = params.get("arguments") or {}
+        if not isinstance(arguments, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "arguments must be an object"},
+            }
+        result = call_mcp_tool(state, tool_name, arguments, hub_url)
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+    if method in ("resources/list", "resources/templates/list"):
+        key = "resources" if method == "resources/list" else "resourceTemplates"
+        return {"jsonrpc": "2.0", "id": req_id, "result": {key: []}}
+
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def _format_task_line(task: dict[str, Any]) -> str:
+    """Encode a task dict into line-oriented key=value format for POSIX sh agent."""
+    lines = [
+        f"TASK_ID={task['task_id']}",
+        f"ACTION={task['action']}",
+    ]
+    if task["action"] == "exec_cmd":
+        lines.append(f"TIMEOUT={int(task.get('timeout_seconds', 30))}")
+        lines.append(f"MAX_BYTES={int(task.get('max_bytes', 32768))}")
+        lines.append(f"CWD_B64={_b64_encode(str(task.get('cwd') or ''))}")
+        lines.append(f"CMD_B64={_b64_encode(str(task.get('cmd') or ''))}")
+    elif task["action"] == "read_file":
+        lines.append(f"PATH_B64={_b64_encode(str(task.get('path') or ''))}")
+        lines.append(f"TAIL_LINES={int(task.get('tail_lines', 200))}")
+        lines.append(f"START_LINE={int(task.get('start_line') or 0)}")
+        lines.append(f"END_LINE={int(task.get('end_line') or 0)}")
+        lines.append(f"MAX_BYTES={int(task.get('max_bytes', 65536))}")
+        lines.append(f"GREP_B64={_b64_encode(str(task.get('grep') or ''))}")
+    elif task["action"] == "upload_file":
+        lines.append(f"REMOTE_PATH_B64={_b64_encode(str(task.get('remote_path') or ''))}")
+        content = str(task.get("content") or "")
+        if task.get("is_base64"):
+            lines.append(f"CONTENT_B64={content}")
+        else:
+            lines.append(f"CONTENT_B64={_b64_encode(content)}")
+        lines.append(f"CHMOD={str(task.get('chmod') or '')}")
+    return "\n".join(lines) + "\n"
+
+
+class HubHTTPHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = f"{SERVER_NAME}/{SERVER_VERSION}"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Keep stdout clean; print concise errors if needed.
+        return
+
+    @property
+    def state(self) -> HubState:
+        return self.server.hub_state  # type: ignore[attr-defined]
+
+    def _bearer_token(self) -> str:
+        auth = self.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        return ""
+
+    def _is_admin_authorized(self, query_params: dict[str, list[str]] | None = None) -> bool:
+        tok = self._bearer_token()
+        if not tok and query_params:
+            tok = (query_params.get("token") or [""])[0].strip()
+        if not tok:
+            return False
+        return hmac.compare_digest(tok, self.state.token)
+
+    def _public_hub_url(self) -> str:
+        if self.state.public_url:
+            return self.state.public_url
+        proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip() or "http"
+        host = (
+            self.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
+            or self.headers.get("Host", "").strip()
+            or f"127.0.0.1:{self.server.server_port}"
+        )
+        return f"{proto}://{host}"
+
+    def _client_ip(self) -> str:
+        xff = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        return xff or self.client_address[0]
+
+    def _read_body(self, max_bytes: int = 8 * 1024 * 1024) -> bytes:
+        length_hdr = self.headers.get("Content-Length")
+        if not length_hdr:
+            return b""
+        length = int(length_hdr)
+        if length <= 0:
+            return b""
+        if length > max_bytes:
+            raise ValueError("request body too large")
+        return self.rfile.read(length)
+
+    def _send_bytes(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _send_json(
+        self,
+        status: int,
+        data: Any,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers)
+
+    def _send_text(
+        self,
+        status: int,
+        text: str,
+        content_type: str = "text/plain; charset=utf-8",
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self._send_bytes(status, text.encode("utf-8"), content_type, extra_headers)
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if path in ("/", "/admin", "/admin/"):
+            ui_file = WEB_DIR / "index.html"
+            if not ui_file.is_file():
+                self._send_text(404, "admin ui not found\n")
+                return
+            self._send_bytes(200, ui_file.read_bytes(), "text/html; charset=utf-8")
+            return
+
+        if path == "/api/admin/overview":
+            if not self._is_admin_authorized(qs):
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            self._send_json(200, self.state.get_overview(self._public_hub_url()))
+            return
+
+        if path == "/api/admin/codes":
+            if not self._is_admin_authorized(qs):
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            inc_raw = (qs.get("include_inactive") or ["true"])[0].strip().lower()
+            include_inactive = inc_raw not in ("0", "false", "no")
+            status_filter = (qs.get("status") or [""])[0].strip().lower()
+            self._send_json(
+                200,
+                self.state.list_join_codes(
+                    hub_url=self._public_hub_url(),
+                    include_inactive=include_inactive,
+                    status_filter=status_filter,
+                ),
+            )
+            return
+
+        if path == "/api/admin/targets":
+            if not self._is_admin_authorized(qs):
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            inc_raw = (qs.get("include_offline") or ["true"])[0].strip().lower()
+            include_offline = inc_raw not in ("0", "false", "no")
+            targets = self.state.list_targets(include_offline=include_offline)
+            self._send_json(200, {
+                "readonly_mode": self.state.readonly,
+                "count": len(targets),
+                "targets": targets,
+            })
+            return
+
+        if path == "/api/admin/update/check":
+            if not self._is_admin_authorized(qs):
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            tag = (qs.get("tag") or [""])[0].strip()
+            inc_raw = (qs.get("include_releases") or ["false"])[0].strip().lower()
+            include_releases = inc_raw in ("1", "true", "yes")
+            res = self.state.check_update(tag=tag, include_releases=include_releases)
+            self._send_json(200 if res.get("ok") else 502, res)
+            return
+
+        if path == "/health":
+            online = len(self.state.list_targets(include_offline=False))
+            self._send_json(200, {
+                "status": "ok",
+                "server": SERVER_NAME,
+                "version": SERVER_VERSION,
+                "readonly": self.state.readonly,
+                "online_targets": online,
+            })
+            return
+
+        if path == "/join.sh":
+            join_file = AGENTS_DIR / "join.sh"
+            if not join_file.is_file():
+                self._send_text(404, "join.sh not found\n")
+                return
+            script = join_file.read_text(encoding="utf-8").replace("\r\n", "\n")
+            script = script.replace("__HUB_URL__", self._public_hub_url())
+            self._send_text(200, script, "text/x-shellscript; charset=utf-8")
+            return
+
+        if path.startswith("/dl/"):
+            filename = path[len("/dl/"):]
+            if filename not in ALLOWED_DOWNLOADS:
+                self._send_text(404, "not found\n")
+                return
+            file_path = AGENTS_DIR / filename
+            if not file_path.is_file():
+                self._send_text(404, "file missing\n")
+                return
+            content = file_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+            self._send_text(200, content, ALLOWED_DOWNLOADS[filename])
+            return
+
+        if path == "/api/agent/poll":
+            self._handle_agent_poll(qs)
+            return
+
+        if path == "/mcp":
+            if not self._is_admin_authorized(qs):
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            self._send_json(
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                {"error": "Use POST /mcp for Streamable HTTP or GET /sse for Legacy SSE"},
+                {"Allow": "POST, DELETE"},
+            )
+            return
+
+        if path == "/sse":
+            self._handle_sse_connect(qs)
+            return
+
+        self._send_json(404, {"error": "not found"})
+
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/mcp":
+            if not self._is_admin_authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            sid = self.headers.get("Mcp-Session-Id", "").strip()
+            if sid:
+                with self.state.lock:
+                    self.state.mcp_sessions.pop(sid, None)
+            self._send_bytes(204, b"", "application/json")
+            return
+        self._send_json(404, {"error": "not found"})
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if path == "/api/agent/register":
+            self._handle_agent_register(qs)
+            return
+
+        if path == "/api/agent/result":
+            self._handle_agent_result(qs)
+            return
+
+        if path == "/api/admin/code":
+            self._handle_admin_create_code()
+            return
+
+        if path == "/api/admin/codes/revoke":
+            self._handle_admin_revoke_code()
+            return
+
+        if path == "/api/admin/codes/renew":
+            self._handle_admin_renew_code()
+            return
+
+        if path == "/api/admin/codes/purge":
+            if not self._is_admin_authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            removed = self.state.purge_inactive_codes()
+            self._send_json(200, {"ok": True, "removed": removed})
+            return
+
+        if path == "/api/admin/update/apply":
+            self._handle_admin_apply_update()
+            return
+
+        if path == "/api/admin/targets/disconnect":
+            self._handle_admin_disconnect_target()
+            return
+
+        if path == "/api/admin/targets/purge":
+            if not self._is_admin_authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            removed = self.state.purge_offline_targets()
+            self._send_json(200, {"ok": True, "removed": removed})
+            return
+
+        if path == "/api/admin/exec":
+            self._handle_admin_tool("exec_cmd")
+            return
+
+        if path == "/api/admin/read_file":
+            self._handle_admin_tool("read_file")
+            return
+
+        if path == "/api/admin/upload_file":
+            self._handle_admin_tool("upload_file")
+            return
+
+        if path == "/mcp":
+            self._handle_mcp_post()
+            return
+
+        if path == "/messages":
+            self._handle_sse_message(qs)
+            return
+
+        self._send_json(404, {"error": "not found"})
+
+    def _read_admin_json(self) -> dict[str, Any] | None:
+        if not self._is_admin_authorized():
+            self._send_json(401, {"error": "unauthorized"})
+            return None
+        try:
+            body = self._read_body()
+            data = json.loads(body.decode("utf-8")) if body else {}
+            if not isinstance(data, dict):
+                self._send_json(400, {"error": "json body must be an object"})
+                return None
+            return data
+        except Exception as exc:
+            self._send_json(400, {"error": f"invalid json: {exc}"})
+            return None
+
+    def _handle_admin_create_code(self) -> None:
+        data = self._read_admin_json()
+        if data is None:
+            return
+
+        info = self.state.create_join_code(
+            name_override=str(data.get("name") or ""),
+            ttl_minutes=int(data.get("ttl_minutes", 10)),
+            idle_minutes=int(data.get("idle_minutes", 30)),
+            max_uses=int(data.get("max_uses", 1)),
+        )
+        hub_url = self._public_hub_url()
+        cmds = _build_join_commands(hub_url, info["code"], info["name_override"], info["idle_minutes"])
+        self._send_json(200, {**info, "hub_url": hub_url, "commands": cmds})
+
+    def _handle_admin_revoke_code(self) -> None:
+        data = self._read_admin_json()
+        if data is None:
+            return
+        res = self.state.revoke_join_code(str(data.get("code") or ""))
+        self._send_json(200 if res.get("ok") else 400, res)
+
+    def _handle_admin_renew_code(self) -> None:
+        data = self._read_admin_json()
+        if data is None:
+            return
+        try:
+            extend_minutes = int(data.get("extend_minutes", 30))
+        except (TypeError, ValueError):
+            self._send_json(400, {"ok": False, "error": "extend_minutes must be an integer"})
+            return
+        res = self.state.renew_join_code(str(data.get("code") or ""), extend_minutes=extend_minutes)
+        if res.get("ok"):
+            hub_url = self._public_hub_url()
+            cmds = _build_join_commands(
+                hub_url,
+                res["code"],
+                res.get("name_override", ""),
+                res.get("idle_minutes", 30),
+            )
+            res = {**res, "hub_url": hub_url, "commands": cmds}
+        self._send_json(200 if res.get("ok") else 400, res)
+
+    def _handle_admin_apply_update(self) -> None:
+        data = self._read_admin_json()
+        if data is None:
+            return
+        tag = str(data.get("tag") or "").strip()
+        force = bool(data.get("force", False))
+        restart = bool(data.get("restart", True))
+        res = self.state.apply_update(tag=tag, force=force)
+        if not res.get("ok"):
+            self._send_json(500, res)
+            return
+
+        if res.get("updated") and restart:
+            res = {**res, "restarting": True}
+            self._send_json(200, res)
+
+            def _delayed_restart() -> None:
+                time.sleep(1.0)
+                if hasattr(self.server, "trigger_restart"):
+                    self.server.trigger_restart()  # type: ignore[attr-defined]
+
+            threading.Thread(target=_delayed_restart, daemon=True).start()
+            return
+
+        res = {**res, "restarting": False}
+        self._send_json(200, res)
+
+    def _handle_admin_disconnect_target(self) -> None:
+        data = self._read_admin_json()
+        if data is None:
+            return
+        res = self.state.disconnect_target(str(data.get("target") or ""))
+        self._send_json(200 if res.get("ok") else 400, res)
+
+    def _handle_admin_tool(self, tool_name: str) -> None:
+        data = self._read_admin_json()
+        if data is None:
+            return
+        tool_res = call_mcp_tool(self.state, tool_name, data, self._public_hub_url())
+        payload = json.loads(tool_res["content"][0]["text"])
+        self._send_json(400 if tool_res.get("isError") else 200, payload)
+
+    def _handle_agent_register(self, qs: dict[str, list[str]]) -> None:
+        proto = (qs.get("proto") or ["json"])[0].strip().lower()
+        try:
+            body = self._read_body()
+        except ValueError as exc:
+            self._send_text(413, str(exc))
+            return
+
+        if proto == "line":
+            kv = _parse_line_kv(body)
+            code = kv.get("code", "")
+            hostname = kv.get("hostname", "")
+            explicit_name = kv.get("name", "")
+            os_info = kv.get("os", "")
+            arch = kv.get("arch", "")
+            runtime = kv.get("runtime", "sh")
+            cwd = _b64_decode(kv.get("cwd_b64", "")) or kv.get("cwd", "/")
+            user = kv.get("user", "")
+            idle_raw = kv.get("idle_minutes", "")
+            idle_minutes = int(idle_raw) if idle_raw.isdigit() else None
+        else:
+            try:
+                data = json.loads(body.decode("utf-8")) if body else {}
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": f"invalid json: {exc}"})
+                return
+            code = str(data.get("code") or "")
+            hostname = str(data.get("hostname") or "")
+            explicit_name = str(data.get("name") or "")
+            os_info = str(data.get("os") or "")
+            arch = str(data.get("arch") or "")
+            runtime = str(data.get("runtime") or "unknown")
+            cwd = str(data.get("cwd") or "/")
+            user = str(data.get("user") or "")
+            idle_val = data.get("idle_minutes")
+            idle_minutes = int(idle_val) if idle_val is not None else None
+
+        rec, err = self.state.register_agent(
+            code=code,
+            hostname=hostname,
+            explicit_name=explicit_name,
+            os_info=os_info,
+            arch=arch,
+            runtime=runtime,
+            cwd=cwd,
+            user=user,
+            remote_ip=self._client_ip(),
+            idle_minutes=idle_minutes,
+        )
+        if err or rec is None:
+            if proto == "line":
+                self._send_text(403, f"STATUS=ERR\nERROR={err}\n")
+            else:
+                self._send_json(403, {"ok": False, "error": err})
+            return
+
+        if proto == "line":
+            lines = (
+                f"STATUS=OK\n"
+                f"AGENT_ID={rec.agent_id}\n"
+                f"AGENT_TOKEN={rec.agent_token}\n"
+                f"TARGET_NAME={rec.name}\n"
+                f"IDLE_MINUTES={rec.idle_minutes}\n"
+            )
+            self._send_text(200, lines)
+        else:
+            self._send_json(200, {
+                "ok": True,
+                "agent_id": rec.agent_id,
+                "agent_token": rec.agent_token,
+                "target_name": rec.name,
+                "idle_minutes": rec.idle_minutes,
+            })
+
+    def _handle_agent_poll(self, qs: dict[str, list[str]]) -> None:
+        agent_id = (qs.get("id") or [""])[0].strip()
+        proto = (qs.get("proto") or ["json"])[0].strip().lower()
+        wait_raw = (qs.get("wait") or ["25"])[0].strip()
+        try:
+            wait_sec = max(0, min(30, int(wait_raw)))
+        except ValueError:
+            wait_sec = 25
+
+        ag = self.state.authenticate_agent(agent_id, self._bearer_token())
+        if ag is None:
+            if proto == "line":
+                self._send_text(401, "STATUS=UNAUTHORIZED\n")
+            else:
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+            return
+
+        ag.last_poll_at = time.time()
+        task: dict[str, Any] | None = None
+        try:
+            task = ag.task_queue.get(timeout=wait_sec)
+        except queue.Empty:
+            task = None
+
+        ag.last_poll_at = time.time()
+        if ag.disconnected:
+            if proto == "line":
+                self._send_text(410, "STATUS=DISCONNECTED\n")
+            else:
+                self._send_json(410, {"ok": False, "error": "disconnected"})
+            return
+
+        if task is None:
+            if proto == "line":
+                self._send_text(204, "")
+            else:
+                self._send_bytes(204, b"", "application/json")
+            return
+
+        if proto == "line":
+            self._send_text(200, _format_task_line(task))
+        else:
+            self._send_json(200, {"ok": True, "task": task})
+
+    def _handle_agent_result(self, qs: dict[str, list[str]]) -> None:
+        proto = (qs.get("proto") or ["json"])[0].strip().lower()
+        try:
+            body = self._read_body()
+        except ValueError as exc:
+            self._send_text(413, str(exc))
+            return
+
+        if proto == "line":
+            agent_id = (qs.get("id") or [""])[0].strip()
+            task_id = (qs.get("task_id") or [""])[0].strip()
+            ag = self.state.authenticate_agent(agent_id, self._bearer_token())
+            if ag is None:
+                self._send_text(401, "STATUS=UNAUTHORIZED\n")
+                return
+            ag.last_poll_at = time.time()
+            kv = _parse_line_kv(body)
+            exit_code_raw = kv.get("EXIT_CODE", "0")
+            try:
+                exit_code = int(exit_code_raw)
+            except ValueError:
+                exit_code = 1
+            err_text = _b64_decode(kv.get("ERROR_B64", ""))
+            stdout_text = _b64_decode(kv.get("STDOUT_B64", ""))
+            stderr_text = _b64_decode(kv.get("STDERR_B64", ""))
+            truncated = kv.get("TRUNCATED", "0") in ("1", "true", "yes")
+            ok_val = kv.get("OK", "")
+            ok = (ok_val in ("1", "true", "yes")) if ok_val else (not err_text and exit_code == 0)
+            result = {
+                "ok": ok,
+                "exit_code": exit_code,
+                "stdout": stdout_text,
+                "stderr": stderr_text,
+                "truncated": truncated,
+            }
+            if err_text:
+                result["error"] = err_text
+            self.state.submit_task_result(ag, task_id, result)
+            self._send_text(200, "STATUS=OK\n")
+            return
+
+        try:
+            data = json.loads(body.decode("utf-8")) if body else {}
+        except Exception as exc:
+            self._send_json(400, {"ok": False, "error": f"invalid json: {exc}"})
+            return
+
+        agent_id = str(data.get("agent_id") or "")
+        task_id = str(data.get("task_id") or "")
+        ag = self.state.authenticate_agent(agent_id, self._bearer_token())
+        if ag is None:
+            self._send_json(401, {"ok": False, "error": "unauthorized"})
+            return
+        ag.last_poll_at = time.time()
+        result = data.get("result")
+        if not isinstance(result, dict):
+            result = {"ok": False, "error": "missing result payload"}
+        self.state.submit_task_result(ag, task_id, result)
+        self._send_json(200, {"ok": True})
+
+    def _handle_mcp_post(self) -> None:
+        if not self._is_admin_authorized():
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        try:
+            body = self._read_body()
+            payload = json.loads(body.decode("utf-8")) if body else {}
+        except Exception as exc:
+            self._send_json(
+                400,
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}},
+            )
+            return
+
+        hub_url = self._public_hub_url()
+        session_id = self.headers.get("Mcp-Session-Id", "").strip()
+        extra_headers: dict[str, str] = {}
+
+        if isinstance(payload, list):
+            responses = []
+            for item in payload:
+                if isinstance(item, dict):
+                    if item.get("method") == "initialize" and not session_id:
+                        session_id = f"mcp_{secrets.token_hex(8)}"
+                        with self.state.lock:
+                            self.state.mcp_sessions[session_id] = {"created_at": time.time()}
+                        extra_headers["Mcp-Session-Id"] = session_id
+                    resp = handle_jsonrpc(self.state, item, hub_url, PROTOCOL_VERSION_STREAMABLE)
+                    if resp is not None:
+                        responses.append(resp)
+            if not responses:
+                self._send_bytes(202, b"", "application/json", extra_headers)
+            else:
+                self._send_json(200, responses, extra_headers)
+            return
+
+        if not isinstance(payload, dict):
+            self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+            return
+
+        if payload.get("method") == "initialize":
+            session_id = f"mcp_{secrets.token_hex(8)}"
+            with self.state.lock:
+                self.state.mcp_sessions[session_id] = {"created_at": time.time()}
+            extra_headers["Mcp-Session-Id"] = session_id
+        elif session_id:
+            extra_headers["Mcp-Session-Id"] = session_id
+
+        resp = handle_jsonrpc(self.state, payload, hub_url, PROTOCOL_VERSION_STREAMABLE)
+        if resp is None:
+            self._send_bytes(202, b"", "application/json", extra_headers)
+            return
+        self._send_json(200, resp, extra_headers)
+
+    def _handle_sse_connect(self, qs: dict[str, list[str]]) -> None:
+        if not self._is_admin_authorized(qs):
+            self._send_json(401, {"error": "unauthorized"})
+            return
+
+        session_id = f"sse_{secrets.token_hex(8)}"
+        ev_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+        with self.state.lock:
+            self.state.sse_sessions[session_id] = ev_queue
+
+        token_param = (qs.get("token") or [""])[0].strip()
+        endpoint_url = f"/messages?session_id={session_id}"
+        if token_param:
+            endpoint_url += f"&token={token_param}"
+
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            initial = f"event: endpoint\ndata: {endpoint_url}\n\n".encode("utf-8")
+            self.wfile.write(initial)
+            self.wfile.flush()
+
+            while not getattr(self.server, "_stop_sse", False):
+                try:
+                    event_name, data_str = ev_queue.get(timeout=15)
+                    frame = f"event: {event_name}\ndata: {data_str}\n\n".encode("utf-8")
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with self.state.lock:
+                self.state.sse_sessions.pop(session_id, None)
+
+    def _handle_sse_message(self, qs: dict[str, list[str]]) -> None:
+        if not self._is_admin_authorized(qs):
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        session_id = (qs.get("session_id") or [""])[0].strip()
+        with self.state.lock:
+            ev_queue = self.state.sse_sessions.get(session_id)
+        if ev_queue is None:
+            self._send_json(404, {"error": "unknown sse session"})
+            return
+
+        try:
+            body = self._read_body()
+            payload = json.loads(body.decode("utf-8")) if body else {}
+        except Exception as exc:
+            self._send_json(400, {"error": f"invalid json: {exc}"})
+            return
+
+        hub_url = self._public_hub_url()
+        if isinstance(payload, dict):
+            resp = handle_jsonrpc(self.state, payload, hub_url, PROTOCOL_VERSION_SSE)
+            if resp is not None:
+                ev_queue.put(("message", json.dumps(resp, ensure_ascii=False)))
+        elif isinstance(payload, list):
+            for item in payload:
+                if isinstance(item, dict):
+                    resp = handle_jsonrpc(self.state, item, hub_url, PROTOCOL_VERSION_SSE)
+                    if resp is not None:
+                        ev_queue.put(("message", json.dumps(resp, ensure_ascii=False)))
+
+        self._send_bytes(202, b"", "application/json")
+
+
+class OpsHubServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], hub_state: HubState) -> None:
+        self.hub_state = hub_state
+        self._stop_sse = False
+        self.restart_hook: Any = None
+        super().__init__(server_address, HubHTTPHandler)
+
+    def shutdown(self) -> None:
+        self._stop_sse = True
+        super().shutdown()
+
+    def trigger_restart(self) -> None:
+        if self.restart_hook is not None:
+            self.restart_hook()
+            return
+        self.shutdown()
+        self.server_close()
+        if os.name != "nt" and os.environ.get("INVOCATION_ID"):
+            os._exit(0)
+        elif os.name != "nt":
+            os.execv(sys.executable, [sys.executable, *sys.argv])
+        else:
+            subprocess.Popen([sys.executable, *sys.argv], close_fds=True)
+            os._exit(0)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Ops MCP Hub server")
+    parser.add_argument("--host", default=os.environ.get("MCP_HUB_HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("MCP_HUB_PORT", "8787")))
+    parser.add_argument("--token", default=os.environ.get("MCP_HUB_TOKEN", ""))
+    parser.add_argument("--public-url", default=os.environ.get("MCP_HUB_PUBLIC_URL", ""))
+    parser.add_argument(
+        "--readonly",
+        action="store_true",
+        default=_env_bool("MCP_HUB_READONLY", False),
+        help="Disable upload_file tool on the Hub.",
+    )
+    parser.add_argument(
+        "--static-join-key",
+        default=os.environ.get("MCP_HUB_STATIC_JOIN_KEY", ""),
+        help="Optional reusable join key (disabled by default).",
+    )
+    parser.add_argument(
+        "--offline-after",
+        type=int,
+        default=int(os.environ.get("MCP_HUB_OFFLINE_AFTER", "45")),
+        help="Seconds without poll before marking a target offline (default 45).",
+    )
+    parser.add_argument(
+        "--github-repo",
+        default=os.environ.get("MCP_HUB_GITHUB_REPO", DEFAULT_GITHUB_REPO),
+        help="GitHub owner/repo used for release checks and one-click updates.",
+    )
+    parser.add_argument(
+        "--github-token",
+        default=os.environ.get("MCP_HUB_GITHUB_TOKEN", ""),
+        help="Optional GitHub token for release API rate limits or private repos.",
+    )
+    parser.add_argument(
+        "--check-update",
+        action="store_true",
+        help="Check GitHub Releases for a newer version and exit.",
+    )
+    parser.add_argument(
+        "--update",
+        action="store_true",
+        help="Update Ops MCP Hub from GitHub Releases and exit.",
+    )
+    parser.add_argument(
+        "--target-version",
+        default="",
+        help="Specific release tag to check or install (e.g. v0.2.0).",
+    )
+    parser.add_argument(
+        "--force-update",
+        action="store_true",
+        help="Force re-installing even if current version matches latest release.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+
+    if args.check_update:
+        try:
+            info = fetch_release_info(
+                repo=args.github_repo,
+                tag=args.target_version,
+                github_token=args.github_token,
+                include_releases=True,
+            )
+            print(f"[{SERVER_NAME}] Current version: v{info['current_version']}")
+            print(f"[{SERVER_NAME}] GitHub repo:     {info['repo']}")
+            print(f"[{SERVER_NAME}] Latest release:  {info['tag_name']} ({info['published_at'] or '-'})")
+            print(f"[{SERVER_NAME}] Update status:   {'UPDATE AVAILABLE' if info['has_update'] else 'UP TO DATE'}")
+            if info.get("html_url"):
+                print(f"[{SERVER_NAME}] Release URL:     {info['html_url']}")
+            if info.get("release_notes"):
+                print("--- Release Notes ---")
+                print(info["release_notes"])
+            return 0
+        except Exception as exc:
+            sys.stderr.write(f"[{SERVER_NAME}] Check update failed: {exc}\n")
+            return 1
+
+    if args.update:
+        try:
+            res = apply_release_update(
+                repo=args.github_repo,
+                tag=args.target_version,
+                target_dir=BASE_DIR,
+                github_token=args.github_token,
+                force=args.force_update,
+            )
+            if not res.get("updated"):
+                print(f"[{SERVER_NAME}] Already up to date (v{res.get('current_version')}, latest {res.get('tag_name')}).")
+                return 0
+            print(f"[{SERVER_NAME}] Updated from v{res['previous_version']} to {res['tag_name']} ({len(res['updated_files'])} files).")
+            if os.name != "nt" and os.geteuid() == 0 and shutil.which("systemctl"):
+                chk = subprocess.run(["systemctl", "is-active", "--quiet", "ops-mcp-hub"], check=False)
+                if chk.returncode == 0:
+                    print(f"[{SERVER_NAME}] Restarting systemd service ops-mcp-hub...")
+                    subprocess.run(["systemctl", "restart", "ops-mcp-hub"], check=False)
+            return 0
+        except Exception as exc:
+            sys.stderr.write(f"[{SERVER_NAME}] Update failed: {exc}\n")
+            return 1
+
+    token = args.token.strip()
+    generated = False
+    if not token:
+        token = secrets.token_hex(16)
+        generated = True
+
+    state = HubState(
+        token=token,
+        public_url=args.public_url,
+        readonly=args.readonly,
+        static_join_key=args.static_join_key,
+        offline_after=args.offline_after,
+        github_repo=args.github_repo,
+        github_token=args.github_token,
+    )
+    server = OpsHubServer((args.host, args.port), state)
+    actual_port = server.server_address[1]
+    display_url = state.public_url or f"http://{args.host if args.host != '0.0.0.0' else '<SERVER_IP>'}:{actual_port}"
+
+    print(f"[{SERVER_NAME}] Listening on http://{args.host}:{actual_port}")
+    print(f"[{SERVER_NAME}] Public URL: {display_url}")
+    print(f"[{SERVER_NAME}] Web Console:         {display_url}/")
+    print(f"[{SERVER_NAME}] MCP Streamable HTTP: {display_url}/mcp")
+    print(f"[{SERVER_NAME}] MCP Legacy SSE:      {display_url}/sse")
+    print(f"[{SERVER_NAME}] Readonly mode:       {'ON' if state.readonly else 'OFF'}")
+    if generated:
+        print(f"[{SERVER_NAME}] Generated Bearer Token (set MCP_HUB_TOKEN to persist): {token}")
+    else:
+        print(f"[{SERVER_NAME}] Using configured Bearer Token (length={len(token)})")
+    sys.stdout.flush()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print(f"\n[{SERVER_NAME}] Shutting down...")
+    finally:
+        server.shutdown()
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

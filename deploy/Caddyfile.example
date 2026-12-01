@@ -1,0 +1,8 @@
+# Caddy automatic HTTPS reverse proxy example for Ops MCP Hub.
+# Replace ops.example.com with your domain pointing to the Aliyun Korea server.
+
+ops.example.com {
+    reverse_proxy 127.0.0.1:8787 {
+        flush_interval -1
+    }
+}

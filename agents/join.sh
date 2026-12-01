@@ -1,0 +1,160 @@
+#!/bin/sh
+set -eu
+
+DEFAULT_HUB_URL="__HUB_URL__"
+HUB="$DEFAULT_HUB_URL"
+CODE=""
+NAME=""
+IDLE="30"
+FOREGROUND="0"
+INSECURE="0"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --code) CODE="${2:-}"; shift 2 ;;
+    --name) NAME="${2:-}"; shift 2 ;;
+    --idle) IDLE="${2:-30}"; shift 2 ;;
+    --hub) HUB="${2:-$HUB}"; shift 2 ;;
+    --foreground) FOREGROUND="1"; shift 1 ;;
+    --insecure) INSECURE="1"; shift 1 ;;
+    *)
+      echo "[ops-agent] Unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+HUB="${HUB%/}"
+if [ -z "$CODE" ]; then
+  echo "[ops-agent] Error: --code <join_code> is required." >&2
+  exit 1
+fi
+
+if command -v curl >/dev/null 2>&1; then
+  DL_TOOL="curl"
+elif command -v wget >/dev/null 2>&1; then
+  DL_TOOL="wget"
+else
+  echo "[ops-agent] Error: neither curl nor wget is installed." >&2
+  exit 1
+fi
+
+download_file() {
+  _url="$1"
+  _dest="$2"
+  if [ "$DL_TOOL" = "curl" ]; then
+    if [ "$INSECURE" = "1" ]; then
+      curl -fsSL -k "$_url" -o "$_dest"
+    else
+      curl -fsSL "$_url" -o "$_dest"
+    fi
+  else
+    if [ "$INSECURE" = "1" ]; then
+      wget -q --no-check-certificate -O "$_dest" "$_url"
+    else
+      wget -q -O "$_dest" "$_url"
+    fi
+  fi
+}
+
+check_py() {
+  _bin="$1"
+  command -v "$_bin" >/dev/null 2>&1 || return 1
+  "$_bin" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)' >/dev/null 2>&1
+}
+
+check_node() {
+  command -v node >/dev/null 2>&1 || return 1
+  node -e 'process.exit(parseInt(process.versions.node.split(".")[0], 10) >= 14 ? 0 : 1)' >/dev/null 2>&1
+}
+
+WORKDIR="/tmp/ops-agent-$$"
+mkdir -p "$WORKDIR"
+chmod 700 "$WORKDIR" 2>/dev/null || true
+
+RUNTIME=""
+AGENT_FILE=""
+RUNNER=""
+
+if check_py python3; then
+  RUNTIME="python3"
+  AGENT_FILE="agent.py"
+  RUNNER="python3"
+elif check_py python; then
+  RUNTIME="python"
+  AGENT_FILE="agent.py"
+  RUNNER="python"
+elif check_node; then
+  RUNTIME="node"
+  AGENT_FILE="agent.mjs"
+  RUNNER="node"
+elif command -v base64 >/dev/null 2>&1; then
+  RUNTIME="sh"
+  AGENT_FILE="agent.sh"
+  RUNNER="/bin/sh"
+else
+  echo "[ops-agent] Error: no supported runtime (python3>=3.7, node>=14, or sh+base64)." >&2
+  rm -rf "$WORKDIR"
+  exit 1
+fi
+
+AGENT_PATH="${WORKDIR}/${AGENT_FILE}"
+if ! download_file "${HUB}/dl/${AGENT_FILE}" "$AGENT_PATH"; then
+  echo "[ops-agent] Error: failed to download ${HUB}/dl/${AGENT_FILE}" >&2
+  rm -rf "$WORKDIR"
+  exit 1
+fi
+chmod 700 "$AGENT_PATH" 2>/dev/null || true
+
+set -- --hub "$HUB" --code "$CODE" --idle "$IDLE" --workdir "$WORKDIR"
+if [ -n "$NAME" ]; then
+  set -- "$@" --name "$NAME"
+fi
+if [ "$INSECURE" = "1" ]; then
+  set -- "$@" --insecure
+fi
+
+if [ "$FOREGROUND" = "1" ]; then
+  exec "$RUNNER" "$AGENT_PATH" "$@"
+fi
+
+LOG_FILE="${WORKDIR}/agent.log"
+PID_FILE="${WORKDIR}/agent.pid"
+
+if command -v nohup >/dev/null 2>&1; then
+  nohup "$RUNNER" "$AGENT_PATH" "$@" </dev/null >"$LOG_FILE" 2>&1 &
+else
+  "$RUNNER" "$AGENT_PATH" "$@" </dev/null >"$LOG_FILE" 2>&1 &
+fi
+AGENT_PID=$!
+echo "$AGENT_PID" > "$PID_FILE"
+
+TRIES=0
+REG_LINE=""
+while [ "$TRIES" -lt 25 ]; do
+  if [ -f "$LOG_FILE" ]; then
+    REG_LINE=$(grep '^REGISTERED ' "$LOG_FILE" 2>/dev/null | head -n 1 || true)
+    if [ -n "$REG_LINE" ]; then
+      break
+    fi
+  fi
+  if ! kill -0 "$AGENT_PID" 2>/dev/null; then
+    break
+  fi
+  TRIES=$((TRIES + 1))
+  sleep 0.2 2>/dev/null || sleep 1
+done
+
+if [ -n "$REG_LINE" ]; then
+  echo "[ops-agent] Connected! $REG_LINE runner=$RUNTIME pid=$AGENT_PID idle=${IDLE}m"
+  echo "[ops-agent] Stop manually anytime: kill $AGENT_PID (auto-cleans $WORKDIR)"
+  exit 0
+fi
+
+echo "[ops-agent] Failed to register with Hub ($HUB). Log output:" >&2
+if [ -f "$LOG_FILE" ]; then
+  tail -n 20 "$LOG_FILE" >&2 || true
+fi
+kill "$AGENT_PID" 2>/dev/null || true
+rm -rf "$WORKDIR"
+exit 1

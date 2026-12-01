@@ -1,0 +1,820 @@
+#!/usr/bin/env python3
+"""End-to-end test suite for Ops MCP Hub, agents, and stdio bridge."""
+
+from __future__ import annotations
+
+import base64
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR))
+
+import hub  # noqa: E402
+
+
+class OpsMcpHubE2ETest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.admin_token = "test_admin_token_123456"
+        self.state = hub.HubState(token=self.admin_token, offline_after=45)
+        self.server = hub.OpsHubServer(("127.0.0.1", 0), self.state)
+        self.port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.spawned_procs: list[subprocess.Popen] = []
+        self.temp_dirs: list[Path] = []
+
+    def tearDown(self) -> None:
+        for proc in self.spawned_procs:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+        for d in self.temp_dirs:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def _http(
+        self,
+        path: str,
+        method: str = "GET",
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: int = 10,
+    ) -> tuple[int, dict[str, str], bytes]:
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=body,
+            headers=headers or {},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read()
+
+    def _mcp_call(
+        self,
+        payload: dict,
+        session_id: str = "",
+        token: str | None = None,
+    ) -> tuple[int, dict[str, str], dict | None]:
+        hdrs = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        tok = self.admin_token if token is None else token
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+        if session_id:
+            hdrs["Mcp-Session-Id"] = session_id
+
+        status, resp_hdrs, raw = self._http(
+            "/mcp",
+            method="POST",
+            body=json.dumps(payload).encode("utf-8"),
+            headers=hdrs,
+            timeout=35,
+        )
+        parsed = json.loads(raw.decode("utf-8")) if raw else None
+        return status, resp_hdrs, parsed
+
+    def _tool_call(self, name: str, arguments: dict, session_id: str = "") -> dict:
+        status, _, data = self._mcp_call(
+            {
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            },
+            session_id=session_id,
+        )
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(data)
+        result = data["result"]
+        text = result["content"][0]["text"]
+        return {"isError": result.get("isError", False), "data": json.loads(text)}
+
+    def _wait_for_target(self, target_name: str, timeout_s: float = 8.0) -> dict:
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            res = self._tool_call("list_targets", {})
+            for t in res["data"]["targets"]:
+                if t["name"] == target_name and t["status"] == "online":
+                    return t
+            time.sleep(0.1)
+        self.fail(f"Timed out waiting for target '{target_name}' to come online")
+
+    def test_normalize_target_name(self) -> None:
+        self.assertEqual(hub.normalize_target_name("order-api-7f8b9c6d4-xk2p9"), "order-api")
+        self.assertEqual(hub.normalize_target_name("pay-svc-6d9c8b7f5a-9m2kz"), "pay-svc")
+        self.assertEqual(hub.normalize_target_name("redis-0"), "redis-0")
+        self.assertEqual(hub.normalize_target_name("web-01.prod"), "web-01.prod")
+        self.assertEqual(hub.normalize_target_name("order-api-7f8b9c6d4-xk2p9", "custom_name"), "custom_name")
+
+    def test_auth_and_static_script_lf_normalization(self) -> None:
+        # Unauthorized MCP & SSE
+        st_mcp, _, _ = self._mcp_call({"jsonrpc": "2.0", "id": 1, "method": "ping"}, token="")
+        self.assertEqual(st_mcp, 401)
+        st_sse, _, _ = self._http("/sse")
+        self.assertEqual(st_sse, 401)
+
+        # Bad join code rejected
+        st_reg, _, reg_body = self._http(
+            "/api/agent/register?proto=json",
+            method="POST",
+            body=json.dumps({"code": "000000", "hostname": "h1"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_reg, 403)
+        self.assertFalse(json.loads(reg_body.decode("utf-8"))["ok"])
+
+        # Static download endpoints have LF only and injected hub URL
+        st_join, _, join_bytes = self._http("/join.sh", headers={"Host": f"127.0.0.1:{self.port}"})
+        self.assertEqual(st_join, 200)
+        self.assertNotIn(b"\r\n", join_bytes)
+        self.assertIn(f"http://127.0.0.1:{self.port}".encode("utf-8"), join_bytes)
+
+        for fname in ("agent.py", "agent.mjs", "agent.sh"):
+            st_dl, _, dl_bytes = self._http(f"/dl/{fname}")
+            self.assertEqual(st_dl, 200)
+            self.assertNotIn(b"\r\n", dl_bytes)
+
+    def test_streamable_http_and_python_agent_e2e(self) -> None:
+        # Initialize & notifications/initialized & ping & tools/list
+        st, hdrs, init_res = self._mcp_call({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test"}},
+        })
+        self.assertEqual(st, 200)
+        sid = hdrs.get("Mcp-Session-Id", "")
+        self.assertTrue(sid)
+        self.assertEqual(init_res["result"]["serverInfo"]["name"], "ops-mcp-hub")
+
+        st_notif, _, notif_body = self._mcp_call(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            session_id=sid,
+        )
+        self.assertEqual(st_notif, 202)
+        self.assertIsNone(notif_body)
+
+        st_ping, _, ping_res = self._mcp_call({"jsonrpc": "2.0", "id": 2, "method": "ping"}, session_id=sid)
+        self.assertEqual(st_ping, 200)
+        self.assertEqual(ping_res["result"], {})
+
+        st_tools, _, tools_res = self._mcp_call({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, session_id=sid)
+        self.assertEqual(st_tools, 200)
+        tool_names = {t["name"] for t in tools_res["result"]["tools"]}
+        self.assertEqual(
+            tool_names,
+            {
+                "create_join_command",
+                "list_targets",
+                "exec_cmd",
+                "read_file",
+                "upload_file",
+                "disconnect_target",
+                "list_join_codes",
+                "revoke_join_code",
+                "renew_join_code",
+                "check_hub_update",
+            },
+        )
+
+        # Generate join code
+        join_res = self._tool_call("create_join_command", {"name": "py-svc", "ttl_minutes": 5}, session_id=sid)
+        self.assertFalse(join_res["isError"])
+        code = join_res["data"]["code"]
+        self.assertIn(code, join_res["data"]["commands"]["wget"])
+
+        # Launch real python agent in an ops-agent-* temp dir
+        tmp_parent = Path(tempfile.mkdtemp(prefix="mcp_test_py_"))
+        self.temp_dirs.append(tmp_parent)
+        workdir = tmp_parent / "ops-agent-9999"
+        workdir.mkdir(parents=True)
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT_DIR / "agents" / "agent.py"),
+                "--hub",
+                self.base_url,
+                "--code",
+                code,
+                "--idle",
+                "5",
+                "--workdir",
+                str(workdir),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.spawned_procs.append(proc)
+
+        target_info = self._wait_for_target("py-svc")
+        self.assertTrue(target_info["runtime"].startswith("python-"))
+
+        # Reusing single-use code must fail
+        st_reuse, _, _ = self._http(
+            "/api/agent/register?proto=json",
+            method="POST",
+            body=json.dumps({"code": code, "hostname": "dup"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_reuse, 403)
+
+        # exec_cmd
+        exec_res = self._tool_call("exec_cmd", {"target": "py-svc", "cmd": "echo hello_py_agent"}, session_id=sid)
+        self.assertFalse(exec_res["isError"])
+        self.assertIn("hello_py_agent", exec_res["data"]["stdout"])
+
+        # Denylist check
+        deny_res = self._tool_call("exec_cmd", {"target": "py-svc", "cmd": "rm -rf /"}, session_id=sid)
+        self.assertTrue(deny_res["isError"])
+        self.assertIn("refusing", deny_res["data"]["error"])
+
+        # upload_file + read_file with grep & tail_lines
+        log_path = str(tmp_parent / "app.log")
+        upload_res = self._tool_call(
+            "upload_file",
+            {
+                "target": "py-svc",
+                "remote_path": log_path,
+                "content": "INFO boot\nERROR db timeout\nINFO retry\nERROR redis lost\n",
+            },
+            session_id=sid,
+        )
+        self.assertFalse(upload_res["isError"])
+
+        read_res = self._tool_call(
+            "read_file",
+            {"target": "py-svc", "path": log_path, "grep": "ERROR", "tail_lines": 1},
+            session_id=sid,
+        )
+        self.assertFalse(read_res["isError"])
+        self.assertEqual(read_res["data"]["returned_lines"], 1)
+        self.assertIn("redis lost", read_res["data"]["content"])
+
+        # disconnect_target stops agent and cleans workdir
+        disc_res = self._tool_call("disconnect_target", {"target": "py-svc"}, session_id=sid)
+        self.assertFalse(disc_res["isError"])
+        proc.wait(timeout=8)
+        self.assertEqual(proc.returncode, 0)
+        self.assertFalse(workdir.exists(), "Agent should auto-clean ops-agent-* workdir on shutdown")
+
+        # DELETE /mcp closes session
+        st_del, _, _ = self._http(
+            "/mcp",
+            method="DELETE",
+            headers={"Authorization": f"Bearer {self.admin_token}", "Mcp-Session-Id": sid},
+        )
+        self.assertEqual(st_del, 204)
+
+    def test_node_agent_e2e(self) -> None:
+        join_res = self._tool_call("create_join_command", {"name": "node-svc"})
+        code = join_res["data"]["code"]
+
+        tmp_parent = Path(tempfile.mkdtemp(prefix="mcp_test_node_"))
+        self.temp_dirs.append(tmp_parent)
+        workdir = tmp_parent / "ops-agent-node1"
+        workdir.mkdir(parents=True)
+
+        proc = subprocess.Popen(
+            [
+                "node",
+                str(ROOT_DIR / "agents" / "agent.mjs"),
+                "--hub",
+                self.base_url,
+                "--code",
+                code,
+                "--idle",
+                "5",
+                "--workdir",
+                str(workdir),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.spawned_procs.append(proc)
+
+        info = self._wait_for_target("node-svc")
+        self.assertTrue(info["runtime"].startswith("node-"))
+
+        exec_res = self._tool_call("exec_cmd", {"target": "node-svc", "cmd": "echo hello_node_agent"})
+        self.assertFalse(exec_res["isError"])
+        self.assertIn("hello_node_agent", exec_res["data"]["stdout"])
+
+        target_file = str(tmp_parent / "sub" / "hello.txt")
+        up_res = self._tool_call(
+            "upload_file",
+            {"target": "node-svc", "remote_path": target_file, "content": "line1\nline2\n"},
+        )
+        self.assertFalse(up_res["isError"])
+
+        rd_res = self._tool_call("read_file", {"target": "node-svc", "path": target_file, "tail_lines": 1})
+        self.assertFalse(rd_res["isError"])
+        self.assertIn("line2", rd_res["data"]["content"])
+
+        disc_res = self._tool_call("disconnect_target", {"target": "node-svc"})
+        self.assertFalse(disc_res["isError"])
+        proc.wait(timeout=8)
+        self.assertEqual(proc.returncode, 0)
+        self.assertFalse(workdir.exists())
+
+    def test_line_protocol_and_pod_takeover_and_replica_suffix(self) -> None:
+        # 1. Register first pod via line protocol -> auto strips K8s pod suffix to "order-api"
+        c1 = self.state.create_join_code()["code"]
+        reg1_body = (
+            f"code={c1}\n"
+            f"hostname=order-api-7f8b9c6d4-xk2p9\n"
+            f"os=Linux\n"
+            f"arch=x86_64\n"
+            f"runtime=posix-sh\n"
+            f"cwd_b64={base64.b64encode(b'/app').decode('ascii')}\n"
+            f"user=app\n"
+        ).encode("utf-8")
+        st1, _, raw1 = self._http("/api/agent/register?proto=line", method="POST", body=reg1_body)
+        self.assertEqual(st1, 200)
+        kv1 = hub._parse_line_kv(raw1)
+        self.assertEqual(kv1["STATUS"], "OK")
+        self.assertEqual(kv1["TARGET_NAME"], "order-api")
+        aid1 = kv1["AGENT_ID"]
+        tok1 = kv1["AGENT_TOKEN"]
+
+        # 2. Live replica with same pod prefix gets "order-api-2"
+        c2 = self.state.create_join_code()["code"]
+        st2, _, raw2 = self._http(
+            "/api/agent/register?proto=json",
+            method="POST",
+            body=json.dumps({"code": c2, "hostname": "order-api-7f8b9c6d4-zz999"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st2, 200)
+        self.assertEqual(json.loads(raw2.decode("utf-8"))["target_name"], "order-api-2")
+
+        # 3. Line protocol poll & result round-trip
+        result_box: dict = {}
+
+        def _call_exec() -> None:
+            result_box["res"] = self._tool_call("exec_cmd", {"target": aid1, "cmd": "uname -a"})
+
+        t = threading.Thread(target=_call_exec, daemon=True)
+        t.start()
+
+        pst, _, praw = self._http(
+            f"/api/agent/poll?id={aid1}&wait=5&proto=line",
+            headers={"Authorization": f"Bearer {tok1}"},
+        )
+        self.assertEqual(pst, 200)
+        pkv = hub._parse_line_kv(praw)
+        self.assertEqual(pkv["ACTION"], "exec_cmd")
+        tid = pkv["TASK_ID"]
+        self.assertEqual(base64.b64decode(pkv["CMD_B64"]).decode("utf-8"), "uname -a")
+
+        res_body = (
+            f"OK=1\nEXIT_CODE=0\nTRUNCATED=0\n"
+            f"STDOUT_B64={base64.b64encode(b'Linux container 5.15').decode('ascii')}\n"
+            f"STDERR_B64=\nERROR_B64=\n"
+        ).encode("utf-8")
+        rst, _, _ = self._http(
+            f"/api/agent/result?proto=line&id={aid1}&task_id={tid}",
+            method="POST",
+            body=res_body,
+            headers={"Authorization": f"Bearer {tok1}"},
+        )
+        self.assertEqual(rst, 200)
+        t.join(timeout=5)
+        self.assertIn("Linux container 5.15", result_box["res"]["data"]["stdout"])
+
+        # 4. Mark first agent offline, then new rebuilt pod takes over exact name "order-api"
+        with self.state.lock:
+            self.state.agents[aid1].disconnected = True
+
+        c3 = self.state.create_join_code()["code"]
+        st3, _, raw3 = self._http(
+            "/api/agent/register?proto=json",
+            method="POST",
+            body=json.dumps({"code": c3, "hostname": "order-api-8a1b2c3d4-new11"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st3, 200)
+        self.assertEqual(json.loads(raw3.decode("utf-8"))["target_name"], "order-api")
+
+    def test_legacy_sse_and_stdio_bridge(self) -> None:
+        # Legacy SSE flow
+        req = urllib.request.Request(f"{self.base_url}/sse?token={self.admin_token}")
+        with urllib.request.urlopen(req, timeout=10) as sse_resp:
+            self.assertEqual(sse_resp.status, 200)
+            ev1 = sse_resp.readline().decode("utf-8").strip()
+            data1 = sse_resp.readline().decode("utf-8").strip()
+            _ = sse_resp.readline()
+            self.assertEqual(ev1, "event: endpoint")
+            self.assertTrue(data1.startswith("data: /messages?session_id="))
+            msg_path = data1[len("data: "):]
+
+            post_st, _, _ = self._http(
+                msg_path,
+                method="POST",
+                body=json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/list"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(post_st, 202)
+
+            ev2 = sse_resp.readline().decode("utf-8").strip()
+            data2 = sse_resp.readline().decode("utf-8").strip()
+            self.assertEqual(ev2, "event: message")
+            msg_json = json.loads(data2[len("data: "):])
+            self.assertEqual(msg_json["id"], 11)
+            self.assertEqual(len(msg_json["result"]["tools"]), 10)
+
+        # Stdio bridge flow
+        bridge_input = (
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}) + "\n"
+            + json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_targets", "arguments": {}}}) + "\n"
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT_DIR / "mcp_stdio_bridge.py"),
+                "--url",
+                f"{self.base_url}/mcp",
+                "--token",
+                self.admin_token,
+            ],
+            input=bridge_input,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        out_lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+        self.assertEqual(len(out_lines), 2)
+        self.assertEqual(out_lines[0]["id"], 1)
+        self.assertEqual(out_lines[1]["id"], 2)
+        list_payload = json.loads(out_lines[1]["result"]["content"][0]["text"])
+        self.assertEqual(list_payload["count"], 0)
+
+    def test_join_code_lifecycle_and_admin_web_api(self) -> None:
+        # Web UI HTML endpoints
+        for ui_path in ("/", "/admin", "/admin/"):
+            st, hdrs, body = self._http(ui_path)
+            self.assertEqual(st, 200)
+            self.assertIn("text/html", hdrs.get("Content-Type", ""))
+            self.assertIn("Ops MCP Hub", body.decode("utf-8"))
+
+        # Admin endpoints reject unauthorized calls
+        for api_path in ("/api/admin/overview", "/api/admin/codes", "/api/admin/targets"):
+            st_unauth, _, _ = self._http(api_path)
+            self.assertEqual(st_unauth, 401)
+
+        admin_hdrs = {
+            "Authorization": f"Bearer {self.admin_token}",
+            "Content-Type": "application/json",
+        }
+
+        # Create 3 codes: A (will be used), B (will be revoked), C (will expire)
+        code_a = self._tool_call("create_join_command", {"name": "web-svc", "max_uses": 1})["data"]["code"]
+        code_b = self._tool_call("create_join_command", {"name": "rev-svc"})["data"]["code"]
+        code_c = self._tool_call("create_join_command", {"name": "exp-svc"})["data"]["code"]
+
+        listed_init = self._tool_call("list_join_codes", {})["data"]
+        self.assertEqual(listed_init["summary"]["active"], 3)
+        by_code = {item["code"]: item for item in listed_init["codes"]}
+        self.assertEqual(by_code[code_a]["status"], "active")
+        self.assertEqual(by_code[code_a]["uses"], 0)
+        self.assertIsNotNone(by_code[code_a]["commands"])
+
+        # Register an agent using code A -> status becomes "used"
+        st_reg_a, _, raw_reg_a = self._http(
+            "/api/agent/register?proto=json",
+            method="POST",
+            body=json.dumps({"code": code_a, "hostname": "pod-a"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_reg_a, 200)
+        aid_a = json.loads(raw_reg_a.decode("utf-8"))["agent_id"]
+
+        # Reusing code A fails with 403
+        st_reuse_a, _, _ = self._http(
+            "/api/agent/register?proto=json",
+            method="POST",
+            body=json.dumps({"code": code_a, "hostname": "pod-a-dup"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_reuse_a, 403)
+
+        # Revoke code B via MCP tool
+        rev_res = self._tool_call("revoke_join_code", {"code": code_b})
+        self.assertFalse(rev_res["isError"])
+        self.assertEqual(rev_res["data"]["status"], "revoked")
+
+        st_reg_b, _, raw_reg_b = self._http(
+            "/api/agent/register?proto=json",
+            method="POST",
+            body=json.dumps({"code": code_b, "hostname": "pod-b"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_reg_b, 403)
+        self.assertIn("revoked", json.loads(raw_reg_b.decode("utf-8"))["error"])
+
+        # Backdate code C expiration
+        with self.state.lock:
+            self.state.join_codes[code_c]["expires_at"] = time.time() - 5
+
+        st_reg_c, _, _ = self._http(
+            "/api/agent/register?proto=json",
+            method="POST",
+            body=json.dumps({"code": code_c, "hostname": "pod-c"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_reg_c, 403)
+
+        # Inspect list_join_codes summary & registered target link
+        listed_after = self._tool_call("list_join_codes", {})["data"]
+        self.assertEqual(listed_after["summary"]["active"], 0)
+        self.assertEqual(listed_after["summary"]["used"], 1)
+        self.assertEqual(listed_after["summary"]["revoked"], 1)
+        self.assertEqual(listed_after["summary"]["expired"], 1)
+        by_code_after = {item["code"]: item for item in listed_after["codes"]}
+        self.assertEqual(by_code_after[code_a]["status"], "used")
+        self.assertEqual(by_code_after[code_a]["uses"], 1)
+        self.assertEqual(by_code_after[code_a]["registered_targets"][0]["name"], "web-svc")
+        self.assertEqual(by_code_after[code_b]["status"], "revoked")
+        self.assertEqual(by_code_after[code_c]["status"], "expired")
+
+        # Filter via HTTP /api/admin/codes?status=used
+        st_used, _, raw_used = self._http("/api/admin/codes?status=used", headers=admin_hdrs)
+        self.assertEqual(st_used, 200)
+        used_data = json.loads(raw_used.decode("utf-8"))
+        self.assertEqual(used_data["count"], 1)
+        self.assertEqual(used_data["codes"][0]["code"], code_a)
+
+        # Overview & targets APIs
+        st_ov, _, raw_ov = self._http("/api/admin/overview", headers=admin_hdrs)
+        self.assertEqual(st_ov, 200)
+        ov_data = json.loads(raw_ov.decode("utf-8"))
+        self.assertEqual(ov_data["online_targets"], 1)
+        self.assertEqual(ov_data["code_counts"]["used"], 1)
+
+        st_tgt, _, raw_tgt = self._http("/api/admin/targets", headers=admin_hdrs)
+        self.assertEqual(st_tgt, 200)
+        tgt_data = json.loads(raw_tgt.decode("utf-8"))
+        self.assertEqual(tgt_data["count"], 1)
+        self.assertEqual(tgt_data["targets"][0]["agent_id"], aid_a)
+
+        # /api/admin/exec denylist check returns 400
+        st_deny, _, raw_deny = self._http(
+            "/api/admin/exec",
+            method="POST",
+            body=json.dumps({"target": "web-svc", "cmd": "rm -rf /"}).encode("utf-8"),
+            headers=admin_hdrs,
+        )
+        self.assertEqual(st_deny, 400)
+        self.assertIn("refusing", json.loads(raw_deny.decode("utf-8"))["error"])
+
+        # Purge inactive codes -> removes all 3
+        st_purge_c, _, raw_purge_c = self._http("/api/admin/codes/purge", method="POST", body=b"{}", headers=admin_hdrs)
+        self.assertEqual(st_purge_c, 200)
+        self.assertEqual(json.loads(raw_purge_c.decode("utf-8"))["removed"], 3)
+
+        # Mark target offline and purge offline targets
+        with self.state.lock:
+            self.state.agents[aid_a].disconnected = True
+        st_purge_t, _, raw_purge_t = self._http("/api/admin/targets/purge", method="POST", body=b"{}", headers=admin_hdrs)
+        self.assertEqual(st_purge_t, 200)
+        self.assertEqual(json.loads(raw_purge_t.decode("utf-8"))["removed"], 1)
+
+    def test_join_code_renewal(self) -> None:
+        admin_hdrs = {
+            "Authorization": f"Bearer {self.admin_token}",
+            "Content-Type": "application/json",
+        }
+
+        # 1. Renew active code via MCP tool (default +30 min) and HTTP API (+30 min)
+        created = self._tool_call("create_join_command", {"name": "renew-svc", "ttl_minutes": 10})["data"]
+        code = created["code"]
+
+        renew_mcp = self._tool_call("renew_join_code", {"code": code})
+        self.assertFalse(renew_mcp["isError"])
+        d1 = renew_mcp["data"]
+        self.assertEqual(d1["extended_minutes"], 30)
+        self.assertEqual(d1["renew_count"], 1)
+        self.assertEqual(d1["ttl_minutes"], 40)
+        self.assertGreaterEqual(d1["remaining_seconds"], 39 * 60)
+        self.assertIn(code, d1["commands"]["wget"])
+
+        st_http, _, raw_http = self._http(
+            "/api/admin/codes/renew",
+            method="POST",
+            body=json.dumps({"code": code, "extend_minutes": 30}).encode("utf-8"),
+            headers=admin_hdrs,
+        )
+        self.assertEqual(st_http, 200)
+        d2 = json.loads(raw_http.decode("utf-8"))
+        self.assertEqual(d2["renew_count"], 2)
+        self.assertEqual(d2["ttl_minutes"], 70)
+        self.assertGreaterEqual(d2["remaining_seconds"], 69 * 60)
+
+        # 2. Expired unused code can be revived with +30 min renewal and used to register
+        exp_code = self._tool_call("create_join_command", {"name": "revive-svc", "ttl_minutes": 1})["data"]["code"]
+        with self.state.lock:
+            self.state.join_codes[exp_code]["expires_at"] = time.time() - 60
+
+        revived = self._tool_call("renew_join_code", {"code": exp_code, "extend_minutes": 30})
+        self.assertFalse(revived["isError"])
+        self.assertEqual(revived["data"]["previous_status"], "expired")
+        self.assertEqual(revived["data"]["status"], "active")
+        self.assertGreaterEqual(revived["data"]["remaining_seconds"], 29 * 60)
+
+        st_reg, _, _ = self._http(
+            "/api/agent/register?proto=json",
+            method="POST",
+            body=json.dumps({"code": exp_code, "hostname": "pod-revived"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_reg, 200)
+
+        # 3. Used code cannot be renewed
+        fail_used = self._tool_call("renew_join_code", {"code": exp_code})
+        self.assertTrue(fail_used["isError"])
+        self.assertIn("used", fail_used["data"]["error"])
+
+        # 4. Revoked code cannot be renewed
+        rev_code = self._tool_call("create_join_command", {"name": "rev-renew"})["data"]["code"]
+        self._tool_call("revoke_join_code", {"code": rev_code})
+        st_rev_renew, _, raw_rev_renew = self._http(
+            "/api/admin/codes/renew",
+            method="POST",
+            body=json.dumps({"code": rev_code}).encode("utf-8"),
+            headers=admin_hdrs,
+        )
+        self.assertEqual(st_rev_renew, 400)
+        self.assertIn("revoked", json.loads(raw_rev_renew.decode("utf-8"))["error"])
+
+    def test_github_release_check_and_one_click_update(self) -> None:
+        # Build a valid .tar.gz release archive in memory
+        tar_buf = io.BytesIO()
+        updated_hub_py = (
+            'SERVER_VERSION = "9.9.9"\n'
+            "def ping():\n"
+            '    return "ok"\n'
+        ).encode("utf-8")
+        updated_html = b"<html><body>Ops MCP Hub v9.9.9</body></html>"
+        updated_join = b"#!/bin/sh\necho join v9.9.9\n"
+
+        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+            for rel_path, content in [
+                ("ops-mcp-hub-v9.9.9/hub.py", updated_hub_py),
+                ("ops-mcp-hub-v9.9.9/web/index.html", updated_html),
+                ("ops-mcp-hub-v9.9.9/agents/join.sh", updated_join),
+            ]:
+                ti = tarfile.TarInfo(name=rel_path)
+                ti.size = len(content)
+                ti.mode = 0o755
+                tf.addfile(ti, io.BytesIO(content))
+        tar_bytes = tar_buf.getvalue()
+
+        class MockGitHubHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                host_hdr = self.headers.get("Host", "127.0.0.1")
+                base_http = f"http://{host_hdr}"
+                rel_obj = {
+                    "tag_name": "v9.9.9",
+                    "name": "v9.9.9",
+                    "body": "Release notes for v9.9.9",
+                    "html_url": "https://github.com/Jeanbin/mcp_hub/releases/tag/v9.9.9",
+                    "published_at": "2026-12-01T12:00:00Z",
+                    "prerelease": False,
+                    "assets": [
+                        {
+                            "name": "ops-mcp-hub-v9.9.9.tar.gz",
+                            "browser_download_url": f"{base_http}/download/ops-mcp-hub-v9.9.9.tar.gz",
+                        }
+                    ],
+                }
+                if self.path in (
+                    "/repos/Jeanbin/mcp_hub/releases/latest",
+                    "/repos/Jeanbin/mcp_hub/releases/tags/v9.9.9",
+                ):
+                    body = json.dumps(rel_obj).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/repos/Jeanbin/mcp_hub/releases?"):
+                    body = json.dumps([rel_obj]).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/download/ops-mcp-hub-v9.9.9.tar.gz":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/gzip")
+                    self.send_header("Content-Length", str(len(tar_bytes)))
+                    self.end_headers()
+                    self.wfile.write(tar_bytes)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        mock_gh = HTTPServer(("127.0.0.1", 0), MockGitHubHandler)
+        mock_port = mock_gh.server_address[1]
+        mock_thread = threading.Thread(target=mock_gh.serve_forever, daemon=True)
+        mock_thread.start()
+
+        install_dir = Path(tempfile.mkdtemp(prefix="mcp_upd_target_"))
+        self.temp_dirs.append(install_dir)
+        (install_dir / "hub.py").write_text('SERVER_VERSION = "0.2.0"\n', encoding="utf-8")
+
+        try:
+            self.state.github_api_base = f"http://127.0.0.1:{mock_port}"
+            self.state.install_dir = install_dir
+            admin_hdrs = {
+                "Authorization": f"Bearer {self.admin_token}",
+                "Content-Type": "application/json",
+            }
+
+            # Check via HTTP API
+            st_chk, _, raw_chk = self._http("/api/admin/update/check?include_releases=true", headers=admin_hdrs)
+            self.assertEqual(st_chk, 200)
+            chk_data = json.loads(raw_chk.decode("utf-8"))
+            self.assertTrue(chk_data["ok"])
+            self.assertTrue(chk_data["has_update"])
+            self.assertEqual(chk_data["tag_name"], "v9.9.9")
+            self.assertEqual(len(chk_data["releases"]), 1)
+
+            # Check via MCP tool
+            mcp_chk = self._tool_call("check_hub_update", {"include_releases": True})
+            self.assertFalse(mcp_chk["isError"])
+            self.assertTrue(mcp_chk["data"]["has_update"])
+
+            # Apply update via HTTP API (without process restart)
+            st_apply, _, raw_apply = self._http(
+                "/api/admin/update/apply",
+                method="POST",
+                body=json.dumps({"restart": False}).encode("utf-8"),
+                headers=admin_hdrs,
+            )
+            self.assertEqual(st_apply, 200)
+            apply_data = json.loads(raw_apply.decode("utf-8"))
+            self.assertTrue(apply_data["ok"])
+            self.assertTrue(apply_data["updated"])
+            self.assertEqual(apply_data["updated_version"], "9.9.9")
+            self.assertIn("9.9.9", (install_dir / "hub.py").read_text(encoding="utf-8"))
+            self.assertTrue((install_dir / ".update_backup" / "hub.py").is_file())
+            self.assertNotIn(b"\r\n", (install_dir / "agents" / "join.sh").read_bytes())
+
+            # Path traversal archive must be rejected
+            bad_tar = Path(tempfile.mkdtemp(prefix="mcp_bad_tar_"))
+            self.temp_dirs.append(bad_tar)
+            bad_arc = bad_tar / "evil.tar.gz"
+            with tarfile.open(bad_arc, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="../../evil.txt")
+                ti.size = 4
+                tf.addfile(ti, io.BytesIO(b"evil"))
+            with self.assertRaises(ValueError):
+                hub._safe_extract_archive(bad_arc, bad_tar / "out")
+        finally:
+            mock_gh.shutdown()
+            mock_gh.server_close()
+            mock_thread.join(timeout=3)
+
+
+if __name__ == "__main__":
+    unittest.main()

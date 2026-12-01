@@ -1,0 +1,1689 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ops MCP Hub · 运维接入控制台</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #1e293b;
+      --surface-3: #0f172a;
+      --border: #263248;
+      --border-soft: rgba(148, 163, 184, 0.14);
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --text-dim: #64748b;
+      --primary: #6366f1;
+      --primary-hover: #4f46e5;
+      --emerald: #10b981;
+      --emerald-bg: rgba(16, 185, 129, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.14);
+      --rose: #f43f5e;
+      --rose-bg: rgba(244, 63, 94, 0.14);
+      --sky: #38bdf8;
+      --sky-bg: rgba(56, 189, 248, 0.14);
+      --slate-bg: rgba(148, 163, 184, 0.14);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      --radius: 12px;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code, pre, .mono { font-family: var(--mono); }
+
+    .hidden { display: none !important; }
+
+    /* Login Overlay */
+    .login-wrap {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: radial-gradient(circle at top, rgba(99, 102, 241, 0.16), transparent 48%), var(--bg);
+    }
+    .login-card {
+      width: 100%;
+      max-width: 440px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+    .brand-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(99, 102, 241, 0.16);
+      color: #a5b4fc;
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 12px;
+    }
+    .login-card h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; }
+    .login-card p { margin: 0 0 20px; color: var(--text-muted); font-size: 13px; }
+
+    /* Form Controls */
+    .field { display: flex; flex-direction: column; gap: 6px; }
+    .field label { font-size: 12px; font-weight: 600; color: var(--text-muted); }
+    input[type="text"], input[type="password"], input[type="number"], select, textarea {
+      width: 100%;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    textarea { font-family: var(--mono); resize: vertical; min-height: 120px; }
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.18);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      background: var(--surface-2);
+      color: var(--text);
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) { filter: brightness(1.12); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); filter: none; }
+    .btn-ghost { background: transparent; border-color: var(--border); color: var(--text-muted); }
+    .btn-ghost:hover:not(:disabled) { color: var(--text); border-color: #475569; }
+    .btn-danger { background: var(--rose-bg); border-color: rgba(244, 63, 94, 0.35); color: #fda4af; }
+    .btn-emerald { background: var(--emerald-bg); border-color: rgba(16, 185, 129, 0.35); color: #6ee7b7; }
+    .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 6px; }
+
+    /* App Layout */
+    .app-shell {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 20px 24px 48px;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 16px 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      margin-bottom: 18px;
+    }
+    .topbar-left { display: flex; flex-direction: column; gap: 4px; }
+    .topbar-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .topbar-title h1 { margin: 0; font-size: 18px; font-weight: 700; }
+    .topbar-meta { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-muted); }
+    .topbar-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+    .switch-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-3);
+      font-size: 12px;
+      color: var(--text-muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    .switch-pill input { width: auto; margin: 0; accent-color: var(--primary); }
+
+    /* KPI Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+    }
+    .kpi-label { font-size: 12px; color: var(--text-muted); margin-bottom: 6px; }
+    .kpi-value { font-size: 28px; font-weight: 700; line-height: 1.1; }
+    .kpi-sub { font-size: 12px; color: var(--text-dim); margin-top: 6px; }
+
+    /* Tabs */
+    .tabs-bar {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 18px;
+      padding-bottom: 10px;
+    }
+    .tab-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--text-muted);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .tab-btn:hover { color: var(--text); background: rgba(148, 163, 184, 0.08); }
+    .tab-btn.active {
+      background: rgba(99, 102, 241, 0.16);
+      border-color: rgba(99, 102, 241, 0.45);
+      color: #c7d2fe;
+    }
+    .tab-count {
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.18);
+      color: var(--text);
+    }
+
+    /* Cards & Panels */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    .card-title { margin: 0; font-size: 15px; font-weight: 700; }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: 2fr 1fr 1fr 1fr auto;
+      gap: 12px;
+      align-items: end;
+    }
+
+    .filter-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .filter-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+    .pill-btn {
+      border: 1px solid var(--border);
+      background: var(--surface-3);
+      color: var(--text-muted);
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 12px;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    .pill-btn.active {
+      background: rgba(99, 102, 241, 0.2);
+      border-color: var(--primary);
+      color: #c7d2fe;
+    }
+
+    /* Status Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      white-space: nowrap;
+    }
+    .badge-active, .badge-online { background: var(--emerald-bg); color: #6ee7b7; }
+    .badge-used { background: var(--sky-bg); color: #7dd3fc; }
+    .badge-expired, .badge-offline { background: var(--slate-bg); color: #cbd5e1; }
+    .badge-revoked { background: var(--rose-bg); color: #fda4af; }
+    .badge-warn { background: var(--amber-bg); color: #fcd34d; }
+
+    /* Table */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td {
+      text-align: left;
+      padding: 11px 10px;
+      border-bottom: 1px solid var(--border-soft);
+      vertical-align: top;
+    }
+    th {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      font-weight: 700;
+      background: rgba(15, 23, 42, 0.5);
+    }
+    tr:hover td { background: rgba(148, 163, 184, 0.03); }
+    .code-chip {
+      font-family: var(--mono);
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: #e2e8f0;
+    }
+    .subtext { font-size: 12px; color: var(--text-muted); }
+    .actions-cell { display: flex; gap: 6px; flex-wrap: wrap; }
+
+    /* Banner for newly created code */
+    .cmd-banner {
+      margin-top: 14px;
+      padding: 14px;
+      border-radius: 10px;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      background: rgba(16, 185, 129, 0.08);
+    }
+    .cmd-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 8px;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .cmd-row code {
+      flex: 1;
+      overflow-x: auto;
+      white-space: nowrap;
+      font-size: 12px;
+      color: #e2e8f0;
+    }
+
+    /* Quick Ops */
+    .ops-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 16px;
+    }
+    .chips-row { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 12px; }
+    .preset-chip {
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-family: var(--mono);
+      cursor: pointer;
+    }
+    .preset-chip:hover { color: var(--text); border-color: var(--primary); }
+    .terminal-box {
+      margin-top: 12px;
+      background: #060a14;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.55;
+      max-height: 360px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #e2e8f0;
+    }
+    .pre-code {
+      background: #060a14;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      font-family: var(--mono);
+      font-size: 12px;
+      overflow-x: auto;
+      margin: 0;
+      color: #e2e8f0;
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 36px 16px;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+
+    .error-text { color: #fda4af; font-size: 12px; margin-top: 10px; }
+
+    /* Toast */
+    .toast-box {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 999;
+    }
+    .toast {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.4);
+    }
+    .toast.ok { border-color: rgba(16, 185, 129, 0.5); }
+    .toast.err { border-color: rgba(244, 63, 94, 0.5); color: #fecdd3; }
+
+    @media (max-width: 960px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .form-grid { grid-template-columns: 1fr 1fr; }
+    }
+    @media (max-width: 600px) {
+      .kpi-grid { grid-template-columns: 1fr; }
+      .form-grid { grid-template-columns: 1fr; }
+      .app-shell { padding: 14px; }
+    }
+  </style>
+</head>
+<body>
+  <!-- Login Screen -->
+  <div id="loginView" class="login-wrap">
+    <div class="login-card">
+      <div class="brand-badge">Ops MCP Hub</div>
+      <h1>运维接入管理控制台</h1>
+      <p>请输入服务端的 <code>MCP_HUB_TOKEN</code> 登录，管理接入码、在线容器/服务器及快捷排查。</p>
+      <form id="loginForm">
+        <div class="field" style="margin-bottom: 14px;">
+          <label for="tokenInput">Bearer Token</label>
+          <input id="tokenInput" type="password" placeholder="输入 MCP_HUB_TOKEN" autocomplete="current-password" required />
+        </div>
+        <button id="loginBtn" type="submit" class="btn btn-primary" style="width: 100%;">登录控制台</button>
+        <div id="loginError" class="error-text hidden"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main Dashboard -->
+  <div id="appView" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="topbar-title">
+          <h1>Ops MCP Hub</h1>
+          <span id="versionBadge" class="badge badge-used">v0.2.0</span>
+          <span id="modeBadge" class="badge badge-active">读写模式</span>
+          <button id="checkUpdateTopBtn" type="button" class="btn btn-sm btn-ghost">检查更新</button>
+        </div>
+        <div class="topbar-meta">
+          <span>Hub 地址：<code id="hubUrlText">-</code></span>
+          <span>运行时长：<strong id="uptimeText">-</strong></span>
+          <span>离线阈值：<strong id="offlineAfterText">45s</strong></span>
+          <span>最后刷新：<span id="lastSyncText">-</span></span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <label class="switch-pill">
+          <input id="autoRefreshChk" type="checkbox" checked />
+          <span>每 5 秒自动刷新</span>
+        </label>
+        <button id="refreshNowBtn" class="btn btn-ghost">立即刷新</button>
+        <button id="logoutBtn" class="btn btn-ghost">退出登录</button>
+      </div>
+    </header>
+
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">在线目标 (Online)</div>
+        <div id="kpiOnline" class="kpi-value" style="color: var(--emerald);">0</div>
+        <div id="kpiTotalTargets" class="kpi-sub">总注册 0 台</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">离线目标 (Offline)</div>
+        <div id="kpiOffline" class="kpi-value" style="color: var(--text-muted);">0</div>
+        <div class="kpi-sub">含已主动断开记录</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">可用接入码 (Active)</div>
+        <div id="kpiActiveCodes" class="kpi-value" style="color: var(--sky);">0</div>
+        <div id="kpiCodeBreakdown" class="kpi-sub">已用 0 · 过期 0 · 撤销 0</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">MCP 活跃会话</div>
+        <div id="kpiSessions" class="kpi-value" style="color: #a5b4fc;">0</div>
+        <div id="kpiSessionSub" class="kpi-sub">Streamable 0 · SSE 0</div>
+      </div>
+    </section>
+
+    <nav class="tabs-bar">
+      <button class="tab-btn active" data-tab="codes">
+        接入码管理 <span id="tabCountCodes" class="tab-count">0</span>
+      </button>
+      <button class="tab-btn" data-tab="targets">
+        目标主机 / 容器 <span id="tabCountTargets" class="tab-count">0</span>
+      </button>
+      <button class="tab-btn" data-tab="ops">快捷运维台</button>
+      <button class="tab-btn" data-tab="config">MCP 客户端配置</button>
+      <button class="tab-btn" data-tab="update">系统更新</button>
+    </nav>
+
+    <!-- Tab 1: Join Codes -->
+    <section id="tab-codes" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">生成新接入码</h2>
+          <span class="subtext">生成后有效期与使用次数受服务端实时管控，使用完或过期自动保留记录便于追溯</span>
+        </div>
+        <form id="createCodeForm" class="form-grid">
+          <div class="field">
+            <label for="codeNameInput">逻辑名称覆盖（可选）</label>
+            <input id="codeNameInput" type="text" placeholder="留空则自动识别容器 Pod/主机名" />
+          </div>
+          <div class="field">
+            <label for="codeTtlInput">有效期（分钟）</label>
+            <input id="codeTtlInput" type="number" min="1" max="1440" value="10" />
+          </div>
+          <div class="field">
+            <label for="codeIdleInput">空闲自动退出（分钟）</label>
+            <input id="codeIdleInput" type="number" min="1" max="1440" value="30" />
+          </div>
+          <div class="field">
+            <label for="codeMaxUsesInput">可用次数</label>
+            <input id="codeMaxUsesInput" type="number" min="1" max="100" value="1" />
+          </div>
+          <button type="submit" class="btn btn-primary">生成接入码</button>
+        </form>
+
+        <div id="createdCodeBanner" class="cmd-banner hidden">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <div>
+              <strong>新接入码已生成：</strong>
+              <span id="createdCodeValue" class="code-chip"></span>
+            </div>
+            <button id="closeCreatedBannerBtn" type="button" class="btn btn-sm btn-ghost">收起</button>
+          </div>
+          <div class="cmd-row">
+            <span class="badge badge-active">wget</span>
+            <code id="createdWgetCmd"></code>
+            <button id="copyCreatedWgetBtn" type="button" class="btn btn-sm btn-emerald">复制 wget</button>
+          </div>
+          <div class="cmd-row">
+            <span class="badge badge-used">curl</span>
+            <code id="createdCurlCmd"></code>
+            <button id="copyCreatedCurlBtn" type="button" class="btn btn-sm btn-ghost">复制 curl</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="filter-bar">
+          <div class="filter-pills">
+            <button class="pill-btn active" data-code-filter="">全部</button>
+            <button class="pill-btn" data-code-filter="active">可用</button>
+            <button class="pill-btn" data-code-filter="used">已用完</button>
+            <button class="pill-btn" data-code-filter="expired">已过期</button>
+            <button class="pill-btn" data-code-filter="revoked">已撤销</button>
+          </div>
+          <button id="purgeCodesBtn" class="btn btn-sm btn-ghost">清理已失效记录</button>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>接入码</th>
+                <th>状态</th>
+                <th>使用次数</th>
+                <th>预设名 / 空闲超时</th>
+                <th>剩余时间</th>
+                <th>已接入目标</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="codesTbody"></tbody>
+          </table>
+          <div id="codesEmpty" class="empty-state hidden">暂无符合条件的接入码记录</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Targets -->
+    <section id="tab-targets" class="tab-panel hidden">
+      <div class="card">
+        <div class="filter-bar">
+          <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+            <h2 class="card-title" style="margin:0;">已注册主机与容器</h2>
+            <label class="switch-pill">
+              <input id="showOfflineChk" type="checkbox" checked />
+              <span>显示离线目标</span>
+            </label>
+          </div>
+          <button id="purgeTargetsBtn" class="btn btn-sm btn-ghost">清理离线记录</button>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>状态</th>
+                <th>逻辑名称 / Agent ID</th>
+                <th>主机名 / 来源 IP</th>
+                <th>系统 / 运行时</th>
+                <th>用户 / 工作目录</th>
+                <th>最近心跳</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="targetsTbody"></tbody>
+          </table>
+          <div id="targetsEmpty" class="empty-state hidden">当前还没有已接入的目标容器或服务器</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Quick Ops -->
+    <section id="tab-ops" class="tab-panel hidden">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">选择在线目标</h2>
+          <span class="subtext">仅支持向状态为 Online 的目标下发指令</span>
+        </div>
+        <div style="display:grid; grid-template-columns: 1fr auto; gap:12px; align-items:center;">
+          <select id="opsTargetSelect"></select>
+          <button id="opsRefreshTargetsBtn" type="button" class="btn btn-ghost">刷新目标列表</button>
+        </div>
+      </div>
+
+      <div class="ops-grid">
+        <!-- exec_cmd -->
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">执行 Shell 命令（exec_cmd）</h2>
+            <span class="subtext">内置高危命令拦截（如 rm -rf /、mkfs、reboot 等）</span>
+          </div>
+          <form id="execForm">
+            <div style="display:grid; grid-template-columns: 2fr 1fr 120px auto; gap:10px; align-items:end;">
+              <div class="field">
+                <label for="execCmdInput">Shell 命令</label>
+                <input id="execCmdInput" type="text" placeholder="例如: ps aux | head -n 20" required />
+              </div>
+              <div class="field">
+                <label for="execCwdInput">工作目录（可选）</label>
+                <input id="execCwdInput" type="text" placeholder="留空使用默认目录" />
+              </div>
+              <div class="field">
+                <label for="execTimeoutInput">超时（秒）</label>
+                <input id="execTimeoutInput" type="number" min="1" max="120" value="30" />
+              </div>
+              <button type="submit" class="btn btn-primary">执行命令</button>
+            </div>
+          </form>
+          <div class="chips-row">
+            <button type="button" class="preset-chip" data-cmd="uname -a && id">uname -a && id</button>
+            <button type="button" class="preset-chip" data-cmd="ps aux">ps aux</button>
+            <button type="button" class="preset-chip" data-cmd="df -h">df -h</button>
+            <button type="button" class="preset-chip" data-cmd="free -m">free -m</button>
+            <button type="button" class="preset-chip" data-cmd="ss -tlnp || netstat -tlnp">ss -tlnp</button>
+            <button type="button" class="preset-chip" data-cmd="env | sort">env</button>
+          </div>
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span id="execMeta" class="subtext">等待执行...</span>
+            <button id="copyExecOutBtn" type="button" class="btn btn-sm btn-ghost">复制输出</button>
+          </div>
+          <pre id="execOutput" class="terminal-box">尚未执行命令</pre>
+        </div>
+
+        <!-- read_file -->
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">查看远端文件 / 日志（read_file）</h2>
+          </div>
+          <form id="readFileForm">
+            <div style="display:grid; grid-template-columns: 2fr 110px 1fr auto; gap:10px; align-items:end;">
+              <div class="field">
+                <label for="readPathInput">文件路径</label>
+                <input id="readPathInput" type="text" placeholder="例如: /var/log/syslog 或 ./app.log" required />
+              </div>
+              <div class="field">
+                <label for="readTailInput">尾部行数</label>
+                <input id="readTailInput" type="number" min="1" max="5000" value="200" />
+              </div>
+              <div class="field">
+                <label for="readGrepInput">关键词过滤（grep，可选）</label>
+                <input id="readGrepInput" type="text" placeholder="例如: ERROR" />
+              </div>
+              <button type="submit" class="btn btn-primary">读取文件</button>
+            </div>
+          </form>
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-top:12px;">
+            <span id="readMeta" class="subtext">等待读取...</span>
+            <button id="copyReadOutBtn" type="button" class="btn btn-sm btn-ghost">复制内容</button>
+          </div>
+          <pre id="readOutput" class="terminal-box">尚未读取文件</pre>
+        </div>
+
+        <!-- upload_file -->
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">上传文件 / 诊断脚本（upload_file）</h2>
+            <span id="readonlyNotice" class="badge badge-warn hidden">Hub 当前为只读模式，上传已禁用</span>
+          </div>
+          <form id="uploadFileForm">
+            <div style="display:grid; grid-template-columns: 2fr 140px auto; gap:10px; align-items:end; margin-bottom:10px;">
+              <div class="field">
+                <label for="uploadPathInput">远端目标路径</label>
+                <input id="uploadPathInput" type="text" placeholder="例如: /tmp/check.sh" required />
+              </div>
+              <div class="field">
+                <label for="uploadChmodInput">权限（可选）</label>
+                <input id="uploadChmodInput" type="text" placeholder="如 0755" />
+              </div>
+              <button id="uploadSubmitBtn" type="submit" class="btn btn-emerald">上传写入</button>
+            </div>
+            <div class="field">
+              <label for="uploadContentInput">文件内容（UTF-8 文本）</label>
+              <textarea id="uploadContentInput" placeholder="#!/bin/sh&#10;echo hello" required></textarea>
+            </div>
+          </form>
+          <div id="uploadResult" class="subtext" style="margin-top:10px;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: MCP Config -->
+    <section id="tab-config" class="tab-panel hidden">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Antigravity / WorkBuddy MCP 客户端配置参考</h2>
+          <label class="switch-pill">
+            <input id="revealTokenChk" type="checkbox" />
+            <span>显示明文 Token</span>
+          </label>
+        </div>
+
+        <div style="margin-bottom: 18px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <strong>1. Antigravity（推荐 Stdio 本地桥接 — 写入 ~/.gemini/config/mcp_config.json）</strong>
+            <button id="copyAgyStdioBtn" type="button" class="btn btn-sm btn-primary">复制 JSON</button>
+          </div>
+          <pre id="agyStdioPre" class="pre-code"></pre>
+        </div>
+
+        <div style="margin-bottom: 18px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <strong>2. Antigravity（Streamable HTTP 直连）</strong>
+            <button id="copyAgyHttpBtn" type="button" class="btn btn-sm btn-ghost">复制 JSON</button>
+          </div>
+          <pre id="agyHttpPre" class="pre-code"></pre>
+        </div>
+
+          <div>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <strong>3. WorkBuddy（Streamable HTTP）</strong>
+              <button id="copyWbBtn" type="button" class="btn btn-sm btn-ghost">复制 JSON</button>
+            </div>
+            <pre id="wbPre" class="pre-code"></pre>
+          </div>
+        </div>
+      </section>
+
+    <!-- Tab 5: System Update -->
+    <section id="tab-update" class="tab-panel hidden">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">GitHub Release 一键更新</h2>
+            <div class="subtext">基于 GitHub Releases 检测并拉取发布包，自动备份、校验语法并重启 Hub 服务</div>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button id="checkUpdateBtn" type="button" class="btn btn-ghost">检查最新版本</button>
+            <button id="applyUpdateBtn" type="button" class="btn btn-primary" disabled>一键更新并重启</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid" style="margin-bottom: 14px;">
+          <div class="kpi-card">
+            <div class="kpi-label">当前版本</div>
+            <div id="updCurrentVer" class="kpi-value" style="font-size:22px;">v0.2.0</div>
+            <div id="updRepoLink" class="kpi-sub mono">-</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">最新 Release</div>
+            <div id="updLatestVer" class="kpi-value" style="font-size:22px; color:var(--sky);">-</div>
+            <div id="updPublishedAt" class="kpi-sub">尚未检查</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">更新状态</div>
+            <div id="updStatusText" class="kpi-value" style="font-size:18px;">待检查</div>
+            <div id="updAssetName" class="kpi-sub mono">-</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">选择目标版本</div>
+            <select id="updateTagSelect" style="margin-top:4px;">
+              <option value="">自动选择最新 Release</option>
+            </select>
+            <label class="switch-pill" style="margin-top:8px;">
+              <input id="forceUpdateChk" type="checkbox" />
+              <span>强制重装当前/指定版本</span>
+            </label>
+          </div>
+        </div>
+
+        <div id="updateStatusBox" class="cmd-banner hidden" style="margin-bottom: 14px;">
+          <strong id="updateStatusTitle">更新状态</strong>
+          <div id="updateStatusDetail" class="subtext" style="margin-top:4px;"></div>
+        </div>
+
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <strong>Release 更新说明</strong>
+          <a id="updReleaseLink" href="#" target="_blank" rel="noopener noreferrer" class="subtext hidden">在 GitHub 查看 Release</a>
+        </div>
+        <pre id="releaseNotesPre" class="terminal-box" style="min-height:110px;">点击右上角“检查最新版本”获取 GitHub Release 信息</pre>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">命令行手动更新（备选）</h2>
+          <span class="subtext">适用于服务器 SSH 终端或无法直接在线重启的场景</span>
+        </div>
+        <div class="cmd-row">
+          <span class="badge badge-active">Python CLI</span>
+          <code id="cliUpdateCmd">python3 hub.py --update</code>
+          <button id="copyCliUpdateBtn" type="button" class="btn btn-sm btn-ghost">复制</button>
+        </div>
+        <div class="cmd-row">
+          <span class="badge badge-used">Shell 脚本</span>
+          <code id="shUpdateCmd">curl -fsSL https://raw.githubusercontent.com/Jeanbin/mcp_hub/main/deploy/update_server.sh | bash</code>
+          <button id="copyShUpdateBtn" type="button" class="btn btn-sm btn-ghost">复制</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="toastBox" class="toast-box"></div>
+
+  <script>
+    const TOKEN_KEY = "ops_mcp_hub_token";
+    const state = {
+      token: localStorage.getItem(TOKEN_KEY) || "",
+      activeTab: "codes",
+      codeFilter: "",
+      includeOffline: true,
+      overview: null,
+      codesData: { summary: {}, codes: [] },
+      targetsData: { targets: [], readonly_mode: false },
+      updateInfo: null,
+      timer: null,
+      countdownTimer: null,
+      renderedAtMs: Date.now()
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function escapeHtml(val) {
+      return String(val ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function toast(msg, kind = "ok") {
+      const box = $("toastBox");
+      const el = document.createElement("div");
+      el.className = `toast ${kind}`;
+      el.textContent = msg;
+      box.appendChild(el);
+      setTimeout(() => { el.remove(); }, 2800);
+    }
+
+    async function copyText(text, label = "内容") {
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.left = "-9999px";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+        }
+        toast(`已复制${label}`);
+      } catch (err) {
+        toast(`复制失败: ${err.message || err}`, "err");
+      }
+    }
+
+    function formatDuration(sec) {
+      const s = Math.max(0, Math.floor(Number(sec) || 0));
+      const d = Math.floor(s / 86400);
+      const h = Math.floor((s % 86400) / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const r = s % 60;
+      if (d > 0) return `${d}d ${h}h ${m}m`;
+      if (h > 0) return `${h}h ${m}m ${r}s`;
+      if (m > 0) return `${m}m ${r}s`;
+      return `${r}s`;
+    }
+
+    function formatTime(ts) {
+      if (!ts) return "-";
+      const d = new Date(ts * 1000);
+      return d.toLocaleString("zh-CN", { hour12: false });
+    }
+
+    async function apiFetch(path, options = {}) {
+      const headers = Object.assign({}, options.headers || {}, {
+        "Authorization": `Bearer ${state.token}`
+      });
+      if (options.body && !headers["Content-Type"]) {
+        headers["Content-Type"] = "application/json";
+      }
+      const resp = await fetch(path, Object.assign({}, options, { headers }));
+      if (resp.status === 401) {
+        handleUnauthorized();
+        throw new Error("Token 无效或已过期 (401)");
+      }
+      const text = await resp.text();
+      let data = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        data = { raw: text };
+      }
+      if (!resp.ok) {
+        throw new Error(data.error || `HTTP ${resp.status}`);
+      }
+      return data;
+    }
+
+    function handleUnauthorized() {
+      stopTimers();
+      state.token = "";
+      localStorage.removeItem(TOKEN_KEY);
+      $("appView").classList.add("hidden");
+      $("loginView").classList.remove("hidden");
+      $("loginError").textContent = "认证失败，请重新输入有效的 MCP_HUB_TOKEN";
+      $("loginError").classList.remove("hidden");
+    }
+
+    function statusBadge(status) {
+      const map = {
+        active: ["可用", "badge-active"],
+        used: ["已用完", "badge-used"],
+        expired: ["已过期", "badge-expired"],
+        revoked: ["已撤销", "badge-revoked"],
+        online: ["在线", "badge-online"],
+        offline: ["离线", "badge-offline"]
+      };
+      const [label, cls] = map[status] || [status, "badge-expired"];
+      return `<span class="badge ${cls}">${escapeHtml(label)}</span>`;
+    }
+
+    function renderOverview() {
+      const ov = state.overview;
+      if (!ov) return;
+      $("versionBadge").textContent = `v${ov.version || "0.1.0"}`;
+      if (ov.readonly) {
+        $("modeBadge").textContent = "只读模式";
+        $("modeBadge").className = "badge badge-warn";
+        $("readonlyNotice").classList.remove("hidden");
+        $("uploadSubmitBtn").disabled = true;
+      } else {
+        $("modeBadge").textContent = "读写模式";
+        $("modeBadge").className = "badge badge-active";
+        $("readonlyNotice").classList.add("hidden");
+        $("uploadSubmitBtn").disabled = false;
+      }
+      $("hubUrlText").textContent = ov.public_url || window.location.origin;
+      $("uptimeText").textContent = formatDuration(ov.uptime_seconds);
+      $("offlineAfterText").textContent = `${ov.offline_after || 45}s`;
+      $("lastSyncText").textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+
+      $("kpiOnline").textContent = ov.online_targets ?? 0;
+      $("kpiTotalTargets").textContent = `总注册 ${ov.total_targets ?? 0} 台`;
+      $("kpiOffline").textContent = ov.offline_targets ?? 0;
+
+      const cc = ov.code_counts || {};
+      $("kpiActiveCodes").textContent = cc.active ?? 0;
+      $("kpiCodeBreakdown").textContent = `已用 ${cc.used ?? 0} · 过期 ${cc.expired ?? 0} · 撤销 ${cc.revoked ?? 0}`;
+
+      const mcpS = ov.mcp_sessions ?? 0;
+      const sseS = ov.sse_sessions ?? 0;
+      $("kpiSessions").textContent = mcpS + sseS;
+      $("kpiSessionSub").textContent = `Streamable ${mcpS} · SSE ${sseS}`;
+
+      $("tabCountCodes").textContent = cc.total ?? 0;
+      $("tabCountTargets").textContent = ov.online_targets ?? 0;
+
+      const repo = ov.github_repo || "Jeanbin/mcp_hub";
+      $("updCurrentVer").textContent = `v${ov.version || "0.2.0"}`;
+      $("updRepoLink").textContent = repo;
+      $("shUpdateCmd").textContent = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/deploy/update_server.sh | bash`;
+
+      renderMcpConfigs();
+    }
+
+    function renderCodes() {
+      const tbody = $("codesTbody");
+      const empty = $("codesEmpty");
+      const codes = state.codesData.codes || [];
+      if (!codes.length) {
+        tbody.innerHTML = "";
+        empty.classList.remove("hidden");
+        return;
+      }
+      empty.classList.add("hidden");
+
+      const elapsedSec = Math.floor((Date.now() - state.renderedAtMs) / 1000);
+
+      tbody.innerHTML = codes.map((c) => {
+        const targetsHtml = (c.registered_targets && c.registered_targets.length)
+          ? c.registered_targets.map((t) =>
+              `<div><strong>${escapeHtml(t.name)}</strong> <span class="subtext">(${escapeHtml(t.remote_ip || "-")})</span></div>`
+            ).join("")
+          : `<span class="subtext">-</span>`;
+
+        let ttlHtml = `<span class="subtext">-</span>`;
+        const renewNote = c.renew_count > 0 ? `<div class="subtext">已续期 ${escapeHtml(c.renew_count)} 次</div>` : "";
+        if (c.status === "active") {
+          const rem = Math.max(0, (c.remaining_seconds || 0) - elapsedSec);
+          ttlHtml = `<span class="mono" data-rem-base="${escapeHtml(c.remaining_seconds)}">${escapeHtml(formatDuration(rem))}</span><div class="subtext">有效期 ${escapeHtml(c.ttl_minutes)}m</div>${renewNote}`;
+        } else if (c.status === "revoked" && c.revoked_at) {
+          ttlHtml = `<span class="subtext">撤销于 ${escapeHtml(formatTime(c.revoked_at))}</span>${renewNote}`;
+        } else {
+          ttlHtml = `<span class="subtext">创建于 ${escapeHtml(formatTime(c.created_at))}</span>${renewNote}`;
+        }
+
+        const actions = [];
+        if (c.status === "active" && c.commands) {
+          actions.push(`<button type="button" class="btn btn-sm btn-emerald" data-copy-wget="${escapeHtml(c.code)}">复制 wget</button>`);
+          actions.push(`<button type="button" class="btn btn-sm btn-ghost" data-copy-curl="${escapeHtml(c.code)}">复制 curl</button>`);
+        }
+        if (c.can_renew || c.status === "active" || (c.status === "expired" && c.uses < c.max_uses)) {
+          actions.push(`<button type="button" class="btn btn-sm btn-primary" data-renew-code="${escapeHtml(c.code)}">续期 +30m</button>`);
+        }
+        if (c.status === "active") {
+          actions.push(`<button type="button" class="btn btn-sm btn-danger" data-revoke-code="${escapeHtml(c.code)}">撤销</button>`);
+        }
+
+        return `
+          <tr>
+            <td><span class="code-chip">${escapeHtml(c.code)}</span></td>
+            <td>${statusBadge(c.status)}</td>
+            <td><span class="mono">${escapeHtml(c.uses)} / ${escapeHtml(c.max_uses)}</span></td>
+            <td>
+              <div>${c.name_override ? `<code>${escapeHtml(c.name_override)}</code>` : `<span class="subtext">自动识别</span>`}</div>
+              <div class="subtext">空闲 ${escapeHtml(c.idle_minutes)} 分钟</div>
+            </td>
+            <td>${ttlHtml}</td>
+            <td>${targetsHtml}</td>
+            <td><div class="actions-cell">${actions.join("") || '<span class="subtext">-</span>'}</div></td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    function renderTargets() {
+      const tbody = $("targetsTbody");
+      const empty = $("targetsEmpty");
+      const targets = state.targetsData.targets || [];
+
+      updateOpsTargetSelector(targets);
+
+      if (!targets.length) {
+        tbody.innerHTML = "";
+        empty.classList.remove("hidden");
+        return;
+      }
+      empty.classList.add("hidden");
+
+      tbody.innerHTML = targets.map((t) => {
+        const isOnline = t.status === "online";
+        const actions = isOnline
+          ? `
+            <button type="button" class="btn btn-sm btn-primary" data-ops-target="${escapeHtml(t.name)}" data-ops-mode="exec">执行命令</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-ops-target="${escapeHtml(t.name)}" data-ops-mode="read">查日志</button>
+            <button type="button" class="btn btn-sm btn-danger" data-disconnect-target="${escapeHtml(t.agent_id)}" data-target-name="${escapeHtml(t.name)}">断开清理</button>
+          `
+          : `<span class="subtext">已离线</span>`;
+
+        return `
+          <tr>
+            <td>${statusBadge(t.status)}</td>
+            <td>
+              <div><strong>${escapeHtml(t.name)}</strong></div>
+              <div class="subtext mono">${escapeHtml(t.agent_id)}</div>
+            </td>
+            <td>
+              <div>${escapeHtml(t.hostname)}</div>
+              <div class="subtext mono">${escapeHtml(t.remote_ip || "-")}</div>
+            </td>
+            <td>
+              <div>${escapeHtml(t.os)} / ${escapeHtml(t.arch)}</div>
+              <div class="subtext">${escapeHtml(t.runtime)}</div>
+            </td>
+            <td>
+              <div><code>${escapeHtml(t.user)}</code></div>
+              <div class="subtext mono">${escapeHtml(t.cwd)}</div>
+            </td>
+            <td>
+              <div>${escapeHtml(t.last_seen_seconds_ago)}s 前</div>
+              <div class="subtext">空闲 ${escapeHtml(t.idle_minutes)}m</div>
+            </td>
+            <td><div class="actions-cell">${actions}</div></td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    function updateOpsTargetSelector(targets) {
+      const sel = $("opsTargetSelect");
+      const prev = sel.value;
+      const online = (targets || []).filter((t) => t.status === "online");
+      if (!online.length) {
+        sel.innerHTML = `<option value="">暂无在线目标（请先在接入码管理中生成命令并接入目标）</option>`;
+        return;
+      }
+      sel.innerHTML = online.map((t) =>
+        `<option value="${escapeHtml(t.name)}">${escapeHtml(t.name)} (${escapeHtml(t.hostname)} · ${escapeHtml(t.remote_ip || "-")})</option>`
+      ).join("");
+      if (prev && online.some((t) => t.name === prev)) {
+        sel.value = prev;
+      }
+    }
+
+    function renderMcpConfigs() {
+      const ov = state.overview;
+      const baseUrl = (ov && ov.public_url) ? ov.public_url : window.location.origin;
+      const mcpUrl = `${baseUrl.replace(/\/+$/, "")}/mcp`;
+      const showToken = $("revealTokenChk").checked;
+      const tok = showToken ? state.token : "********(勾选右上角显示明文)********";
+
+      const agyStdio = {
+        mcpServers: {
+          "ops-hub-stdio": {
+            command: "python",
+            args: [
+              "D:/tools/mcp_hub/mcp_stdio_bridge.py",
+              "--url",
+              mcpUrl,
+              "--token",
+              tok
+            ]
+          }
+        }
+      };
+      const agyHttp = {
+        mcpServers: {
+          "ops-hub-http": {
+            serverUrl: mcpUrl,
+            headers: {
+              Authorization: `Bearer ${tok}`
+            }
+          }
+        }
+      };
+      const wbCfg = {
+        mcpServers: {
+          "ops-hub-streamable": {
+            type: "streamable-http",
+            url: mcpUrl,
+            headers: {
+              Authorization: `Bearer ${tok}`
+            }
+          }
+        }
+      };
+
+      $("agyStdioPre").textContent = JSON.stringify(agyStdio, null, 2);
+      $("agyHttpPre").textContent = JSON.stringify(agyHttp, null, 2);
+      $("wbPre").textContent = JSON.stringify(wbCfg, null, 2);
+    }
+
+    async function refreshAll() {
+      if (!state.token) return;
+      const codeQuery = state.codeFilter
+        ? `/api/admin/codes?status=${encodeURIComponent(state.codeFilter)}`
+        : "/api/admin/codes";
+      const targetQuery = `/api/admin/targets?include_offline=${state.includeOffline ? "true" : "false"}`;
+
+      const [ov, codes, targets] = await Promise.all([
+        apiFetch("/api/admin/overview"),
+        apiFetch(codeQuery),
+        apiFetch(targetQuery)
+      ]);
+      state.overview = ov;
+      state.codesData = codes;
+      state.targetsData = targets;
+      state.renderedAtMs = Date.now();
+      renderOverview();
+      renderCodes();
+      renderTargets();
+    }
+
+    function switchTab(tabName) {
+      state.activeTab = tabName;
+      document.querySelectorAll(".tab-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.tab === tabName);
+      });
+      document.querySelectorAll(".tab-panel").forEach((p) => {
+        p.classList.toggle("hidden", p.id !== `tab-${tabName}`);
+      });
+      if (tabName === "update" && !state.updateInfo && typeof checkHubUpdate === "function") {
+        checkHubUpdate(true);
+      }
+    }
+
+    function startTimers() {
+      stopTimers();
+      state.timer = setInterval(() => {
+        if ($("autoRefreshChk").checked && !document.hidden) {
+          refreshAll().catch(() => {});
+        }
+      }, 5000);
+
+      state.countdownTimer = setInterval(() => {
+        const elapsedSec = Math.floor((Date.now() - state.renderedAtMs) / 1000);
+        document.querySelectorAll("[data-rem-base]").forEach((el) => {
+          const base = Number(el.dataset.remBase || 0);
+          el.textContent = formatDuration(Math.max(0, base - elapsedSec));
+        });
+      }, 1000);
+    }
+
+    function stopTimers() {
+      if (state.timer) { clearInterval(state.timer); state.timer = null; }
+      if (state.countdownTimer) { clearInterval(state.countdownTimer); state.countdownTimer = null; }
+    }
+
+    async function enterApp() {
+      $("loginView").classList.add("hidden");
+      $("appView").classList.remove("hidden");
+      await refreshAll();
+      startTimers();
+    }
+
+    // Event bindings
+    $("loginForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const tok = $("tokenInput").value.trim();
+      if (!tok) return;
+      $("loginBtn").disabled = true;
+      $("loginError").classList.add("hidden");
+      state.token = tok;
+      try {
+        await apiFetch("/api/admin/overview");
+        localStorage.setItem(TOKEN_KEY, tok);
+        $("tokenInput").value = "";
+        await enterApp();
+      } catch (err) {
+        state.token = "";
+        localStorage.removeItem(TOKEN_KEY);
+        $("loginError").textContent = err.message || "登录失败";
+        $("loginError").classList.remove("hidden");
+      } finally {
+        $("loginBtn").disabled = false;
+      }
+    });
+
+    $("logoutBtn").addEventListener("click", () => {
+      stopTimers();
+      state.token = "";
+      localStorage.removeItem(TOKEN_KEY);
+      $("appView").classList.add("hidden");
+      $("loginView").classList.remove("hidden");
+      $("loginError").classList.add("hidden");
+    });
+
+    $("refreshNowBtn").addEventListener("click", () => {
+      refreshAll().then(() => toast("已刷新")).catch((err) => toast(err.message, "err"));
+    });
+
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+
+    $("createCodeForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await apiFetch("/api/admin/code", {
+          method: "POST",
+          body: JSON.stringify({
+            name: $("codeNameInput").value.trim(),
+            ttl_minutes: Number($("codeTtlInput").value || 10),
+            idle_minutes: Number($("codeIdleInput").value || 30),
+            max_uses: Number($("codeMaxUsesInput").value || 1)
+          })
+        });
+        $("createdCodeValue").textContent = res.code;
+        $("createdWgetCmd").textContent = res.commands?.wget || "";
+        $("createdCurlCmd").textContent = res.commands?.curl || "";
+        $("createdCodeBanner").classList.remove("hidden");
+        toast(`已生成接入码 ${res.code}`);
+        await refreshAll();
+      } catch (err) {
+        toast(`生成失败: ${err.message}`, "err");
+      }
+    });
+
+    $("closeCreatedBannerBtn").addEventListener("click", () => $("createdCodeBanner").classList.add("hidden"));
+    $("copyCreatedWgetBtn").addEventListener("click", () => copyText($("createdWgetCmd").textContent, " wget 命令"));
+    $("copyCreatedCurlBtn").addEventListener("click", () => copyText($("createdCurlCmd").textContent, " curl 命令"));
+
+    document.querySelectorAll("[data-code-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.codeFilter = btn.dataset.codeFilter;
+        document.querySelectorAll("[data-code-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+        refreshAll().catch((err) => toast(err.message, "err"));
+      });
+    });
+
+    $("purgeCodesBtn").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/admin/codes/purge", { method: "POST", body: "{}" });
+        toast(`已清理 ${res.removed ?? 0} 条失效接入码`);
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("codesTbody").addEventListener("click", async (e) => {
+      const wgetCode = e.target.dataset.copyWget;
+      const curlCode = e.target.dataset.copyCurl;
+      const renewCode = e.target.dataset.renewCode;
+      const revCode = e.target.dataset.revokeCode;
+      if (wgetCode || curlCode) {
+        const code = wgetCode || curlCode;
+        const item = (state.codesData.codes || []).find((x) => x.code === code);
+        if (item && item.commands) {
+          copyText(wgetCode ? item.commands.wget : item.commands.curl, wgetCode ? " wget 命令" : " curl 命令");
+        }
+        return;
+      }
+      if (renewCode) {
+        try {
+          const res = await apiFetch("/api/admin/codes/renew", {
+            method: "POST",
+            body: JSON.stringify({ code: renewCode, extend_minutes: 30 })
+          });
+          toast(`接入码 ${renewCode} 已续期 30 分钟（剩余 ${formatDuration(res.remaining_seconds)}）`);
+          await refreshAll();
+        } catch (err) {
+          toast(`续期失败: ${err.message}`, "err");
+        }
+        return;
+      }
+      if (revCode) {
+        if (!confirm(`确认立即撤销接入码 ${revCode}？撤销后将不可再用于注册。`)) return;
+        try {
+          await apiFetch("/api/admin/codes/revoke", {
+            method: "POST",
+            body: JSON.stringify({ code: revCode })
+          });
+          toast(`已撤销接入码 ${revCode}`);
+          await refreshAll();
+        } catch (err) {
+          toast(`撤销失败: ${err.message}`, "err");
+        }
+      }
+    });
+
+    $("showOfflineChk").addEventListener("change", (e) => {
+      state.includeOffline = e.target.checked;
+      refreshAll().catch((err) => toast(err.message, "err"));
+    });
+
+    $("purgeTargetsBtn").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/admin/targets/purge", { method: "POST", body: "{}" });
+        toast(`已清理 ${res.removed ?? 0} 条离线目标记录`);
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("targetsTbody").addEventListener("click", async (e) => {
+      const opsTarget = e.target.dataset.opsTarget;
+      const opsMode = e.target.dataset.opsMode;
+      const discId = e.target.dataset.disconnectTarget;
+      const discName = e.target.dataset.targetName;
+
+      if (opsTarget) {
+        switchTab("ops");
+        $("opsTargetSelect").value = opsTarget;
+        if (opsMode === "exec") $("execCmdInput").focus();
+        if (opsMode === "read") $("readPathInput").focus();
+        return;
+      }
+
+      if (discId) {
+        if (!confirm(`确认断开目标 "${discName}" (${discId}) 并清理其 /tmp/ops-agent-* 临时目录？`)) return;
+        try {
+          await apiFetch("/api/admin/targets/disconnect", {
+            method: "POST",
+            body: JSON.stringify({ target: discId })
+          });
+          toast(`已断开目标 ${discName}`);
+          await refreshAll();
+        } catch (err) {
+          toast(`断开失败: ${err.message}`, "err");
+        }
+      }
+    });
+
+    $("opsRefreshTargetsBtn").addEventListener("click", () => {
+      refreshAll().then(() => toast("目标列表已刷新")).catch((err) => toast(err.message, "err"));
+    });
+
+    document.querySelectorAll(".preset-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        $("execCmdInput").value = chip.dataset.cmd;
+        $("execCmdInput").focus();
+      });
+    });
+
+    $("execForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const target = $("opsTargetSelect").value;
+      if (!target) return toast("请先选择一个在线目标", "err");
+      $("execMeta").textContent = "执行中...";
+      try {
+        const res = await apiFetch("/api/admin/exec", {
+          method: "POST",
+          body: JSON.stringify({
+            target,
+            cmd: $("execCmdInput").value,
+            cwd: $("execCwdInput").value.trim(),
+            timeout_seconds: Number($("execTimeoutInput").value || 30)
+          })
+        });
+        $("execMeta").textContent = `目标: ${res.target || target} · exit_code=${res.exit_code ?? "-"} · truncated=${Boolean(res.truncated)}`;
+        const out = [res.stdout || "", res.stderr ? `\n[STDERR]\n${res.stderr}` : ""].join("").trim();
+        $("execOutput").textContent = out || "(无输出)";
+      } catch (err) {
+        $("execMeta").textContent = "执行失败";
+        $("execOutput").textContent = err.message;
+        toast(err.message, "err");
+      }
+    });
+
+    $("copyExecOutBtn").addEventListener("click", () => copyText($("execOutput").textContent, "命令输出"));
+
+    $("readFileForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const target = $("opsTargetSelect").value;
+      if (!target) return toast("请先选择一个在线目标", "err");
+      $("readMeta").textContent = "读取中...";
+      try {
+        const payload = {
+          target,
+          path: $("readPathInput").value.trim(),
+          tail_lines: Number($("readTailInput").value || 200)
+        };
+        const grepVal = $("readGrepInput").value.trim();
+        if (grepVal) payload.grep = grepVal;
+        const res = await apiFetch("/api/admin/read_file", {
+          method: "POST",
+          body: JSON.stringify(payload)
+        });
+        $("readMeta").textContent = `目标: ${res.target || target} · 总行数=${res.total_lines ?? "-"} · 返回=${res.returned_lines ?? "-"} · truncated=${Boolean(res.truncated)}`;
+        $("readOutput").textContent = res.content || "(文件为空或无匹配行)";
+      } catch (err) {
+        $("readMeta").textContent = "读取失败";
+        $("readOutput").textContent = err.message;
+        toast(err.message, "err");
+      }
+    });
+
+    $("copyReadOutBtn").addEventListener("click", () => copyText($("readOutput").textContent, "文件内容"));
+
+    $("uploadFileForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const target = $("opsTargetSelect").value;
+      if (!target) return toast("请先选择一个在线目标", "err");
+      try {
+        const res = await apiFetch("/api/admin/upload_file", {
+          method: "POST",
+          body: JSON.stringify({
+            target,
+            remote_path: $("uploadPathInput").value.trim(),
+            chmod: $("uploadChmodInput").value.trim(),
+            content: $("uploadContentInput").value
+          })
+        });
+        $("uploadResult").textContent = `上传成功：${res.remote_path || $("uploadPathInput").value} (${res.bytes_written ?? "-"} bytes)`;
+        toast("文件上传成功");
+      } catch (err) {
+        $("uploadResult").textContent = `上传失败：${err.message}`;
+        toast(err.message, "err");
+      }
+    });
+
+    $("revealTokenChk").addEventListener("change", renderMcpConfigs);
+    $("copyAgyStdioBtn").addEventListener("click", () => copyText($("agyStdioPre").textContent, " Antigravity Stdio 配置"));
+    $("copyAgyHttpBtn").addEventListener("click", () => copyText($("agyHttpPre").textContent, " Antigravity HTTP 配置"));
+    $("copyWbBtn").addEventListener("click", () => copyText($("wbPre").textContent, " WorkBuddy 配置"));
+    $("copyCliUpdateBtn").addEventListener("click", () => copyText($("cliUpdateCmd").textContent, " CLI 更新命令"));
+    $("copyShUpdateBtn").addEventListener("click", () => copyText($("shUpdateCmd").textContent, "脚本更新命令"));
+
+    function updateApplyButtonState() {
+      const info = state.updateInfo;
+      const selectedTag = $("updateTagSelect").value;
+      const force = $("forceUpdateChk").checked;
+      $("applyUpdateBtn").disabled = !info || (!info.has_update && !selectedTag && !force);
+    }
+
+    function renderUpdateInfo(info) {
+      state.updateInfo = info;
+      $("updCurrentVer").textContent = `v${info.current_version || "0.2.0"}`;
+      $("updRepoLink").textContent = info.repo || "Jeanbin/mcp_hub";
+      $("updLatestVer").textContent = info.tag_name || "-";
+      $("updPublishedAt").textContent = info.published_at ? `发布于 ${new Date(info.published_at).toLocaleString("zh-CN", { hour12: false })}` : "-";
+      $("updAssetName").textContent = info.asset_name || "-";
+      $("releaseNotesPre").textContent = info.release_notes || "(该 Release 暂无说明)";
+
+      if (info.html_url) {
+        $("updReleaseLink").href = info.html_url;
+        $("updReleaseLink").classList.remove("hidden");
+      } else {
+        $("updReleaseLink").classList.add("hidden");
+      }
+
+      if (info.has_update) {
+        $("updStatusText").textContent = "发现新版本";
+        $("updStatusText").style.color = "var(--emerald)";
+        $("checkUpdateTopBtn").textContent = `发现新版本 ${info.tag_name}`;
+        $("checkUpdateTopBtn").className = "btn btn-sm btn-emerald";
+      } else {
+        $("updStatusText").textContent = "已是最新";
+        $("updStatusText").style.color = "var(--text)";
+        $("checkUpdateTopBtn").textContent = "检查更新";
+        $("checkUpdateTopBtn").className = "btn btn-sm btn-ghost";
+      }
+
+      if (Array.isArray(info.releases)) {
+        const prev = $("updateTagSelect").value;
+        const opts = [`<option value="">自动选择最新 Release (${escapeHtml(info.tag_name || "-")})</option>`];
+        for (const r of info.releases) {
+          opts.push(`<option value="${escapeHtml(r.tag_name)}">${escapeHtml(r.tag_name)}${r.prerelease ? " (prerelease)" : ""}</option>`);
+        }
+        $("updateTagSelect").innerHTML = opts.join("");
+        if (prev && info.releases.some((r) => r.tag_name === prev)) {
+          $("updateTagSelect").value = prev;
+        }
+      }
+      updateApplyButtonState();
+    }
+
+    async function checkHubUpdate(silent = false) {
+      const selectedTag = $("updateTagSelect").value;
+      const q = new URLSearchParams({ include_releases: "true" });
+      if (selectedTag) q.set("tag", selectedTag);
+      $("checkUpdateBtn").disabled = true;
+      try {
+        const info = await apiFetch(`/api/admin/update/check?${q.toString()}`);
+        renderUpdateInfo(info);
+        if (!silent) {
+          toast(info.has_update ? `发现新版本 ${info.tag_name}` : `当前已是最新版本 ${info.tag_name}`);
+        }
+      } catch (err) {
+        $("updStatusText").textContent = "检查失败";
+        $("updStatusText").style.color = "var(--rose)";
+        if (!silent) toast(`检查更新失败: ${err.message}`, "err");
+      } finally {
+        $("checkUpdateBtn").disabled = false;
+      }
+    }
+
+    async function waitForHubReconnect(targetVersion) {
+      const box = $("updateStatusBox");
+      const title = $("updateStatusTitle");
+      const detail = $("updateStatusDetail");
+      box.classList.remove("hidden");
+      title.textContent = `正在重启 Hub 并切换到 ${targetVersion}...`;
+      detail.textContent = "等待服务重新响应 /health ...";
+
+      const autoChk = $("autoRefreshChk");
+      const prevAuto = autoChk.checked;
+      autoChk.checked = false;
+
+      const deadline = Date.now() + 45000;
+      await new Promise((r) => setTimeout(r, 1800));
+      while (Date.now() < deadline) {
+        try {
+          const resp = await fetch("/health", { cache: "no-store" });
+          if (resp.ok) {
+            const h = await resp.json();
+            title.textContent = `更新完成！当前运行版本 v${h.version || targetVersion}`;
+            detail.textContent = "服务已恢复在线，控制台数据已刷新。";
+            toast(`已成功更新至 v${h.version || targetVersion}`);
+            autoChk.checked = prevAuto;
+            await refreshAll();
+            await checkHubUpdate(true);
+            return;
+          }
+        } catch {
+          // Hub still restarting
+        }
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+      autoChk.checked = prevAuto;
+      title.textContent = "重启等待超时";
+      detail.textContent = "文件已更新，请稍后手动刷新页面或检查服务端 systemd 状态。";
+      toast("等待服务重启超时，请稍后刷新页面", "err");
+    }
+
+    $("checkUpdateTopBtn").addEventListener("click", () => {
+      switchTab("update");
+      checkHubUpdate(false);
+    });
+    $("checkUpdateBtn").addEventListener("click", () => checkHubUpdate(false));
+    $("updateTagSelect").addEventListener("change", () => {
+      updateApplyButtonState();
+      checkHubUpdate(true);
+    });
+    $("forceUpdateChk").addEventListener("change", updateApplyButtonState);
+
+    $("applyUpdateBtn").addEventListener("click", async () => {
+      const tag = $("updateTagSelect").value;
+      const force = $("forceUpdateChk").checked;
+      const verLabel = tag || (state.updateInfo && state.updateInfo.tag_name) || "最新版本";
+      if (!confirm(`确认从 GitHub Release 拉取并更新到 ${verLabel}？更新过程中服务将短暂重启（约 2~5 秒）。`)) {
+        return;
+      }
+      $("applyUpdateBtn").disabled = true;
+      $("checkUpdateBtn").disabled = true;
+      $("updateStatusBox").classList.remove("hidden");
+      $("updateStatusTitle").textContent = `正在下载并安装 ${verLabel}...`;
+      $("updateStatusDetail").textContent = "请勿关闭页面，Hub 正在校验更新包并备份旧版本。";
+      try {
+        const res = await apiFetch("/api/admin/update/apply", {
+          method: "POST",
+          body: JSON.stringify({ tag, force, restart: true })
+        });
+        if (!res.updated) {
+          $("updateStatusTitle").textContent = "无需更新";
+          $("updateStatusDetail").textContent = res.message || "当前已是最新版本。";
+          toast(res.message || "当前已是最新版本");
+          return;
+        }
+        if (res.restarting) {
+          await waitForHubReconnect(res.tag_name || res.updated_version);
+        } else {
+          $("updateStatusTitle").textContent = `文件已更新至 ${res.tag_name}`;
+          $("updateStatusDetail").textContent = `共更新 ${res.updated_files?.length || 0} 个文件。`;
+          toast(`已更新至 ${res.tag_name}`);
+        }
+      } catch (err) {
+        $("updateStatusTitle").textContent = "更新失败";
+        $("updateStatusDetail").textContent = err.message;
+        toast(`更新失败: ${err.message}`, "err");
+      } finally {
+        $("checkUpdateBtn").disabled = false;
+        updateApplyButtonState();
+      }
+    });
+
+    // Boot
+    (async function init() {
+      if (state.token) {
+        try {
+          await enterApp();
+        } catch {
+          // handled by apiFetch 401 or show login
+          $("appView").classList.add("hidden");
+          $("loginView").classList.remove("hidden");
+        }
+      }
+    })();
+  </script>
+</body>
+</html>
