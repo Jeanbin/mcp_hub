@@ -13,9 +13,23 @@ import urllib.request
 
 
 def _write_stdout(msg: dict | list) -> None:
-    line = json.dumps(msg, ensure_ascii=False)
-    sys.stdout.write(line + "\n")
-    sys.stdout.flush()
+    line = json.dumps(msg, ensure_ascii=False) + "\n"
+    data = line.encode("utf-8", errors="replace")
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(data)
+        buf.flush()
+    else:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def _is_jsonrpc_message(data: object) -> bool:
+    if isinstance(data, dict):
+        return data.get("jsonrpc") == "2.0"
+    if isinstance(data, list) and data:
+        return all(isinstance(item, dict) and item.get("jsonrpc") == "2.0" for item in data)
+    return False
 
 
 def _forward(
@@ -53,6 +67,12 @@ def _forward(
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     parser = argparse.ArgumentParser(description="Stdio bridge for Ops MCP Hub")
     parser.add_argument("--url", default=os.environ.get("MCP_HUB_URL", ""))
     parser.add_argument("--token", default=os.environ.get("MCP_HUB_TOKEN", ""))
@@ -73,8 +93,19 @@ def main(argv: list[str] | None = None) -> int:
         ssl_ctx.verify_mode = ssl.CERT_NONE
 
     session_id = ""
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
+    stdin_buf = getattr(sys.stdin, "buffer", None)
+    while True:
+        if stdin_buf is not None:
+            raw_bytes = stdin_buf.readline()
+            if not raw_bytes:
+                break
+            line = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
+        else:
+            raw_line = sys.stdin.readline()
+            if not raw_line:
+                break
+            line = raw_line.lstrip("\ufeff").strip()
+
         if not line:
             continue
         try:
@@ -90,13 +121,16 @@ def main(argv: list[str] | None = None) -> int:
         req_id = payload.get("id") if isinstance(payload, dict) else None
         try:
             status, resp_data, session_id = _forward(url, args.token.strip(), session_id, payload, ssl_ctx)
-            if resp_data is not None:
+            if resp_data is not None and _is_jsonrpc_message(resp_data):
                 _write_stdout(resp_data)
             elif status >= 400 and req_id is not None:
+                err_msg = f"Hub returned HTTP {status}"
+                if isinstance(resp_data, dict) and resp_data.get("error"):
+                    err_msg = f"Hub returned HTTP {status}: {resp_data['error']}"
                 _write_stdout({
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "error": {"code": -32000, "message": f"Hub returned HTTP {status}"},
+                    "error": {"code": -32000, "message": err_msg},
                 })
         except Exception as exc:
             if req_id is not None:

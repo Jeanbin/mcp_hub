@@ -32,7 +32,7 @@ import zipfile
 PROTOCOL_VERSION_STREAMABLE = "2025-03-26"
 PROTOCOL_VERSION_SSE = "2024-11-05"
 SERVER_NAME = "ops-mcp-hub"
-SERVER_VERSION = "0.2.1"
+SERVER_VERSION = "0.2.2"
 
 DEFAULT_GITHUB_REPO = "Jeanbin/mcp_hub"
 GITHUB_API_BASE = "https://api.github.com"
@@ -2314,6 +2314,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     args = parse_args(argv)
 
     if args.check_update:

@@ -815,6 +815,95 @@ class OpsMcpHubE2ETest(unittest.TestCase):
             mock_gh.server_close()
             mock_thread.join(timeout=3)
 
+    def test_stdio_bridge_utf8_chinese_under_gbk_locale(self) -> None:
+        env = dict(os.environ)
+        env.pop("PYTHONUTF8", None)
+        env.pop("PYTHONIOENCODING", None)
+
+        msgs = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "clientInfo": {"name": "中文客户端 🚀✓"},
+                },
+            },
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "create_join_command", "arguments": {"name": "order-svc"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "exec_cmd",
+                    "arguments": {"target": "不存在的中文目标-测试✓", "cmd": "echo hi"},
+                },
+            },
+        ]
+        input_bytes = ("\n".join(json.dumps(m, ensure_ascii=False) for m in msgs) + "\n").encode("utf-8")
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-X",
+                "utf8=0",
+                str(ROOT_DIR / "mcp_stdio_bridge.py"),
+                "--url",
+                f"{self.base_url}/mcp",
+                "--token",
+                self.admin_token,
+            ],
+            input=input_bytes,
+            capture_output=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", errors="replace"))
+        self.assertNotIn(b"\r\n", proc.stdout)
+
+        decoded = proc.stdout.decode("utf-8")
+        out_lines = [json.loads(line) for line in decoded.strip().splitlines() if line.strip()]
+        self.assertEqual(len(out_lines), 3)
+        self.assertEqual(out_lines[0]["id"], 1)
+        self.assertEqual(out_lines[1]["id"], 2)
+        self.assertEqual(out_lines[2]["id"], 3)
+        err_payload = json.loads(out_lines[2]["result"]["content"][0]["text"])
+        self.assertIn("不存在的中文目标-测试✓", err_payload["error"])
+
+        # Invalid Bearer token must still produce a valid JSON-RPC 2.0 error envelope
+        bad_input = (
+            json.dumps({"jsonrpc": "2.0", "id": 99, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+            + "\n"
+        ).encode("utf-8")
+        bad_proc = subprocess.run(
+            [
+                sys.executable,
+                "-X",
+                "utf8=0",
+                str(ROOT_DIR / "mcp_stdio_bridge.py"),
+                "--url",
+                f"{self.base_url}/mcp",
+                "--token",
+                "wrong_token",
+            ],
+            input=bad_input,
+            capture_output=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(bad_proc.returncode, 0)
+        bad_resp = json.loads(bad_proc.stdout.decode("utf-8").strip())
+        self.assertEqual(bad_resp["jsonrpc"], "2.0")
+        self.assertEqual(bad_resp["id"], 99)
+        self.assertIn("401", bad_resp["error"]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()
