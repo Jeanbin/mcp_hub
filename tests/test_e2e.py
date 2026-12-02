@@ -1114,6 +1114,7 @@ except urllib.error.HTTPError as exc:
                 "--workdir",
                 self._to_posix_path(fail_workdir),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=15,
@@ -1146,6 +1147,7 @@ except urllib.error.HTTPError as exc:
                 "--workdir",
                 self._to_posix_path(ok_workdir),
             ],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1200,6 +1202,303 @@ except urllib.error.HTTPError as exc:
         self.assertIn("Failed to register with Hub", proc.stderr)
         self.assertIn("runtime=", proc.stderr)
         self.assertIn("REGISTER_FAILED", proc.stderr)
+
+    def _build_posix_tool_bin(self, sh_bin: str, dest_dir: Path, extra_tools: tuple[str, ...] = ()) -> None:
+        sh_dir = Path(sh_bin).resolve().parent
+        usr_bin = sh_dir.parent / "usr" / "bin"
+        needed_tools = (
+            "awk", "base64", "basename", "cat", "chmod", "cut", "date", "dirname",
+            "grep", "head", "hostname", "id", "mkdir", "mv", "rm", "sed", "sleep",
+            "tail", "tr", "uname", "wc",
+        ) + extra_tools
+        for tool in needed_tools:
+            candidates = [usr_bin / f"{tool}.exe", usr_bin / tool, sh_dir / f"{tool}.exe", sh_dir / tool]
+            resolved = next((str(c) for c in candidates if c.is_file()), None) or shutil.which(tool)
+            if resolved:
+                wrapper = dest_dir / tool
+                wrapper.write_bytes(f'#!/bin/sh\nexec "{self._to_posix_path(resolved)}" "$@"\n'.encode("utf-8"))
+                os.chmod(wrapper, 0o755)
+
+    @staticmethod
+    def _write_minimal_wget_no_post(mock_bin: Path) -> None:
+        wget_stub = mock_bin / "wget"
+        wget_stub.write_bytes(
+            b'#!/bin/sh\nif [ "$1" = "--help" ]; then\n'
+            b'  echo "BusyBox v1.24.2 multi-call binary."\n'
+            b'  echo "Usage: wget [-cq] [-O FILE] URL"\n'
+            b'  exit 0\n'
+            b'fi\nexit 1\n'
+        )
+        os.chmod(wget_stub, 0o755)
+
+    def test_posix_sh_agent_with_bash_tcp_fallback(self) -> None:
+        sh_bin = self._find_posix_sh()
+        self.assertIsNotNone(sh_bin, "POSIX sh is required for bash-tcp regression test")
+
+        tmp_parent = Path(tempfile.mkdtemp(prefix="mcp_test_bashtcp_"))
+        self.temp_dirs.append(tmp_parent)
+        mock_bin = tmp_parent / "mock_bin"
+        tool_bin = tmp_parent / "tool_bin"
+        mock_bin.mkdir(parents=True)
+        tool_bin.mkdir(parents=True)
+
+        self._build_posix_tool_bin(sh_bin, tool_bin, extra_tools=("bash",))
+        self._write_minimal_wget_no_post(mock_bin)
+        # Put a failing nc in mock_bin to prove bash-tcp takes precedence over nc
+        bad_nc = mock_bin / "nc"
+        bad_nc.write_bytes(b"#!/bin/sh\nexit 99\n")
+        os.chmod(bad_nc, 0o755)
+
+        posix_path_env = f"{self._to_posix_path(mock_bin)}:{self._to_posix_path(tool_bin)}"
+
+        fail_workdir = tmp_parent / "ops-agent-btfail"
+        fail_workdir.mkdir(parents=True)
+        fail_proc = subprocess.run(
+            [
+                sh_bin,
+                "-c",
+                'export PATH="$1"; shift; exec "$@"',
+                "sh",
+                posix_path_env,
+                sh_bin,
+                self._to_posix_path(ROOT_DIR / "agents" / "agent.sh"),
+                "--hub",
+                self.base_url,
+                "--code",
+                "000000",
+                "--workdir",
+                self._to_posix_path(fail_workdir),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(fail_proc.returncode, 0)
+        self.assertIn("REGISTER_FAILED", fail_proc.stderr)
+        self.assertIn("status=403", fail_proc.stderr)
+        self.assertIn("http_tool=bash-tcp", fail_proc.stderr)
+        self.assertTrue(fail_workdir.exists())
+
+        code = self._tool_call("create_join_command", {"name": "bt-svc"})["data"]["code"]
+        ok_workdir = tmp_parent / "ops-agent-btok"
+        ok_workdir.mkdir(parents=True)
+        proc = subprocess.Popen(
+            [
+                sh_bin,
+                "-c",
+                'export PATH="$1"; shift; exec "$@"',
+                "sh",
+                posix_path_env,
+                sh_bin,
+                self._to_posix_path(ROOT_DIR / "agents" / "agent.sh"),
+                "--hub",
+                self.base_url,
+                "--code",
+                code,
+                "--idle",
+                "5",
+                "--workdir",
+                self._to_posix_path(ok_workdir),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.spawned_procs.append(proc)
+
+        info = self._wait_for_target("bt-svc")
+        self.assertEqual(info["runtime"], "posix-sh")
+
+        exec_res = self._tool_call("exec_cmd", {"target": "bt-svc", "cmd": "echo hello_bash_tcp"})
+        self.assertFalse(exec_res["isError"])
+        self.assertIn("hello_bash_tcp", exec_res["data"]["stdout"])
+
+        target_file = self._to_posix_path(tmp_parent / "bt_sub" / "test.txt")
+        up_res = self._tool_call(
+            "upload_file",
+            {"target": "bt-svc", "remote_path": target_file, "content": "one\ntwo\n"},
+        )
+        self.assertFalse(up_res["isError"])
+
+        rd_res = self._tool_call("read_file", {"target": "bt-svc", "path": target_file, "tail_lines": 1})
+        self.assertFalse(rd_res["isError"])
+        rd_text = rd_res["data"].get("content") or rd_res["data"].get("stdout", "")
+        self.assertIn("two", rd_text)
+
+        disc_res = self._tool_call("disconnect_target", {"target": "bt-svc"})
+        self.assertFalse(disc_res["isError"])
+        proc.wait(timeout=8)
+        self.assertEqual(proc.returncode, 0)
+        self.assertFalse(ok_workdir.exists())
+
+    def test_posix_sh_agent_with_busybox_nc_eof_fallback(self) -> None:
+        sh_bin = self._find_posix_sh()
+        self.assertIsNotNone(sh_bin, "POSIX sh is required for nc regression test")
+
+        tmp_parent = Path(tempfile.mkdtemp(prefix="mcp_test_nc_"))
+        self.temp_dirs.append(tmp_parent)
+        mock_bin = tmp_parent / "mock_bin"
+        tool_bin = tmp_parent / "tool_bin"
+        mock_bin.mkdir(parents=True)
+        tool_bin.mkdir(parents=True)
+
+        self._build_posix_tool_bin(sh_bin, tool_bin)
+        self._write_minimal_wget_no_post(mock_bin)
+
+        mock_nc_py = tmp_parent / "mock_nc.py"
+        mock_nc_py.write_text(
+            """import os
+import socket
+import sys
+import threading
+
+args = sys.argv[1:]
+if "--help" in args:
+    sys.stdout.write("BusyBox v1.28.4 multi-call binary.\\nUsage: nc [-w SEC] IPADDR PORT\\n")
+    sys.exit(0)
+
+timeout_s = 15
+positional = []
+i = 0
+while i < len(args):
+    if args[i] == "-w" and i + 1 < len(args):
+        timeout_s = int(args[i + 1])
+        i += 2
+    elif args[i].startswith("-"):
+        i += 1
+    else:
+        positional.append(args[i])
+        i += 1
+
+host, port = positional[0], int(positional[1])
+
+# Read exactly one HTTP/1.0 request from fd 0 without waiting for stdin EOF
+req_buf = bytearray()
+while b"\\r\\n\\r\\n" not in req_buf:
+    b = os.read(0, 1)
+    if not b:
+        break
+    req_buf.extend(b)
+
+hdr_end = req_buf.find(b"\\r\\n\\r\\n")
+content_len = 0
+if hdr_end != -1:
+    for line in req_buf[:hdr_end].decode("latin1").splitlines():
+        if line.lower().startswith("content-length:"):
+            content_len = int(line.split(":", 1)[1].strip())
+while content_len > 0:
+    chunk = os.read(0, content_len)
+    if not chunk:
+        break
+    req_buf.extend(chunk)
+    content_len -= len(chunk)
+
+stdin_eof = threading.Event()
+def _watch_eof():
+    while True:
+        c = os.read(0, 64)
+        if not c:
+            stdin_eof.set()
+            break
+
+threading.Thread(target=_watch_eof, daemon=True).start()
+
+with socket.create_connection((host, port), timeout=timeout_s) as sock:
+    sock.settimeout(timeout_s)
+    sock.sendall(bytes(req_buf))
+    first = True
+    while True:
+        chunk = sock.recv(4096)
+        if first:
+            # Mimic BusyBox nc: if stdin already hit EOF before response arrives, exit empty
+            if stdin_eof.is_set():
+                sys.exit(0)
+            first = False
+        if not chunk:
+            break
+        sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+""",
+            encoding="utf-8",
+        )
+        nc_wrapper = mock_bin / "nc"
+        nc_wrapper.write_bytes(
+            f'#!/bin/sh\nexec "{self._to_posix_path(sys.executable)}" "{self._to_posix_path(mock_nc_py)}" "$@"\n'.encode("utf-8")
+        )
+        os.chmod(nc_wrapper, 0o755)
+
+        posix_path_env = f"{self._to_posix_path(mock_bin)}:{self._to_posix_path(tool_bin)}"
+
+        fail_workdir = tmp_parent / "ops-agent-ncfail"
+        fail_workdir.mkdir(parents=True)
+        fail_proc = subprocess.run(
+            [
+                sh_bin,
+                "-c",
+                'export PATH="$1"; shift; exec "$@"',
+                "sh",
+                posix_path_env,
+                sh_bin,
+                self._to_posix_path(ROOT_DIR / "agents" / "agent.sh"),
+                "--hub",
+                self.base_url,
+                "--code",
+                "000000",
+                "--workdir",
+                self._to_posix_path(fail_workdir),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(fail_proc.returncode, 0)
+        self.assertIn("REGISTER_FAILED", fail_proc.stderr)
+        self.assertIn("status=403", fail_proc.stderr)
+        self.assertIn("http_tool=nc", fail_proc.stderr)
+
+        code = self._tool_call("create_join_command", {"name": "nc-svc"})["data"]["code"]
+        ok_workdir = tmp_parent / "ops-agent-ncok"
+        ok_workdir.mkdir(parents=True)
+        proc = subprocess.Popen(
+            [
+                sh_bin,
+                "-c",
+                'export PATH="$1"; shift; exec "$@"',
+                "sh",
+                posix_path_env,
+                sh_bin,
+                self._to_posix_path(ROOT_DIR / "agents" / "agent.sh"),
+                "--hub",
+                self.base_url,
+                "--code",
+                code,
+                "--idle",
+                "5",
+                "--workdir",
+                self._to_posix_path(ok_workdir),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.spawned_procs.append(proc)
+
+        info = self._wait_for_target("nc-svc")
+        self.assertEqual(info["runtime"], "posix-sh")
+
+        exec_res = self._tool_call("exec_cmd", {"target": "nc-svc", "cmd": "echo hello_busybox_nc"})
+        self.assertFalse(exec_res["isError"])
+        self.assertIn("hello_busybox_nc", exec_res["data"]["stdout"])
+
+        disc_res = self._tool_call("disconnect_target", {"target": "nc-svc"})
+        self.assertFalse(disc_res["isError"])
+        proc.wait(timeout=8)
+        self.assertEqual(proc.returncode, 0)
+        self.assertFalse(ok_workdir.exists())
 
 
 if __name__ == "__main__":

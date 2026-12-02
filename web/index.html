@@ -452,7 +452,7 @@
       <div class="topbar-left">
         <div class="topbar-title">
           <h1>Ops MCP Hub</h1>
-          <span id="versionBadge" class="badge badge-used">v0.2.3</span>
+          <span id="versionBadge" class="badge badge-used">v0.2.4</span>
           <span id="modeBadge" class="badge badge-active">读写模式</span>
           <button id="checkUpdateTopBtn" type="button" class="btn btn-sm btn-ghost">检查更新</button>
         </div>
@@ -785,7 +785,7 @@
         <div class="kpi-grid" style="margin-bottom: 14px;">
           <div class="kpi-card">
             <div class="kpi-label">当前版本</div>
-            <div id="updCurrentVer" class="kpi-value" style="font-size:22px;">v0.2.3</div>
+            <div id="updCurrentVer" class="kpi-value" style="font-size:22px;">v0.2.4</div>
             <div id="updRepoLink" class="kpi-sub mono">-</div>
           </div>
           <div class="kpi-card">
@@ -968,7 +968,7 @@
     function renderOverview() {
       const ov = state.overview;
       if (!ov) return;
-      $("versionBadge").textContent = `v${ov.version || "0.2.3"}`;
+      $("versionBadge").textContent = `v${ov.version || "0.2.4"}`;
       if (ov.readonly) {
         $("modeBadge").textContent = "只读模式";
         $("modeBadge").className = "badge badge-warn";
@@ -1002,7 +1002,7 @@
       $("tabCountTargets").textContent = ov.online_targets ?? 0;
 
       const repo = ov.github_repo || "Jeanbin/mcp_hub";
-      $("updCurrentVer").textContent = `v${ov.version || "0.2.3"}`;
+      $("updCurrentVer").textContent = `v${ov.version || "0.2.4"}`;
       $("updRepoLink").textContent = repo;
       $("shUpdateCmd").textContent = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/deploy/update_server.sh | bash`;
 
@@ -1523,7 +1523,7 @@
 
     function renderUpdateInfo(info) {
       state.updateInfo = info;
-      $("updCurrentVer").textContent = `v${info.current_version || "0.2.3"}`;
+      $("updCurrentVer").textContent = `v${info.current_version || "0.2.4"}`;
       $("updRepoLink").textContent = info.repo || "Jeanbin/mcp_hub";
       $("updLatestVer").textContent = info.tag_name || "-";
       $("updPublishedAt").textContent = info.published_at ? `发布于 ${new Date(info.published_at).toLocaleString("zh-CN", { hour12: false })}` : "-";

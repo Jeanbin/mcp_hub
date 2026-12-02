@@ -32,7 +32,7 @@ import zipfile
 PROTOCOL_VERSION_STREAMABLE = "2025-03-26"
 PROTOCOL_VERSION_SSE = "2024-11-05"
 SERVER_NAME = "ops-mcp-hub"
-SERVER_VERSION = "0.2.3"
+SERVER_VERSION = "0.2.4"
 
 DEFAULT_GITHUB_REPO = "Jeanbin/mcp_hub"
 GITHUB_API_BASE = "https://api.github.com"

@@ -73,10 +73,15 @@ fi
 if [ -z "$HTTP_TOOL" ]; then
   case "$HUB" in
     http://*)
-      if command -v nc >/dev/null 2>&1; then
+      if command -v bash >/dev/null 2>&1; then
+        _bt=$(bash -c 'exec 3<>/dev/tcp/127.0.0.1/0' 2>&1 || true)
+        case "$_bt" in
+          *"No such file or directory"*) ;;
+          *) HTTP_TOOL="bash-tcp" ;;
+        esac
+      fi
+      if [ -z "$HTTP_TOOL" ] && command -v nc >/dev/null 2>&1; then
         HTTP_TOOL="nc"
-      elif command -v bash >/dev/null 2>&1; then
-        HTTP_TOOL="bash-tcp"
       fi
       ;;
   esac
@@ -85,6 +90,12 @@ fi
 if [ -z "$HTTP_TOOL" ]; then
   echo "REGISTER_FAILED status=000 error=no supported HTTP POST client (curl missing; wget lacks --post-file/--post-data or --header)" >&2
   exit 1
+fi
+
+NC_HAS_W=0
+if [ "$HTTP_TOOL" = "nc" ]; then
+  _nh=$(nc --help 2>&1 || true)
+  case "$_nh" in *"-w "*|*"-w	"*|*"[-w"*|*"-w]"*) NC_HAS_W=1 ;; esac
 fi
 
 TIMEOUT_MODE="none"
@@ -214,14 +225,42 @@ http_req() {
   } > "$_req_file"
 
   if [ "$HTTP_TOOL" = "nc" ]; then
-    if ! nc -w "$_to" "$_host" "$_port" < "$_req_file" > "$_raw_resp" 2>"$HTTP_ERR_FILE"; then
-      nc "$_host" "$_port" < "$_req_file" > "$_raw_resp" 2>"$HTTP_ERR_FILE" || true
+    _fifo="${TMP_DIR}/nc_in.fifo"
+    rm -f "$_fifo"
+    if command -v mkfifo >/dev/null 2>&1 && mkfifo "$_fifo" 2>/dev/null; then
+      (cat "$_req_file"; exec sleep "$_to") >"$_fifo" 2>/dev/null &
+      _feed_pid=$!
+      if [ "$NC_HAS_W" = "1" ]; then
+        nc -w "$_to" "$_host" "$_port" <"$_fifo" >"$_raw_resp" 2>"$HTTP_ERR_FILE" || true
+      else
+        nc "$_host" "$_port" <"$_fifo" >"$_raw_resp" 2>"$HTTP_ERR_FILE" || true
+      fi
+      kill "$_feed_pid" 2>/dev/null || true
+      wait "$_feed_pid" 2>/dev/null || true
+      rm -f "$_fifo"
+    else
+      if [ "$NC_HAS_W" = "1" ]; then
+        (cat "$_req_file"; sleep 3) | nc -w "$_to" "$_host" "$_port" >"$_raw_resp" 2>"$HTTP_ERR_FILE" || true
+      else
+        (cat "$_req_file"; sleep 3) | nc "$_host" "$_port" >"$_raw_resp" 2>"$HTTP_ERR_FILE" || true
+      fi
     fi
   else
-    bash -c 'exec 3<>"/dev/tcp/$1/$2" && cat "$3" >&3 && cat <&3 > "$4"' _ "$_host" "$_port" "$_req_file" "$_raw_resp" 2>"$HTTP_ERR_FILE" || true
+    case "$TIMEOUT_MODE" in
+      gnu) timeout "$_to" bash -c 'exec 3<>"/dev/tcp/$1/$2" && cat "$3" >&3 && cat <&3 > "$4"; exec 3<&- 3>&-' _ "$_host" "$_port" "$_req_file" "$_raw_resp" 2>"$HTTP_ERR_FILE" || true ;;
+      busybox-t) timeout -t "$_to" bash -c 'exec 3<>"/dev/tcp/$1/$2" && cat "$3" >&3 && cat <&3 > "$4"; exec 3<&- 3>&-' _ "$_host" "$_port" "$_req_file" "$_raw_resp" 2>"$HTTP_ERR_FILE" || true ;;
+      *) bash -c 'exec 3<>"/dev/tcp/$1/$2" && cat "$3" >&3 && cat <&3 > "$4"; exec 3<&- 3>&-' _ "$_host" "$_port" "$_req_file" "$_raw_resp" 2>"$HTTP_ERR_FILE" || true ;;
+    esac
   fi
 
   _code=$(awk 'NR==1 && $1 ~ /^HTTP\/[0-9]+\.[0-9]+$/ && $2 ~ /^[0-9][0-9][0-9]$/ { print $2; exit }' "$_raw_resp" 2>/dev/null || true)
+  if [ -z "$_code" ] && [ ! -s "$HTTP_ERR_FILE" ]; then
+    if [ -s "$_raw_resp" ]; then
+      head -n 1 "$_raw_resp" > "$HTTP_ERR_FILE" 2>/dev/null || true
+    else
+      printf 'empty response from %s:%s\n' "$_host" "$_port" > "$HTTP_ERR_FILE"
+    fi
+  fi
   awk 'BEGIN{in_body=0} {
     sub(/\r$/, "")
     if (in_body) { print; next }
