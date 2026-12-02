@@ -20,12 +20,25 @@ import urllib.error
 import urllib.request
 
 
+USER_AGENT = "ops-agent/1.0"
 _STOP_REQUESTED = False
 
 
 def _handle_signal(_signum, _frame):
     global _STOP_REQUESTED
     _STOP_REQUESTED = True
+
+
+def _extract_error_message(resp: object, raw_err: str) -> str:
+    if isinstance(resp, dict):
+        err = resp.get("error")
+        if err:
+            return str(err)
+        parts = [str(resp[k]).strip() for k in ("title", "detail", "message") if resp.get(k)]
+        if parts:
+            return " - ".join(parts)
+    raw_clean = (raw_err or "").strip()
+    return raw_clean or "unknown error"
 
 
 def _http_json(
@@ -36,7 +49,10 @@ def _http_json(
     timeout: int = 35,
     ssl_ctx: ssl.SSLContext | None = None,
 ) -> tuple[int, dict | None, str]:
-    headers = {"Accept": "application/json"}
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    }
     data: bytes | None = None
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -250,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
         ssl_ctx=ssl_ctx,
     )
     if status != 200 or not resp or not resp.get("ok"):
-        err_msg = (resp or {}).get("error") if isinstance(resp, dict) else raw_err
+        err_msg = _extract_error_message(resp, raw_err)
         print(f"REGISTER_FAILED status={status} error={err_msg}", file=sys.stderr, flush=True)
         return 1
 
