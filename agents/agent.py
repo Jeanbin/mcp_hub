@@ -252,7 +252,6 @@ def main(argv: list[str] | None = None) -> int:
     if status != 200 or not resp or not resp.get("ok"):
         err_msg = (resp or {}).get("error") if isinstance(resp, dict) else raw_err
         print(f"REGISTER_FAILED status={status} error={err_msg}", file=sys.stderr, flush=True)
-        _cleanup_workdir(args.workdir)
         return 1
 
     agent_id = resp["agent_id"]

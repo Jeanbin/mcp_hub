@@ -115,7 +115,10 @@ if [ "$INSECURE" = "1" ]; then
 fi
 
 if [ "$FOREGROUND" = "1" ]; then
-  exec "$RUNNER" "$AGENT_PATH" "$@"
+  _rc=0
+  "$RUNNER" "$AGENT_PATH" "$@" || _rc=$?
+  rm -rf "$WORKDIR"
+  exit "$_rc"
 fi
 
 LOG_FILE="${WORKDIR}/agent.log"
@@ -129,9 +132,17 @@ fi
 AGENT_PID=$!
 echo "$AGENT_PID" > "$PID_FILE"
 
+if sleep 0.2 2>/dev/null; then
+  SLEEP_STEP="0.2"
+  MAX_TRIES=80
+else
+  SLEEP_STEP="1"
+  MAX_TRIES=16
+fi
+
 TRIES=0
 REG_LINE=""
-while [ "$TRIES" -lt 25 ]; do
+while [ "$TRIES" -lt "$MAX_TRIES" ]; do
   if [ -f "$LOG_FILE" ]; then
     REG_LINE=$(grep '^REGISTERED ' "$LOG_FILE" 2>/dev/null | head -n 1 || true)
     if [ -n "$REG_LINE" ]; then
@@ -142,8 +153,12 @@ while [ "$TRIES" -lt 25 ]; do
     break
   fi
   TRIES=$((TRIES + 1))
-  sleep 0.2 2>/dev/null || sleep 1
+  sleep "$SLEEP_STEP"
 done
+
+if [ -z "$REG_LINE" ] && [ -f "$LOG_FILE" ]; then
+  REG_LINE=$(grep '^REGISTERED ' "$LOG_FILE" 2>/dev/null | head -n 1 || true)
+fi
 
 if [ -n "$REG_LINE" ]; then
   echo "[ops-agent] Connected! $REG_LINE runner=$RUNTIME pid=$AGENT_PID idle=${IDLE}m"
@@ -151,9 +166,11 @@ if [ -n "$REG_LINE" ]; then
   exit 0
 fi
 
-echo "[ops-agent] Failed to register with Hub ($HUB). Log output:" >&2
-if [ -f "$LOG_FILE" ]; then
+echo "[ops-agent] Failed to register with Hub ($HUB) [runtime=$RUNTIME dl=$DL_TOOL]. Log output:" >&2
+if [ -s "$LOG_FILE" ]; then
   tail -n 20 "$LOG_FILE" >&2 || true
+else
+  echo "(no log output captured)" >&2
 fi
 kill "$AGENT_PID" 2>/dev/null || true
 rm -rf "$WORKDIR"

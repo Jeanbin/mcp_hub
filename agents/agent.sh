@@ -1,5 +1,5 @@
 #!/bin/sh
-# Zero-dependency POSIX sh fallback agent using curl or wget + base64 (?proto=line)
+# Zero-dependency POSIX sh fallback agent using curl, wget, nc, or bash /dev/tcp + base64 (?proto=line)
 
 HUB=""
 CODE=""
@@ -27,8 +27,9 @@ if [ -z "$HUB" ] || [ -z "$CODE" ]; then
 fi
 
 STOP_REQUESTED=0
+REGISTERED=0
 cleanup() {
-  if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
+  if [ "$REGISTERED" = "1" ] && [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
     case "$(basename "$WORKDIR")" in
       ops-agent-*) rm -rf "$WORKDIR" ;;
     esac
@@ -40,13 +41,59 @@ on_signal() {
 trap on_signal INT TERM
 trap cleanup EXIT
 
+TMP_DIR="${WORKDIR:-/tmp/ops-agent-$$}"
+mkdir -p "$TMP_DIR"
+chmod 700 "$TMP_DIR" 2>/dev/null || true
+HTTP_ERR_FILE="${TMP_DIR}/http_err.txt"
+
+HTTP_TOOL=""
+WGET_POST_MODE=""
+WGET_HAS_S=0
+WGET_HAS_T=0
+WGET_HAS_HEADER=0
+WGET_HAS_NO_CHECK=0
+
 if command -v curl >/dev/null 2>&1; then
   HTTP_TOOL="curl"
 elif command -v wget >/dev/null 2>&1; then
-  HTTP_TOOL="wget"
-else
-  echo "REGISTER_FAILED error=neither curl nor wget found" >&2
+  _wh=$(wget --help 2>&1 || true)
+  case "$_wh" in
+    *--post-file*) WGET_POST_MODE="post-file" ;;
+    *--post-data*) WGET_POST_MODE="post-data" ;;
+  esac
+  case "$_wh" in *--server-response*|*"-S "*|*"-S	"*|*"-S,"*|*"[-S"*|*"-S]"*) WGET_HAS_S=1 ;; esac
+  case "$_wh" in *--timeout*|*"-T "*|*"-T	"*|*"-T,"*|*"[-T"*|*"-T]"*) WGET_HAS_T=1 ;; esac
+  case "$_wh" in *--header*) WGET_HAS_HEADER=1 ;; esac
+  case "$_wh" in *--no-check-certificate*) WGET_HAS_NO_CHECK=1 ;; esac
+  if [ -n "$WGET_POST_MODE" ] && [ "$WGET_HAS_HEADER" = "1" ]; then
+    HTTP_TOOL="wget"
+  fi
+fi
+
+if [ -z "$HTTP_TOOL" ]; then
+  case "$HUB" in
+    http://*)
+      if command -v nc >/dev/null 2>&1; then
+        HTTP_TOOL="nc"
+      elif command -v bash >/dev/null 2>&1; then
+        HTTP_TOOL="bash-tcp"
+      fi
+      ;;
+  esac
+fi
+
+if [ -z "$HTTP_TOOL" ]; then
+  echo "REGISTER_FAILED status=000 error=no supported HTTP POST client (curl missing; wget lacks --post-file/--post-data or --header)" >&2
   exit 1
+fi
+
+TIMEOUT_MODE="none"
+if command -v timeout >/dev/null 2>&1; then
+  if timeout 1 true >/dev/null 2>&1; then
+    TIMEOUT_MODE="gnu"
+  elif timeout -t 1 true >/dev/null 2>&1; then
+    TIMEOUT_MODE="busybox-t"
+  fi
 fi
 
 b64_encode_str() {
@@ -82,48 +129,127 @@ http_req() {
   _tok="$5"
   _to="$6"
   : > "$_out"
+  : > "$HTTP_ERR_FILE"
 
   if [ "$HTTP_TOOL" = "curl" ]; then
-    _extra=""
-    [ "$INSECURE" = "1" ] && _extra="-k"
-    if [ -n "$_tok" ]; then
-      if [ "$_method" = "POST" ]; then
-        _code=$(curl -sS $_extra --max-time "$_to" -H "Authorization: Bearer $_tok" -H "Content-Type: text/plain; charset=utf-8" --data-binary "@$_body" -o "$_out" -w '%{http_code}' "$_url" 2>/dev/null || echo "000")
-      else
-        _code=$(curl -sS $_extra --max-time "$_to" -H "Authorization: Bearer $_tok" -o "$_out" -w '%{http_code}' "$_url" 2>/dev/null || echo "000")
-      fi
-    else
-      if [ "$_method" = "POST" ]; then
-        _code=$(curl -sS $_extra --max-time "$_to" -H "Content-Type: text/plain; charset=utf-8" --data-binary "@$_body" -o "$_out" -w '%{http_code}' "$_url" 2>/dev/null || echo "000")
-      else
-        _code=$(curl -sS $_extra --max-time "$_to" -o "$_out" -w '%{http_code}' "$_url" 2>/dev/null || echo "000")
-      fi
+    set -- -sS --max-time "$_to"
+    [ "$INSECURE" = "1" ] && set -- "$@" -k
+    [ -n "$_tok" ] && set -- "$@" -H "Authorization: Bearer $_tok"
+    if [ "$_method" = "POST" ]; then
+      set -- "$@" -H "Content-Type: text/plain; charset=utf-8" --data-binary "@$_body"
     fi
+    _code=$(curl "$@" -o "$_out" -w '%{http_code}' "$_url" 2>"$HTTP_ERR_FILE" || echo "000")
+    [ -z "$_code" ] && _code="000"
     printf '%s' "$_code"
     return
   fi
 
-  # wget fallback (BusyBox / GNU wget compatible)
-  _w_extra=""
-  [ "$INSECURE" = "1" ] && _w_extra="--no-check-certificate"
-  _hdr_file="${TMP_DIR}/wget_hdr.txt"
-  : > "$_hdr_file"
-  if [ -n "$_tok" ]; then
+  if [ "$HTTP_TOOL" = "wget" ]; then
+    set -- -q
+    [ "$WGET_HAS_S" = "1" ] && set -- "$@" -S
+    [ "$WGET_HAS_T" = "1" ] && set -- "$@" -T "$_to"
+    [ "$INSECURE" = "1" ] && [ "$WGET_HAS_NO_CHECK" = "1" ] && set -- "$@" --no-check-certificate
+    [ -n "$_tok" ] && set -- "$@" --header="Authorization: Bearer $_tok"
     if [ "$_method" = "POST" ]; then
-      wget -q -S -T "$_to" $_w_extra --header="Authorization: Bearer $_tok" --header="Content-Type: text/plain; charset=utf-8" --post-file="$_body" -O "$_out" "$_url" 2>"$_hdr_file" || true
+      if [ "$WGET_POST_MODE" = "post-file" ]; then
+        set -- "$@" --post-file="$_body"
+      else
+        _post_data=$(cat "$_body")
+        set -- "$@" --post-data="$_post_data"
+      fi
+    fi
+    _wrc=0
+    wget "$@" -O "$_out" "$_url" 2>"$HTTP_ERR_FILE" || _wrc=$?
+    _code=$(awk '{
+      for (i = 1; i < NF; i++) {
+        if ($i ~ /^HTTP\/[0-9]+\.[0-9]+$/ && $(i+1) ~ /^[0-9][0-9][0-9]$/) {
+          c = $(i+1)
+        }
+      }
+    } END { print c }' "$HTTP_ERR_FILE" 2>/dev/null || true)
+    if [ -z "$_code" ] && [ "$_wrc" -eq 0 ]; then
+      _code="200"
+    fi
+    [ -z "$_code" ] && _code="000"
+    printf '%s' "$_code"
+    return
+  fi
+
+  # Raw HTTP/1.0 fallback via nc or bash /dev/tcp (http:// only)
+  _no_scheme="${_url#http://}"
+  _host_port="${_no_scheme%%/*}"
+  if [ "$_host_port" = "$_no_scheme" ]; then
+    _path="/"
+  else
+    _path="/${_no_scheme#*/}"
+  fi
+  case "$_host_port" in
+    *:*)
+      _host="${_host_port%%:*}"
+      _port="${_host_port##*:}"
+      ;;
+    *)
+      _host="$_host_port"
+      _port="80"
+      ;;
+  esac
+
+  _req_file="${TMP_DIR}/raw_req.txt"
+  _raw_resp="${TMP_DIR}/raw_resp.txt"
+  : > "$_raw_resp"
+  {
+    printf '%s %s HTTP/1.0\r\n' "$_method" "$_path"
+    printf 'Host: %s\r\n' "$_host_port"
+    printf 'Connection: close\r\n'
+    [ -n "$_tok" ] && printf 'Authorization: Bearer %s\r\n' "$_tok"
+    if [ "$_method" = "POST" ] && [ -n "$_body" ] && [ -f "$_body" ]; then
+      _clen=$(wc -c < "$_body" | tr -d ' ')
+      printf 'Content-Type: text/plain; charset=utf-8\r\n'
+      printf 'Content-Length: %s\r\n' "${_clen:-0}"
+      printf '\r\n'
+      cat "$_body"
     else
-      wget -q -S -T "$_to" $_w_extra --header="Authorization: Bearer $_tok" -O "$_out" "$_url" 2>"$_hdr_file" || true
+      printf '\r\n'
+    fi
+  } > "$_req_file"
+
+  if [ "$HTTP_TOOL" = "nc" ]; then
+    if ! nc -w "$_to" "$_host" "$_port" < "$_req_file" > "$_raw_resp" 2>"$HTTP_ERR_FILE"; then
+      nc "$_host" "$_port" < "$_req_file" > "$_raw_resp" 2>"$HTTP_ERR_FILE" || true
     fi
   else
-    if [ "$_method" = "POST" ]; then
-      wget -q -S -T "$_to" $_w_extra --header="Content-Type: text/plain; charset=utf-8" --post-file="$_body" -O "$_out" "$_url" 2>"$_hdr_file" || true
-    else
-      wget -q -S -T "$_to" $_w_extra -O "$_out" "$_url" 2>"$_hdr_file" || true
-    fi
+    bash -c 'exec 3<>"/dev/tcp/$1/$2" && cat "$3" >&3 && cat <&3 > "$4"' _ "$_host" "$_port" "$_req_file" "$_raw_resp" 2>"$HTTP_ERR_FILE" || true
   fi
-  _code=$(awk '/^  HTTP\//{c=$2} /^HTTP\//{c=$2} END{print c}' "$_hdr_file" 2>/dev/null || true)
+
+  _code=$(awk 'NR==1 && $1 ~ /^HTTP\/[0-9]+\.[0-9]+$/ && $2 ~ /^[0-9][0-9][0-9]$/ { print $2; exit }' "$_raw_resp" 2>/dev/null || true)
+  awk 'BEGIN{in_body=0} {
+    sub(/\r$/, "")
+    if (in_body) { print; next }
+    if ($0 == "") { in_body=1 }
+  }' "$_raw_resp" > "$_out" 2>/dev/null || true
   [ -z "$_code" ] && _code="000"
   printf '%s' "$_code"
+}
+
+run_cmd_script() {
+  _cwd="$1"
+  _tmo="$2"
+  _script="$3"
+  _out_f="$4"
+  _err_f="$5"
+  if [ -n "$_cwd" ]; then
+    case "$TIMEOUT_MODE" in
+      gnu) (cd "$_cwd" && timeout "$_tmo" /bin/sh "$_script") >"$_out_f" 2>"$_err_f" ;;
+      busybox-t) (cd "$_cwd" && timeout -t "$_tmo" /bin/sh "$_script") >"$_out_f" 2>"$_err_f" ;;
+      *) (cd "$_cwd" && /bin/sh "$_script") >"$_out_f" 2>"$_err_f" ;;
+    esac
+  else
+    case "$TIMEOUT_MODE" in
+      gnu) timeout "$_tmo" /bin/sh "$_script" >"$_out_f" 2>"$_err_f" ;;
+      busybox-t) timeout -t "$_tmo" /bin/sh "$_script" >"$_out_f" 2>"$_err_f" ;;
+      *) /bin/sh "$_script" >"$_out_f" 2>"$_err_f" ;;
+    esac
+  fi
 }
 
 kv_get() {
@@ -131,10 +257,6 @@ kv_get() {
   _key="$2"
   awk -F= -v k="$_key" '$1==k { sub(/^[^=]*=/, ""); print; exit }' "$_file"
 }
-
-TMP_DIR="${WORKDIR:-/tmp/ops-agent-$$}"
-mkdir -p "$TMP_DIR"
-chmod 700 "$TMP_DIR" 2>/dev/null || true
 
 HOST_NAME=$(hostname 2>/dev/null || uname -n 2>/dev/null || echo "unknown")
 OS_INFO=$(uname -sr 2>/dev/null || echo "Linux")
@@ -160,7 +282,10 @@ REG_CODE=$(http_req POST "${HUB}/api/agent/register?proto=line" "$REG_OUT" "$REG
 STATUS_VAL=$(kv_get "$REG_OUT" "STATUS")
 if [ "$REG_CODE" != "200" ] || [ "$STATUS_VAL" != "OK" ]; then
   ERR_VAL=$(kv_get "$REG_OUT" "ERROR")
-  echo "REGISTER_FAILED status=$REG_CODE error=${ERR_VAL:-unknown}" >&2
+  if [ -z "$ERR_VAL" ] && [ -s "$HTTP_ERR_FILE" ]; then
+    ERR_VAL=$(tr '\r\n' '  ' < "$HTTP_ERR_FILE" | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' | cut -c1-240)
+  fi
+  echo "REGISTER_FAILED status=$REG_CODE http_tool=$HTTP_TOOL error=${ERR_VAL:-unknown}" >&2
   exit 1
 fi
 
@@ -172,6 +297,7 @@ IDLE_MIN=$(kv_get "$REG_OUT" "IDLE_MINUTES")
 IDLE_SEC=$((IDLE_MIN * 60))
 [ "$IDLE_SEC" -lt 60 ] && IDLE_SEC=60
 
+REGISTERED=1
 echo "REGISTERED target=$TARGET_NAME id=$AGENT_ID runtime=posix-sh"
 
 LAST_TASK_TS=$(date +%s)
@@ -242,6 +368,9 @@ EOF
       CMD_B64=$(kv_get "$POLL_OUT" "CMD_B64")
       [ -z "$TIMEOUT_S" ] && TIMEOUT_S=30
       [ -z "$MAX_BYTES" ] && MAX_BYTES=32768
+      if [ "$HTTP_TOOL" = "wget" ] && [ "$WGET_POST_MODE" = "post-data" ] && [ "$MAX_BYTES" -gt 22500 ]; then
+        MAX_BYTES=22500
+      fi
 
       CMD_STR=$(b64_decode_str "$CMD_B64")
       CWD_STR=$(b64_decode_str "$CWD_B64")
@@ -253,22 +382,10 @@ EOF
         OK_FLAG=0
         ERR_MSG="cwd does not exist: $CWD_STR"
       else
-        if [ -n "$CWD_STR" ]; then
-          if command -v timeout >/dev/null 2>&1; then
-            (cd "$CWD_STR" && timeout "$TIMEOUT_S" /bin/sh "$CMD_SCRIPT") >"$OUT_FILE" 2>"$ERR_FILE"
-            EXIT_CODE=$?
-          else
-            (cd "$CWD_STR" && /bin/sh "$CMD_SCRIPT") >"$OUT_FILE" 2>"$ERR_FILE"
-            EXIT_CODE=$?
-          fi
+        if run_cmd_script "$CWD_STR" "$TIMEOUT_S" "$CMD_SCRIPT" "$OUT_FILE" "$ERR_FILE"; then
+          EXIT_CODE=0
         else
-          if command -v timeout >/dev/null 2>&1; then
-            timeout "$TIMEOUT_S" /bin/sh "$CMD_SCRIPT" >"$OUT_FILE" 2>"$ERR_FILE"
-            EXIT_CODE=$?
-          else
-            /bin/sh "$CMD_SCRIPT" >"$OUT_FILE" 2>"$ERR_FILE"
-            EXIT_CODE=$?
-          fi
+          EXIT_CODE=$?
         fi
         [ "$EXIT_CODE" -ne 0 ] && OK_FLAG=0
         [ "$EXIT_CODE" -eq 124 ] && ERR_MSG="command timed out after ${TIMEOUT_S}s"
@@ -295,6 +412,9 @@ EOF
       GREP_B64=$(kv_get "$POLL_OUT" "GREP_B64")
       [ -z "$TAIL_N" ] && TAIL_N=200
       [ -z "$MAX_BYTES" ] && MAX_BYTES=65536
+      if [ "$HTTP_TOOL" = "wget" ] && [ "$WGET_POST_MODE" = "post-data" ] && [ "$MAX_BYTES" -gt 45000 ]; then
+        MAX_BYTES=45000
+      fi
 
       FPATH=$(b64_decode_str "$PATH_B64")
       GREP_STR=$(b64_decode_str "$GREP_B64")

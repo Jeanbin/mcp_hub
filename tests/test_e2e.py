@@ -904,6 +904,303 @@ class OpsMcpHubE2ETest(unittest.TestCase):
         self.assertEqual(bad_resp["id"], 99)
         self.assertIn("401", bad_resp["error"]["message"])
 
+    @staticmethod
+    def _find_posix_sh() -> str | None:
+        candidates = []
+        if os.name == "nt":
+            candidates.extend([
+                r"C:\Program Files (x86)\Git\usr\bin\sh.exe",
+                r"C:\Program Files\Git\usr\bin\sh.exe",
+                r"C:\Program Files (x86)\Git\bin\sh.exe",
+                r"C:\Program Files\Git\bin\sh.exe",
+            ])
+        which_sh = shutil.which("sh")
+        if which_sh:
+            candidates.append(which_sh)
+        for cand in candidates:
+            if cand and Path(cand).is_file():
+                return cand
+        return None
+
+    @staticmethod
+    def _to_posix_path(path: Path | str) -> str:
+        s = str(path)
+        if os.name == "nt" and len(s) >= 2 and s[1] == ":":
+            drive = s[0].lower()
+            rest = s[2:].replace("\\", "/")
+            return f"/{drive}{rest}"
+        return s.replace("\\", "/")
+
+    def test_agents_preserve_workdir_on_register_failure(self) -> None:
+        tmp_parent = Path(tempfile.mkdtemp(prefix="mcp_test_fail_"))
+        self.temp_dirs.append(tmp_parent)
+
+        py_workdir = tmp_parent / "ops-agent-pyfail"
+        py_workdir.mkdir(parents=True)
+        py_proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT_DIR / "agents" / "agent.py"),
+                "--hub",
+                self.base_url,
+                "--code",
+                "000000",
+                "--workdir",
+                str(py_workdir),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(py_proc.returncode, 0)
+        self.assertIn("REGISTER_FAILED", py_proc.stderr)
+        self.assertTrue(py_workdir.exists(), "agent.py should preserve workdir on register failure")
+
+        node_workdir = tmp_parent / "ops-agent-nodefail"
+        node_workdir.mkdir(parents=True)
+        node_proc = subprocess.run(
+            [
+                "node",
+                str(ROOT_DIR / "agents" / "agent.mjs"),
+                "--hub",
+                self.base_url,
+                "--code",
+                "000000",
+                "--workdir",
+                str(node_workdir),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(node_proc.returncode, 0)
+        self.assertIn("REGISTER_FAILED", node_proc.stderr)
+        self.assertTrue(node_workdir.exists(), "agent.mjs should preserve workdir on register failure")
+
+    def test_posix_sh_agent_with_busybox_wget_post_data_only(self) -> None:
+        sh_bin = self._find_posix_sh()
+        self.assertIsNotNone(sh_bin, "POSIX sh is required for agent.sh regression test")
+
+        tmp_parent = Path(tempfile.mkdtemp(prefix="mcp_test_bb_"))
+        self.temp_dirs.append(tmp_parent)
+        mock_bin = tmp_parent / "mock_bin"
+        tool_bin = tmp_parent / "tool_bin"
+        mock_bin.mkdir(parents=True)
+        tool_bin.mkdir(parents=True)
+
+        sh_dir = Path(sh_bin).resolve().parent
+        usr_bin = sh_dir.parent / "usr" / "bin"
+        needed_tools = [
+            "awk", "base64", "basename", "cat", "chmod", "cut", "date", "dirname",
+            "grep", "head", "hostname", "id", "mkdir", "mv", "rm", "sed", "sleep",
+            "tail", "tr", "uname", "wc",
+        ]
+        for tool in needed_tools:
+            candidates = [usr_bin / f"{tool}.exe", usr_bin / tool, sh_dir / f"{tool}.exe"]
+            resolved = next((str(c) for c in candidates if c.is_file()), None) or shutil.which(tool)
+            if resolved:
+                wrapper = tool_bin / tool
+                wrapper.write_bytes(f'#!/bin/sh\nexec "{self._to_posix_path(resolved)}" "$@"\n'.encode("utf-8"))
+                os.chmod(wrapper, 0o755)
+
+        mock_wget_py = tmp_parent / "mock_wget.py"
+        mock_wget_py.write_text(
+            """import sys
+import urllib.error
+import urllib.request
+
+args = sys.argv[1:]
+if "--help" in args:
+    sys.stdout.write(
+        "BusyBox v1.28.4 (2018-05-30 10:00:00 UTC) multi-call binary.\\n\\n"
+        "Usage: wget [-cqS] [-O FILE] [-T SEC] [--header STR] [--post-data STR] URL\\n\\n"
+        "Options:\\n"
+        "\\t-S\\t\\tPrint server response\\n"
+        "\\t-T SEC\\t\\tNetwork read timeout is SEC seconds\\n"
+        "\\t--header STR\\tAdd header\\n"
+        "\\t--post-data STR\\tUse POST method with STR data\\n"
+    )
+    sys.exit(0)
+
+show_headers = False
+out_path = "-"
+post_data = None
+headers = {}
+url = ""
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "-q":
+        i += 1
+    elif a == "-S":
+        show_headers = True
+        i += 1
+    elif a == "-T" and i + 1 < len(args):
+        i += 2
+    elif a == "--no-check-certificate":
+        i += 1
+    elif a == "-O" and i + 1 < len(args):
+        out_path = args[i + 1]
+        i += 2
+    elif a.startswith("--header="):
+        hdr = a[len("--header="):]
+        if ":" in hdr:
+            k, v = hdr.split(":", 1)
+            headers[k.strip()] = v.strip()
+        i += 1
+    elif a.startswith("--post-data="):
+        post_data = a[len("--post-data="):]
+        i += 1
+    elif a.startswith("--post-file="):
+        sys.stderr.write("wget: unrecognized option: post-file\\n")
+        sys.exit(1)
+    elif a.startswith("-"):
+        i += 1
+    else:
+        url = a
+        i += 1
+
+data = post_data.encode("utf-8") if post_data is not None else None
+req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+try:
+    with urllib.request.urlopen(req, timeout=35) as resp:
+        if show_headers:
+            sys.stderr.write(f"  HTTP/1.1 {resp.status} {resp.reason}\\n")
+        body = resp.read()
+        if resp.status == 204:
+            sys.stderr.write("wget: server returned error: HTTP/1.1 204 No Content\\n")
+            sys.exit(1)
+        if out_path == "-":
+            sys.stdout.buffer.write(body)
+        else:
+            with open(out_path, "wb") as fh:
+                fh.write(body)
+except urllib.error.HTTPError as exc:
+    if show_headers:
+        sys.stderr.write(f"  HTTP/1.1 {exc.code} {exc.reason}\\n")
+    body = exc.read()
+    if out_path != "-":
+        with open(out_path, "wb") as fh:
+            fh.write(body)
+    sys.stderr.write(f"wget: server returned error: HTTP/1.1 {exc.code} {exc.reason}\\n")
+    sys.exit(1)
+""",
+            encoding="utf-8",
+        )
+        wget_wrapper = mock_bin / "wget"
+        wget_wrapper.write_bytes(
+            f'#!/bin/sh\nexec "{self._to_posix_path(sys.executable)}" "{self._to_posix_path(mock_wget_py)}" "$@"\n'.encode("utf-8")
+        )
+        os.chmod(wget_wrapper, 0o755)
+
+        posix_path_env = f"{self._to_posix_path(mock_bin)}:{self._to_posix_path(tool_bin)}"
+
+        # 1. Invalid code must fail, preserve workdir, and report real status + http_tool
+        fail_workdir = tmp_parent / "ops-agent-bbfail"
+        fail_workdir.mkdir(parents=True)
+        fail_proc = subprocess.run(
+            [
+                sh_bin,
+                "-c",
+                'export PATH="$1"; shift; exec "$@"',
+                "sh",
+                posix_path_env,
+                sh_bin,
+                self._to_posix_path(ROOT_DIR / "agents" / "agent.sh"),
+                "--hub",
+                self.base_url,
+                "--code",
+                "000000",
+                "--workdir",
+                self._to_posix_path(fail_workdir),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(fail_proc.returncode, 0)
+        self.assertIn("REGISTER_FAILED", fail_proc.stderr)
+        self.assertIn("status=403", fail_proc.stderr)
+        self.assertIn("http_tool=wget", fail_proc.stderr)
+        self.assertTrue(fail_workdir.exists(), "agent.sh should preserve workdir on register failure")
+
+        # 2. Valid code must register, survive 204 poll, execute tools, and clean workdir on disconnect
+        code = self._tool_call("create_join_command", {"name": "bb-svc"})["data"]["code"]
+        ok_workdir = tmp_parent / "ops-agent-bbok"
+        ok_workdir.mkdir(parents=True)
+        proc = subprocess.Popen(
+            [
+                sh_bin,
+                "-c",
+                'export PATH="$1"; shift; exec "$@"',
+                "sh",
+                posix_path_env,
+                sh_bin,
+                self._to_posix_path(ROOT_DIR / "agents" / "agent.sh"),
+                "--hub",
+                self.base_url,
+                "--code",
+                code,
+                "--idle",
+                "5",
+                "--workdir",
+                self._to_posix_path(ok_workdir),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.spawned_procs.append(proc)
+
+        info = self._wait_for_target("bb-svc")
+        self.assertEqual(info["runtime"], "posix-sh")
+
+        exec_res = self._tool_call("exec_cmd", {"target": "bb-svc", "cmd": "echo hello_busybox_sh"})
+        self.assertFalse(exec_res["isError"])
+        self.assertIn("hello_busybox_sh", exec_res["data"]["stdout"])
+
+        target_file = self._to_posix_path(tmp_parent / "bb_sub" / "test.txt")
+        up_res = self._tool_call(
+            "upload_file",
+            {"target": "bb-svc", "remote_path": target_file, "content": "alpha\nbeta\n"},
+        )
+        self.assertFalse(up_res["isError"])
+
+        rd_res = self._tool_call("read_file", {"target": "bb-svc", "path": target_file, "tail_lines": 1})
+        self.assertFalse(rd_res["isError"])
+        rd_text = rd_res["data"].get("content") or rd_res["data"].get("stdout", "")
+        self.assertIn("beta", rd_text)
+
+        disc_res = self._tool_call("disconnect_target", {"target": "bb-svc"})
+        self.assertFalse(disc_res["isError"])
+        proc.wait(timeout=8)
+        self.assertEqual(proc.returncode, 0)
+        self.assertFalse(ok_workdir.exists(), "agent.sh should clean workdir after successful session shutdown")
+
+    def test_join_sh_surfaces_register_failure_log(self) -> None:
+        sh_bin = self._find_posix_sh()
+        self.assertIsNotNone(sh_bin, "POSIX sh is required for join.sh regression test")
+
+        st, _, join_bytes = self._http("/join.sh", headers={"Host": f"127.0.0.1:{self.port}"})
+        self.assertEqual(st, 200)
+
+        env = dict(os.environ)
+        sh_dir = str(Path(sh_bin).resolve().parent)
+        env["PATH"] = f"{sh_dir}{os.pathsep}{env.get('PATH', '')}"
+
+        proc = subprocess.run(
+            [sh_bin, "-s", "--", "--code", "000000"],
+            input=join_bytes.decode("utf-8"),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=20,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Failed to register with Hub", proc.stderr)
+        self.assertIn("runtime=", proc.stderr)
+        self.assertIn("REGISTER_FAILED", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

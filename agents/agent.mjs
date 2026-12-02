@@ -249,7 +249,6 @@ async function main() {
   if (reg.status !== 200 || !reg.data || !reg.data.ok) {
     const errMsg = (reg.data && reg.data.error) || reg.raw;
     console.error(`REGISTER_FAILED status=${reg.status} error=${errMsg}`);
-    cleanupWorkdir(args.workdir);
     process.exit(1);
   }
 
