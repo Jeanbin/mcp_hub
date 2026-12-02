@@ -452,7 +452,7 @@
       <div class="topbar-left">
         <div class="topbar-title">
           <h1>Ops MCP Hub</h1>
-          <span id="versionBadge" class="badge badge-used">v0.2.5</span>
+          <span id="versionBadge" class="badge badge-used">v0.2.6</span>
           <span id="tlsBadge" class="badge badge-active hidden">TLS</span>
           <span id="modeBadge" class="badge badge-warn">只读模式</span>
           <span id="rwCountdownText" class="subtext mono hidden"></span>
@@ -798,7 +798,7 @@
         <div class="kpi-grid" style="margin-bottom: 14px;">
           <div class="kpi-card">
             <div class="kpi-label">当前版本</div>
-            <div id="updCurrentVer" class="kpi-value" style="font-size:22px;">v0.2.5</div>
+            <div id="updCurrentVer" class="kpi-value" style="font-size:22px;">v0.2.6</div>
             <div id="updRepoLink" class="kpi-sub mono">-</div>
           </div>
           <div class="kpi-card">
@@ -981,7 +981,7 @@
     function renderOverview() {
       const ov = state.overview;
       if (!ov) return;
-      $("versionBadge").textContent = `v${ov.version || "0.2.5"}`;
+      $("versionBadge").textContent = `v${ov.version || "0.2.6"}`;
       if (ov.tls) {
         $("tlsBadge").classList.remove("hidden");
       } else {
@@ -1042,7 +1042,7 @@
       $("tabCountTargets").textContent = ov.online_targets ?? 0;
 
       const repo = ov.github_repo || "Jeanbin/mcp_hub";
-      $("updCurrentVer").textContent = `v${ov.version || "0.2.5"}`;
+      $("updCurrentVer").textContent = `v${ov.version || "0.2.6"}`;
       $("updRepoLink").textContent = repo;
       $("shUpdateCmd").textContent = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/deploy/update_server.sh | bash`;
 
@@ -1610,7 +1610,7 @@
 
     function renderUpdateInfo(info) {
       state.updateInfo = info;
-      $("updCurrentVer").textContent = `v${info.current_version || "0.2.5"}`;
+      $("updCurrentVer").textContent = `v${info.current_version || "0.2.6"}`;
       $("updRepoLink").textContent = info.repo || "Jeanbin/mcp_hub";
       $("updLatestVer").textContent = info.tag_name || "-";
       $("updPublishedAt").textContent = info.published_at ? `发布于 ${new Date(info.published_at).toLocaleString("zh-CN", { hour12: false })}` : "-";
@@ -1690,11 +1690,9 @@
           if (resp.ok) {
             const h = await resp.json();
             title.textContent = `更新完成！当前运行版本 v${h.version || targetVersion}`;
-            detail.textContent = "服务已恢复在线，控制台数据已刷新。";
+            detail.textContent = "服务已恢复在线，正在刷新页面加载新版控制台...";
             toast(`已成功更新至 v${h.version || targetVersion}`);
-            autoChk.checked = prevAuto;
-            await refreshAll();
-            await checkHubUpdate(true);
+            setTimeout(() => { window.location.reload(); }, 1200);
             return;
           }
         } catch {
