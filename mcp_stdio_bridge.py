@@ -12,6 +12,9 @@ import urllib.error
 import urllib.request
 
 
+USER_AGENT = "ops-mcp-bridge/1.0"
+
+
 def _write_stdout(msg: dict | list) -> None:
     line = json.dumps(msg, ensure_ascii=False) + "\n"
     data = line.encode("utf-8", errors="replace")
@@ -43,6 +46,7 @@ def _forward(
     headers = {
         "Content-Type": "application/json; charset=utf-8",
         "Accept": "application/json, text/event-stream",
+        "User-Agent": USER_AGENT,
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -125,8 +129,12 @@ def main(argv: list[str] | None = None) -> int:
                 _write_stdout(resp_data)
             elif status >= 400 and req_id is not None:
                 err_msg = f"Hub returned HTTP {status}"
-                if isinstance(resp_data, dict) and resp_data.get("error"):
-                    err_msg = f"Hub returned HTTP {status}: {resp_data['error']}"
+                if isinstance(resp_data, dict):
+                    detail = resp_data.get("error") or " - ".join(
+                        str(resp_data[k]).strip() for k in ("title", "detail", "message") if resp_data.get(k)
+                    )
+                    if detail:
+                        err_msg = f"Hub returned HTTP {status}: {detail}"
                 _write_stdout({
                     "jsonrpc": "2.0",
                     "id": req_id,

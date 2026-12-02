@@ -2063,6 +2063,88 @@ with socket.create_connection((host, port), timeout=timeout_s) as sock:
             ss_server.server_close()
             ss_thread.join(timeout=3)
 
+    def test_agent_and_bridge_custom_user_agent_and_proxy_error_extraction(self) -> None:
+        captured_uas: list[tuple[str, str]] = []
+
+        class ProxyErrorHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if length > 0:
+                    self.rfile.read(length)
+                captured_uas.append((self.path, self.headers.get("User-Agent", "")))
+                payload = json.dumps({
+                    "title": "Error 1010: Access denied",
+                    "status": 403,
+                    "detail": "The site owner has blocked access based on your browser's signature.",
+                    "error_code": 1010,
+                }).encode("utf-8")
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        mock_srv = HTTPServer(("127.0.0.1", 0), ProxyErrorHandler)
+        mock_port = mock_srv.server_address[1]
+        mock_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_thread.start()
+        mock_url = f"http://127.0.0.1:{mock_port}"
+
+        try:
+            # 1) agent.py sends ops-agent UA and formats RFC 9457 JSON errors (never error=None)
+            py_proc = subprocess.run(
+                [sys.executable, str(ROOT_DIR / "agents" / "agent.py"), "--hub", mock_url, "--code", "123456"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertNotEqual(py_proc.returncode, 0)
+            self.assertIn("REGISTER_FAILED status=403", py_proc.stderr)
+            self.assertIn("Error 1010: Access denied", py_proc.stderr)
+            self.assertNotIn("error=None", py_proc.stderr)
+            self.assertEqual(captured_uas[-1][1], "ops-agent/1.0")
+
+            # 2) agent.mjs sends ops-agent UA and formats RFC 9457 JSON errors
+            if shutil.which("node"):
+                node_proc = subprocess.run(
+                    ["node", str(ROOT_DIR / "agents" / "agent.mjs"), "--hub", mock_url, "--code", "123456"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertNotEqual(node_proc.returncode, 0)
+                self.assertIn("REGISTER_FAILED status=403", node_proc.stderr)
+                self.assertIn("Error 1010: Access denied", node_proc.stderr)
+                self.assertEqual(captured_uas[-1][1], "ops-agent/1.0")
+
+            # 3) mcp_stdio_bridge.py sends ops-mcp-bridge UA and includes proxy error detail
+            req_line = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": {}}) + "\n"
+            bridge_proc = subprocess.run(
+                [sys.executable, str(ROOT_DIR / "mcp_stdio_bridge.py"), "--url", mock_url],
+                input=req_line,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(bridge_proc.returncode, 0)
+            resp_obj = json.loads(bridge_proc.stdout.strip().splitlines()[0])
+            self.assertEqual(resp_obj["id"], 7)
+            self.assertIn("Error 1010: Access denied", resp_obj["error"]["message"])
+            self.assertEqual(captured_uas[-1][1], "ops-mcp-bridge/1.0")
+        finally:
+            mock_srv.shutdown()
+            mock_srv.server_close()
+            mock_thread.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -143,7 +143,7 @@ http_req() {
   : > "$HTTP_ERR_FILE"
 
   if [ "$HTTP_TOOL" = "curl" ]; then
-    set -- -sS --max-time "$_to"
+    set -- -sS --max-time "$_to" -A "ops-agent/1.0"
     [ "$INSECURE" = "1" ] && set -- "$@" -k
     [ -n "$_tok" ] && set -- "$@" -H "Authorization: Bearer $_tok"
     if [ "$_method" = "POST" ]; then
@@ -156,7 +156,7 @@ http_req() {
   fi
 
   if [ "$HTTP_TOOL" = "wget" ]; then
-    set -- -q
+    set -- -q --header="User-Agent: ops-agent/1.0"
     [ "$WGET_HAS_S" = "1" ] && set -- "$@" -S
     [ "$WGET_HAS_T" = "1" ] && set -- "$@" -T "$_to"
     [ "$INSECURE" = "1" ] && [ "$WGET_HAS_NO_CHECK" = "1" ] && set -- "$@" --no-check-certificate
@@ -211,6 +211,7 @@ http_req() {
   {
     printf '%s %s HTTP/1.0\r\n' "$_method" "$_path"
     printf 'Host: %s\r\n' "$_host_port"
+    printf 'User-Agent: ops-agent/1.0\r\n'
     printf 'Connection: close\r\n'
     [ -n "$_tok" ] && printf 'Authorization: Bearer %s\r\n' "$_tok"
     if [ "$_method" = "POST" ] && [ -n "$_body" ] && [ -f "$_body" ]; then
@@ -321,6 +322,9 @@ REG_CODE=$(http_req POST "${HUB}/api/agent/register?proto=line" "$REG_OUT" "$REG
 STATUS_VAL=$(kv_get "$REG_OUT" "STATUS")
 if [ "$REG_CODE" != "200" ] || [ "$STATUS_VAL" != "OK" ]; then
   ERR_VAL=$(kv_get "$REG_OUT" "ERROR")
+  if [ -z "$ERR_VAL" ] && [ -s "$REG_OUT" ]; then
+    ERR_VAL=$(tr '\r\n' '  ' < "$REG_OUT" | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' | cut -c1-240)
+  fi
   if [ -z "$ERR_VAL" ] && [ -s "$HTTP_ERR_FILE" ]; then
     ERR_VAL=$(tr '\r\n' '  ' < "$HTTP_ERR_FILE" | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' | cut -c1-240)
   fi

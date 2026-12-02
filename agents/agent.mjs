@@ -6,9 +6,22 @@ import https from "https";
 import os from "os";
 import path from "path";
 
+const USER_AGENT = "ops-agent/1.0";
 let stopRequested = false;
 process.on("SIGINT", () => { stopRequested = true; });
 process.on("SIGTERM", () => { stopRequested = true; });
+
+function extractErrorMessage(data, raw) {
+  if (data && typeof data === "object") {
+    if (data.error) return String(data.error);
+    const parts = ["title", "detail", "message"]
+      .map((k) => (data[k] ? String(data[k]).trim() : ""))
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join(" - ");
+  }
+  const clean = String(raw || "").trim();
+  return clean || "unknown error";
+}
 
 function parseArgs(argv) {
   const args = { hub: "", code: "", name: "", idle: 30, workdir: "", insecure: false };
@@ -29,7 +42,10 @@ function httpJson(urlStr, { method = "GET", payload = null, token = "", timeoutM
     const u = new URL(urlStr);
     const mod = u.protocol === "https:" ? https : http;
     const body = payload !== null ? Buffer.from(JSON.stringify(payload), "utf8") : null;
-    const headers = { Accept: "application/json" };
+    const headers = {
+      Accept: "application/json",
+      "User-Agent": USER_AGENT,
+    };
     if (body) {
       headers["Content-Type"] = "application/json; charset=utf-8";
       headers["Content-Length"] = String(body.length);
@@ -247,7 +263,7 @@ async function main() {
   });
 
   if (reg.status !== 200 || !reg.data || !reg.data.ok) {
-    const errMsg = (reg.data && reg.data.error) || reg.raw;
+    const errMsg = extractErrorMessage(reg.data, reg.raw);
     console.error(`REGISTER_FAILED status=${reg.status} error=${errMsg}`);
     process.exit(1);
   }
