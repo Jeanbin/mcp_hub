@@ -30,7 +30,7 @@ import hub  # noqa: E402
 class OpsMcpHubE2ETest(unittest.TestCase):
     def setUp(self) -> None:
         self.admin_token = "test_admin_token_123456"
-        self.state = hub.HubState(token=self.admin_token, offline_after=45)
+        self.state = hub.HubState(token=self.admin_token, offline_after=45, readonly=False)
         self.server = hub.OpsHubServer(("127.0.0.1", 0), self.state)
         self.port = self.server.server_address[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
@@ -1499,6 +1499,275 @@ with socket.create_connection((host, port), timeout=timeout_s) as sock:
         proc.wait(timeout=8)
         self.assertEqual(proc.returncode, 0)
         self.assertFalse(ok_workdir.exists())
+
+    def test_readonly_default_mode_and_runtime_switch(self) -> None:
+        # 1. Defaults: HubState and parse_args default to readonly=True; --readwrite overrides
+        default_state = hub.HubState(token="tok")
+        self.assertTrue(default_state.readonly)
+        self.assertEqual(default_state.get_mode_status()["mode"], "readonly")
+        args_default = hub.parse_args([])
+        self.assertFalse(args_default.readwrite)
+        args_rw = hub.parse_args(["--readwrite"])
+        self.assertTrue(args_rw.readwrite)
+
+        # MCP tools remain exactly 10 and never expose mode switching to AI
+        tool_names = {t["name"] for t in hub.MCP_TOOLS}
+        self.assertEqual(len(hub.MCP_TOOLS), 10)
+        self.assertFalse(any("mode" in n or "readonly" in n for n in tool_names))
+
+        # 2. validate_readonly_command allow/deny matrix
+        allowed_cmds = [
+            "echo hi",
+            "uname -a && id",
+            "ps aux | head -n 20",
+            "cat /sys/fs/cgroup/memory.current 2>/dev/null || echo fallback",
+            "env | sort",
+            "awk '$3 > 10 {print $1}'",
+            "sed -n '1,20p' /etc/hosts",
+            "find /app -maxdepth 2 -name '*.jar'",
+            "jcmd 1 GC.heap_info",
+            "curl -sS -m 5 http://127.0.0.1/health",
+            "ss -tlnp 2>&1 | head -n 10",
+        ]
+        for cmd in allowed_cmds:
+            self.assertIsNone(hub.validate_readonly_command(cmd), msg=f"Expected readonly allow for: {cmd}")
+
+        blocked_cmds = [
+            "rm /tmp/x",
+            "touch /tmp/x",
+            "echo a > /tmp/x",
+            "echo a >> /tmp/x",
+            "sed -i 's/a/b/' /tmp/x",
+            "python3 -c 'print(1)'",
+            "sh -c 'ls'",
+            "echo $(id)",
+            "echo `id`",
+            "find /tmp -delete",
+            "find /tmp -exec rm {} \\;",
+            "awk '{system(\"id\")}'",
+            "awk '{print \"x\" > \"/tmp/a\"}'",
+            "env rm /tmp/x",
+            "sort -o /tmp/a /tmp/b",
+            "curl -X POST http://127.0.0.1/",
+            "curl -so /tmp/a http://127.0.0.1/",
+            "curl -d 'a=1' http://127.0.0.1/",
+            "jcmd 1 GC.heap_dump /tmp/a.hprof",
+            "wget http://127.0.0.1/x",
+        ]
+        for cmd in blocked_cmds:
+            self.assertIsNotNone(hub.validate_readonly_command(cmd), msg=f"Expected readonly block for: {cmd}")
+
+        # 3. End-to-end readonly Hub + Python agent + runtime mode switch
+        ro_token = "ro_admin_token_999"
+        ro_state = hub.HubState(token=ro_token, offline_after=45)
+        self.assertTrue(ro_state.readonly)
+        ro_server = hub.OpsHubServer(("127.0.0.1", 0), ro_state)
+        ro_port = ro_server.server_address[1]
+        ro_base = f"http://127.0.0.1:{ro_port}"
+        ro_thread = threading.Thread(target=ro_server.serve_forever, daemon=True)
+        ro_thread.start()
+
+        def _ro_http(path: str, method: str = "GET", body: bytes | None = None, headers: dict | None = None) -> tuple[int, dict]:
+            req = urllib.request.Request(f"{ro_base}{path}", data=body, headers=headers or {}, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return resp.status, json.loads(raw) if raw else {}
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8")
+                return exc.code, json.loads(raw) if raw else {}
+
+        def _ro_tool(name: str, arguments: dict) -> dict:
+            st, resp = _ro_http(
+                "/mcp",
+                method="POST",
+                body=json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }).encode("utf-8"),
+                headers={"Authorization": f"Bearer {ro_token}", "Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200)
+            res = resp["result"]
+            return {"isError": res.get("isError", False), "data": json.loads(res["content"][0]["text"])}
+
+        tmp_parent = Path(tempfile.mkdtemp(prefix="mcp_test_ro_"))
+        self.temp_dirs.append(tmp_parent)
+        workdir = tmp_parent / "ops-agent-ro"
+        workdir.mkdir(parents=True)
+        proc = None
+
+        try:
+            code = _ro_tool("create_join_command", {"name": "ro-svc"})["data"]["code"]
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(ROOT_DIR / "agents" / "agent.py"),
+                    "--hub",
+                    ro_base,
+                    "--code",
+                    code,
+                    "--idle",
+                    "5",
+                    "--workdir",
+                    str(workdir),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.spawned_procs.append(proc)
+
+            deadline = time.time() + 8.0
+            while time.time() < deadline:
+                tgts = _ro_tool("list_targets", {})["data"]["targets"]
+                if any(t["name"] == "ro-svc" and t["status"] == "online" for t in tgts):
+                    break
+                time.sleep(0.1)
+
+            ro_file = str(tmp_parent / "ro_write.txt")
+
+            # Readonly blocks upload_file and mutating exec_cmd, allows echo
+            up_blocked = _ro_tool("upload_file", {"target": "ro-svc", "remote_path": ro_file, "content": "x"})
+            self.assertTrue(up_blocked["isError"])
+            self.assertTrue(up_blocked["data"].get("readonly_blocked"))
+
+            exec_blocked = _ro_tool("exec_cmd", {"target": "ro-svc", "cmd": f"touch {ro_file}"})
+            self.assertTrue(exec_blocked["isError"])
+            self.assertTrue(exec_blocked["data"].get("readonly_blocked"))
+
+            exec_ok = _ro_tool("exec_cmd", {"target": "ro-svc", "cmd": "echo ro_ok"})
+            self.assertFalse(exec_ok["isError"])
+            self.assertIn("ro_ok", exec_ok["data"]["stdout"])
+
+            # /api/admin/mode requires auth
+            st_unauth, _ = _ro_http(
+                "/api/admin/mode",
+                method="POST",
+                body=json.dumps({"readonly": False, "duration_minutes": 15}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_unauth, 401)
+
+            admin_hdrs = {"Authorization": f"Bearer {ro_token}", "Content-Type": "application/json"}
+            st_rw, rw_res = _ro_http(
+                "/api/admin/mode",
+                method="POST",
+                body=json.dumps({"readonly": False, "duration_minutes": 15}).encode("utf-8"),
+                headers=admin_hdrs,
+            )
+            self.assertEqual(st_rw, 200)
+            self.assertFalse(rw_res["readonly"])
+            self.assertGreater(rw_res["readwrite_remaining_seconds"], 0)
+
+            st_ov, ov_res = _ro_http("/api/admin/overview", headers=admin_hdrs)
+            self.assertEqual(st_ov, 200)
+            self.assertFalse(ov_res["readonly"])
+            self.assertGreater(ov_res["readwrite_remaining_seconds"], 0)
+
+            up_ok = _ro_tool("upload_file", {"target": "ro-svc", "remote_path": ro_file, "content": "allowed\n"})
+            self.assertFalse(up_ok["isError"])
+
+            # Auto-revert when readwrite_expires_at elapses
+            with ro_state.lock:
+                ro_state.readwrite_expires_at = time.time() - 1
+            up_reverted = _ro_tool("upload_file", {"target": "ro-svc", "remote_path": ro_file, "content": "denied\n"})
+            self.assertTrue(up_reverted["isError"])
+            self.assertTrue(up_reverted["data"].get("readonly_blocked"))
+
+            # Switch to readwrite and manually switch back to readonly
+            _ro_http(
+                "/api/admin/mode",
+                method="POST",
+                body=json.dumps({"readonly": False, "duration_minutes": 15}).encode("utf-8"),
+                headers=admin_hdrs,
+            )
+            st_back, back_res = _ro_http(
+                "/api/admin/mode",
+                method="POST",
+                body=json.dumps({"readonly": True}).encode("utf-8"),
+                headers=admin_hdrs,
+            )
+            self.assertEqual(st_back, 200)
+            self.assertTrue(back_res["readonly"])
+            self.assertEqual(back_res["readwrite_remaining_seconds"], 0)
+
+            _ro_tool("disconnect_target", {"target": "ro-svc"})
+            if proc is not None:
+                proc.wait(timeout=8)
+        finally:
+            ro_server.shutdown()
+            ro_server.server_close()
+            ro_thread.join(timeout=3)
+
+    def test_target_idle_remaining_seconds(self) -> None:
+        code = self.state.create_join_code(idle_minutes=30)["code"]
+        st_reg, _, raw_reg = self._http(
+            "/api/agent/register?proto=json",
+            method="POST",
+            body=json.dumps({"code": code, "hostname": "idle-pod", "idle_minutes": 30}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_reg, 200)
+        reg_data = json.loads(raw_reg.decode("utf-8"))
+        aid = reg_data["agent_id"]
+        tok = reg_data["agent_token"]
+
+        admin_hdrs = {"Authorization": f"Bearer {self.admin_token}"}
+        tgt1 = self._tool_call("list_targets", {})["data"]["targets"][0]
+        self.assertGreater(tgt1["idle_remaining_seconds"], 1750)
+        self.assertLessEqual(tgt1["idle_remaining_seconds"], 1800)
+        self.assertIsNotNone(tgt1["idle_expires_at"])
+
+        st_api, _, raw_api = self._http("/api/admin/targets", headers=admin_hdrs)
+        self.assertEqual(st_api, 200)
+        api_tgt = json.loads(raw_api.decode("utf-8"))["targets"][0]
+        self.assertGreater(api_tgt["idle_remaining_seconds"], 1750)
+
+        with self.state.lock:
+            self.state.agents[aid].last_task_at -= 120
+        tgt2 = self._tool_call("list_targets", {})["data"]["targets"][0]
+        self.assertLessEqual(tgt2["idle_remaining_seconds"], 1685)
+        self.assertGreater(tgt2["idle_remaining_seconds"], 1650)
+
+        # Dispatching a task refreshes last_task_at and resets idle countdown
+        result_box: dict = {}
+
+        def _run_cmd() -> None:
+            result_box["res"] = self._tool_call("exec_cmd", {"target": aid, "cmd": "echo ping"})
+
+        t = threading.Thread(target=_run_cmd, daemon=True)
+        t.start()
+        pst, _, praw = self._http(
+            f"/api/agent/poll?id={aid}&wait=5&proto=json",
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        self.assertEqual(pst, 200)
+        tid = json.loads(praw.decode("utf-8"))["task"]["task_id"]
+        self._http(
+            "/api/agent/result?proto=json",
+            method="POST",
+            body=json.dumps({
+                "agent_id": aid,
+                "task_id": tid,
+                "result": {"ok": True, "exit_code": 0, "stdout": "ping\n", "stderr": ""},
+            }).encode("utf-8"),
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+        )
+        t.join(timeout=5)
+
+        tgt3 = self._tool_call("list_targets", {})["data"]["targets"][0]
+        self.assertGreater(tgt3["idle_remaining_seconds"], 1790)
+
+        # Offline target reports idle_remaining_seconds == 0
+        with self.state.lock:
+            self.state.agents[aid].disconnected = True
+        tgt_off = self._tool_call("list_targets", {"include_offline": True})["data"]["targets"][0]
+        self.assertEqual(tgt_off["status"], "offline")
+        self.assertEqual(tgt_off["idle_remaining_seconds"], 0)
+        self.assertIsNone(tgt_off["idle_expires_at"])
 
 
 if __name__ == "__main__":

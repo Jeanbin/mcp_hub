@@ -15,6 +15,7 @@ import py_compile
 import queue
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -32,7 +33,7 @@ import zipfile
 PROTOCOL_VERSION_STREAMABLE = "2025-03-26"
 PROTOCOL_VERSION_SSE = "2024-11-05"
 SERVER_NAME = "ops-mcp-hub"
-SERVER_VERSION = "0.2.4"
+SERVER_VERSION = "0.2.5"
 
 DEFAULT_GITHUB_REPO = "Jeanbin/mcp_hub"
 GITHUB_API_BASE = "https://api.github.com"
@@ -114,6 +115,529 @@ def validate_command(cmd: str) -> str | None:
     for pattern, reason in DANGEROUS_CMD_PATTERNS:
         if pattern.search(cmd):
             return reason
+    return None
+
+
+READONLY_SAFE_ENV_VARS = frozenset({
+    "LANG", "LC_ALL", "LC_CTYPE", "TZ", "COLUMNS", "LINES", "NO_COLOR",
+})
+
+READONLY_ALLOWED_BIN_PREFIXES = (
+    "/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/", "/usr/local/bin/",
+)
+
+READONLY_SIMPLE_COMMANDS = frozenset({
+    "echo", "printf", "true", "false", "test", "[", "pwd", "id", "whoami",
+    "hostname", "uname", "uptime", "date", "cal", "nproc", "arch", "groups",
+    "printenv", "ls", "ll", "dir", "stat", "file", "readlink", "realpath",
+    "basename", "dirname", "tree", "which", "whereis", "cat", "tac", "nl",
+    "head", "tail", "wc", "cut", "tr", "uniq", "comm", "diff", "cmp", "paste",
+    "column", "fold", "fmt", "strings", "hexdump", "od", "xxd", "md5sum",
+    "sha1sum", "sha256sum", "cksum", "grep", "egrep", "fgrep", "zgrep", "zcat",
+    "zless", "bzcat", "xzcat", "ps", "pgrep", "pidof", "top", "free", "df",
+    "du", "vmstat", "iostat", "mpstat", "sar", "lscpu", "lsblk", "lsmod",
+    "lspci", "lsusb", "lsof", "ss", "netstat", "arp", "route", "ping", "ping6",
+    "traceroute", "tracepath", "dig", "nslookup", "host", "getent", "last",
+    "who", "w", "locale", "jps", "jstat", "jstack", "jinfo",
+})
+
+_SAFE_REDIR_PATTERNS = (
+    "2>/dev/null",
+    "2> /dev/null",
+    "2>&1",
+    "1>&2",
+)
+_ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+
+
+def _split_readonly_segments(cmd: str) -> tuple[list[str] | None, str | None]:
+    """Scan shell command with quote awareness, forbid unsafe syntax, and split pipeline/chain segments."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    need_nonempty_next = False
+    n = len(cmd)
+    i = 0
+
+    def _flush_segment(from_nl: bool) -> str | None:
+        nonlocal need_nonempty_next
+        seg = "".join(buf).strip()
+        buf.clear()
+        if not seg:
+            if need_nonempty_next and not from_nl:
+                return "empty command segment around operator"
+            return None
+        need_nonempty_next = False
+        segments.append(seg)
+        return None
+
+    while i < n:
+        ch = cmd[i]
+
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+
+        if in_double:
+            if ch == "`":
+                return None, "command substitution (`...`) is not allowed in readonly mode"
+            if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+                return None, "command substitution ($(...)) is not allowed in readonly mode"
+            buf.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        # Outside quotes
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == "`":
+            return None, "command substitution (`...`) is not allowed in readonly mode"
+
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+            return None, "command substitution ($(...)) is not allowed in readonly mode"
+
+        if ch in ("<", ">") and i + 1 < n and cmd[i + 1] == "(":
+            return None, "process substitution is not allowed in readonly mode"
+
+        if ch in ("(", ")", "{", "}"):
+            return None, f"subshell or grouping '{ch}' is not allowed in readonly mode"
+
+        if ch == "<" and i + 1 < n and cmd[i + 1] == "<":
+            return None, "heredoc (<<) is not allowed in readonly mode"
+
+        # Allow exact safe stderr/stdout redirections: 2>/dev/null, 2> /dev/null, 2>&1, 1>&2
+        if ch in ("1", "2") and (i == 0 or cmd[i - 1].isspace() or cmd[i - 1] in (";", "|", "&")):
+            matched_safe = None
+            for pat in _SAFE_REDIR_PATTERNS:
+                if cmd.startswith(pat, i):
+                    end_idx = i + len(pat)
+                    if end_idx == n or cmd[end_idx].isspace() or cmd[end_idx] in (";", "|", "&", "\n", "\r"):
+                        matched_safe = pat
+                        break
+            if matched_safe is not None:
+                buf.append(" ")
+                i += len(matched_safe)
+                continue
+
+        if ch == ">":
+            return None, "output redirection ('>') is not allowed in readonly mode"
+
+        if ch == "&":
+            if i + 1 < n and cmd[i + 1] == "&":
+                err = _flush_segment(from_nl=False)
+                if err:
+                    return None, err
+                if not segments:
+                    return None, "empty command segment before '&&'"
+                need_nonempty_next = True
+                i += 2
+                continue
+            return None, "background/redirection operator ('&') is not allowed in readonly mode"
+
+        if ch == "|":
+            op_len = 2 if (i + 1 < n and cmd[i + 1] == "|") else 1
+            op_str = "||" if op_len == 2 else "|"
+            err = _flush_segment(from_nl=False)
+            if err:
+                return None, err
+            if not segments:
+                return None, f"empty command segment before '{op_str}'"
+            need_nonempty_next = True
+            i += op_len
+            continue
+
+        if ch == ";":
+            err = _flush_segment(from_nl=False)
+            if err:
+                return None, err
+            if not segments:
+                return None, "empty command segment before ';'"
+            need_nonempty_next = True
+            i += 1
+            continue
+
+        if ch in ("\n", "\r"):
+            err = _flush_segment(from_nl=True)
+            if err:
+                return None, err
+            i += 1
+            continue
+
+        buf.append(ch)
+        i += 1
+
+    if in_single or in_double or escaped:
+        return None, "unclosed quote or trailing escape in readonly mode"
+
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    elif need_nonempty_next:
+        return None, "trailing operator without following command"
+
+    if not segments:
+        return None, "command must not be empty"
+    return segments, None
+
+
+def _has_short_flag(args: list[str], flag_chars: set[str]) -> str | None:
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            for ch in arg[1:]:
+                if ch in flag_chars:
+                    return f"-{ch}"
+    return None
+
+
+def _validate_sed_args(args: list[str]) -> str | None:
+    bad_short = _has_short_flag(args, {"i", "f"})
+    if bad_short:
+        return f"sed option '{bad_short}' is not allowed in readonly mode"
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.startswith("--in-place") or arg.startswith("--file"):
+            return f"sed option '{arg}' is not allowed in readonly mode"
+
+    # Extract script expressions (-e <expr> or first non-option arg) and block 'e'/'w'/'W' commands
+    scripts: list[str] = []
+    i = 0
+    saw_e_flag = False
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            if not saw_e_flag and i + 1 < len(args):
+                scripts.append(args[i + 1])
+            break
+        if a in ("-e", "--expression"):
+            saw_e_flag = True
+            if i + 1 < len(args):
+                scripts.append(args[i + 1])
+                i += 2
+                continue
+        elif a.startswith("--expression="):
+            saw_e_flag = True
+            scripts.append(a.split("=", 1)[1])
+        elif a.startswith("-e") and len(a) > 2:
+            saw_e_flag = True
+            scripts.append(a[2:])
+        elif not a.startswith("-") and not saw_e_flag and not scripts:
+            scripts.append(a)
+        i += 1
+
+    for sc in scripts:
+        if re.search(r"(?:^|[;\s])(?:[0-9,$]*\s*)?[wWe](?:\s|$|/)", sc):
+            return "sed write/execute command ('w'/'W'/'e') is not allowed in readonly mode"
+    return None
+
+
+def _validate_awk_args(args: list[str]) -> str | None:
+    bad_short = _has_short_flag(args, {"i", "f", "l"})
+    if bad_short:
+        return f"awk option '{bad_short}' is not allowed in readonly mode"
+    program = ""
+    skip_next = False
+    for a in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if a == "--":
+            continue
+        if a.startswith(("--include", "--file", "--load")):
+            return f"awk option '{a}' is not allowed in readonly mode"
+        if a in ("-F", "-v", "--field-separator", "--assign"):
+            skip_next = True
+            continue
+        if a.startswith("-"):
+            continue
+        if not program:
+            program = a
+            break
+
+    if program:
+        if re.search(r"\bsystem\s*\(", program):
+            return "awk system() is not allowed in readonly mode"
+        if re.search(r"\bgetline\b", program):
+            return "awk getline is not allowed in readonly mode"
+        if re.search(r"\bclose\s*\(", program):
+            return "awk close() is not allowed in readonly mode"
+        if ">>" in program or "|&" in program:
+            return "awk redirection/coprocess is not allowed in readonly mode"
+        if re.search(r"\bprintf?\b[^;{}\n]*>", program):
+            return "awk output redirection ('>') is not allowed in readonly mode"
+    return None
+
+
+def _validate_curl_args(args: list[str]) -> str | None:
+    forbidden_exact = {
+        "-o", "-O", "-d", "-F", "-T", "-K", "-c", "-D",
+        "--output", "--remote-name", "--remote-name-all", "--data", "--data-ascii",
+        "--data-binary", "--data-raw", "--data-urlencode", "--json", "--form",
+        "--form-string", "--upload-file", "--config", "--cookie-jar", "--dump-header",
+        "--trace", "--trace-ascii", "--next", "--create-dirs", "--output-dir",
+    }
+    forbidden_short = {"o", "O", "d", "F", "T", "K", "c", "D"}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            break
+        if a in forbidden_exact or any(
+            a.startswith(p) for p in (
+                "--output=", "--data=", "--data-", "--json=", "--form=",
+                "--upload-file=", "--config=", "--cookie-jar=", "--dump-header=",
+                "--trace=", "--trace-ascii=", "--output-dir=",
+            )
+        ):
+            return f"curl option '{a}' is not allowed in readonly mode"
+        if a in ("-X", "--request"):
+            if i + 1 >= len(args):
+                return "curl -X requires a method"
+            method = args[i + 1].upper()
+            if method not in ("GET", "HEAD"):
+                return f"curl HTTP method '{method}' is not allowed in readonly mode"
+            i += 2
+            continue
+        if a.startswith("--request="):
+            method = a.split("=", 1)[1].upper()
+            if method not in ("GET", "HEAD"):
+                return f"curl HTTP method '{method}' is not allowed in readonly mode"
+        elif a.startswith("-X") and len(a) > 2:
+            method = a[2:].upper()
+            if method not in ("GET", "HEAD"):
+                return f"curl HTTP method '{method}' is not allowed in readonly mode"
+        elif a.startswith("-") and not a.startswith("--") and len(a) > 1:
+            for ch in a[1:]:
+                if ch in forbidden_short:
+                    return f"curl option '-{ch}' is not allowed in readonly mode"
+                if ch == "X":
+                    if i + 1 >= len(args) or args[i + 1].upper() not in ("GET", "HEAD"):
+                        return "curl non-GET/HEAD method is not allowed in readonly mode"
+        i += 1
+    return None
+
+
+def _validate_readonly_segment(seg: str) -> str | None:
+    try:
+        tokens = shlex.split(seg, posix=True)
+    except ValueError as exc:
+        return f"invalid shell syntax in readonly mode: {exc}"
+
+    if not tokens:
+        return "empty command segment"
+
+    idx = 0
+    while idx < len(tokens):
+        m = _ENV_ASSIGN_RE.match(tokens[idx])
+        if not m:
+            break
+        var_name = m.group(1)
+        if var_name not in READONLY_SAFE_ENV_VARS:
+            return f"environment assignment '{var_name}=' is not allowed in readonly mode"
+        idx += 1
+
+    if idx >= len(tokens):
+        return "bare environment assignment without command is not allowed in readonly mode"
+
+    cmd_tok = tokens[idx]
+    args = tokens[idx + 1:]
+
+    if "/" in cmd_tok or "\\" in cmd_tok:
+        if ".." in cmd_tok or not cmd_tok.startswith(READONLY_ALLOWED_BIN_PREFIXES):
+            return f"command path '{cmd_tok}' is not allowed in readonly mode"
+        base = cmd_tok.rsplit("/", 1)[-1]
+    else:
+        base = cmd_tok
+
+    if base in READONLY_SIMPLE_COMMANDS:
+        return None
+
+    if base == "env":
+        if any(a not in ("-0", "--null") for a in args):
+            return "env with command or arguments is not allowed in readonly mode"
+        return None
+
+    if base == "command":
+        if not args or any(a not in ("-v", "-V") and a.startswith("-") for a in args):
+            return "command builtin is restricted to -v/-V in readonly mode"
+        if "-v" not in args and "-V" not in args:
+            return "command builtin requires -v or -V in readonly mode"
+        return None
+
+    if base == "java":
+        if args not in (["-version"], ["--version"]):
+            return "java is restricted to -version in readonly mode"
+        return None
+
+    if base == "sort":
+        if _has_short_flag(args, {"o"}) or any(a == "--output" or a.startswith("--output=") for a in args):
+            return "sort -o/--output is not allowed in readonly mode"
+        return None
+
+    if base == "dmesg":
+        if _has_short_flag(args, {"c", "C", "D", "E", "n"}) or any(
+            a in ("--clear", "--read-clear", "--console-off", "--console-on", "--console-level")
+            or a.startswith("--console-level=")
+            for a in args
+        ):
+            return "dmesg mutating option is not allowed in readonly mode"
+        return None
+
+    if base == "sed":
+        return _validate_sed_args(args)
+
+    if base in ("awk", "gawk", "mawk"):
+        return _validate_awk_args(args)
+
+    if base == "find":
+        forbidden_find = {
+            "-delete", "-exec", "-execdir", "-ok", "-okdir",
+            "-fprint", "-fprint0", "-fprintf", "-fls",
+        }
+        for a in args:
+            if a in forbidden_find:
+                return f"find option '{a}' is not allowed in readonly mode"
+        return None
+
+    if base == "ip":
+        allowed_objs = {"addr", "a", "address", "route", "r", "link", "l", "neigh", "n", "rule"}
+        forbidden_verbs = {"add", "del", "delete", "set", "change", "replace", "flush", "up", "down"}
+        pos = [a for a in args if not a.startswith("-")]
+        if not pos or pos[0] not in allowed_objs:
+            return "ip is restricted to addr/route/link/neigh/rule in readonly mode"
+        if any(p in forbidden_verbs for p in pos[1:]):
+            return "ip mutating action is not allowed in readonly mode"
+        return None
+
+    if base == "ifconfig":
+        if len(args) > 1 or any(a in ("up", "down", "add", "del", "netmask", "mtu") for a in args):
+            return "ifconfig mutating action is not allowed in readonly mode"
+        return None
+
+    if base == "curl":
+        return _validate_curl_args(args)
+
+    if base == "wget":
+        forbidden_wget = ("--post-data", "--post-file", "--body-data", "--body-file", "--method")
+        for a in args:
+            if any(a == p or a.startswith(p + "=") for p in forbidden_wget):
+                return f"wget option '{a}' is not allowed in readonly mode"
+        has_spider = "--spider" in args
+        has_stdout = "-O-" in args or any(
+            i + 1 < len(args) and args[i] == "-O" and args[i + 1] == "-"
+            for i in range(len(args))
+        )
+        if not (has_spider or has_stdout):
+            return "wget in readonly mode requires --spider or -O -"
+        return None
+
+    if base in ("nc", "ncat"):
+        if _has_short_flag(args, {"e", "c", "l"}) or "-z" not in args:
+            return f"{base} in readonly mode only allows port check (-z)"
+        return None
+
+    if base == "jcmd":
+        if not args or args == ["-l"]:
+            return None
+        allowed_jcmd = {
+            "VM.version", "VM.flags", "VM.command_line", "VM.system_properties",
+            "VM.uptime", "VM.info", "VM.native_memory", "GC.heap_info",
+            "GC.class_histogram", "Thread.print", "PerfCounter.print", "help",
+        }
+        if len(args) == 2 and args[1] in allowed_jcmd:
+            return None
+        return "jcmd is restricted to read-only diagnostic subcommands in readonly mode"
+
+    if base == "jmap":
+        allowed_jmap = {"-heap", "-histo", "-histo:live", "-clstats", "-finalizerinfo"}
+        if any(a.startswith("-dump") for a in args):
+            return "jmap -dump is not allowed in readonly mode"
+        if not any(a in allowed_jmap for a in args):
+            return "jmap is restricted to -heap/-histo/-clstats/-finalizerinfo in readonly mode"
+        return None
+
+    if base in ("docker", "crictl"):
+        allowed_ctr = {"ps", "logs", "inspect", "stats", "top", "images", "version", "info"}
+        pos = [a for a in args if not a.startswith("-")]
+        if not pos or pos[0] not in allowed_ctr:
+            return f"{base} is restricted to read-only subcommands in readonly mode"
+        return None
+
+    if base == "kubectl":
+        allowed_kube = {"get", "describe", "logs", "top", "version", "cluster-info"}
+        pos = [a for a in args if not a.startswith("-")]
+        if not pos or pos[0] not in allowed_kube:
+            return "kubectl is restricted to get/describe/logs/top/version/cluster-info in readonly mode"
+        return None
+
+    if base == "systemctl":
+        allowed_sys = {"status", "is-active", "is-enabled", "list-units", "list-timers", "cat", "show"}
+        pos = [a for a in args if not a.startswith("-")]
+        if not pos or pos[0] not in allowed_sys:
+            return "systemctl is restricted to read-only query subcommands in readonly mode"
+        return None
+
+    if base == "journalctl":
+        forbidden_j = ("--vacuum", "--rotate", "--flush", "--relinquish-var", "--sync")
+        if any(a.startswith(forbidden_j) for a in args):
+            return "journalctl mutating option is not allowed in readonly mode"
+        return None
+
+    if base == "timedatectl":
+        if not args or args[0] in ("status", "show"):
+            return None
+        return "timedatectl is restricted to status/show in readonly mode"
+
+    if base == "ulimit":
+        if any(not a.startswith("-") for a in args):
+            return "ulimit modification is not allowed in readonly mode"
+        return None
+
+    return f"command '{base}' is not allowed in readonly mode"
+
+
+def validate_readonly_command(cmd: str) -> str | None:
+    """Return an error reason if command is not strictly read-only."""
+    if not cmd or not cmd.strip():
+        return "command must not be empty"
+    segments, err = _split_readonly_segments(cmd)
+    if err or not segments:
+        return err or "invalid command"
+    for seg in segments:
+        seg_err = _validate_readonly_segment(seg)
+        if seg_err:
+            return seg_err
     return None
 
 
@@ -525,6 +1049,9 @@ class AgentRecord:
     def to_summary(self, offline_after: int) -> dict[str, Any]:
         online = self.is_online(offline_after)
         now = time.time()
+        idle_total_sec = max(60, int(self.idle_minutes) * 60)
+        idle_remaining = int(max(0, idle_total_sec - max(0.0, now - self.last_task_at))) if online else 0
+        idle_expires_at = (self.last_task_at + idle_total_sec) if online else None
         return {
             "name": self.name,
             "agent_id": self.agent_id,
@@ -537,6 +1064,9 @@ class AgentRecord:
             "cwd": self.cwd,
             "remote_ip": self.remote_ip,
             "idle_minutes": self.idle_minutes,
+            "idle_remaining_seconds": idle_remaining,
+            "idle_expires_at": idle_expires_at,
+            "last_task_seconds_ago": int(max(0, now - self.last_task_at)),
             "registered_seconds_ago": int(max(0, now - self.registered_at)),
             "last_seen_seconds_ago": int(max(0, now - self.last_poll_at)),
         }
@@ -549,7 +1079,7 @@ class HubState:
         self,
         token: str,
         public_url: str = "",
-        readonly: bool = False,
+        readonly: bool = True,
         static_join_key: str = "",
         offline_after: int = 45,
         github_repo: str = DEFAULT_GITHUB_REPO,
@@ -559,20 +1089,74 @@ class HubState:
     ) -> None:
         self.token = token
         self.public_url = public_url.rstrip("/")
-        self.readonly = readonly
+        self.lock = threading.RLock()
+        self.update_lock = threading.Lock()
+        self._readonly = bool(readonly)
+        self.readwrite_expires_at: float | None = None
+        self.mode_updated_at = time.time()
         self.static_join_key = static_join_key.strip()
         self.offline_after = offline_after
         self.github_repo = (github_repo or DEFAULT_GITHUB_REPO).strip()
         self.github_token = (github_token or "").strip()
         self.github_api_base = (github_api_base or "").strip()
         self.install_dir = (install_dir or BASE_DIR).resolve()
-        self.lock = threading.RLock()
-        self.update_lock = threading.Lock()
         self.started_at = time.time()
         self.join_codes: dict[str, dict[str, Any]] = {}
         self.agents: dict[str, AgentRecord] = {}
         self.mcp_sessions: dict[str, dict[str, Any]] = {}
         self.sse_sessions: dict[str, queue.Queue[tuple[str, str]]] = {}
+
+    def _sync_mode_locked(self, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        if not self._readonly and self.readwrite_expires_at is not None and ts >= self.readwrite_expires_at:
+            self._readonly = True
+            self.readwrite_expires_at = None
+            self.mode_updated_at = ts
+
+    @property
+    def readonly(self) -> bool:
+        with self.lock:
+            self._sync_mode_locked()
+            return self._readonly
+
+    @readonly.setter
+    def readonly(self, value: bool) -> None:
+        with self.lock:
+            self._readonly = bool(value)
+            if self._readonly:
+                self.readwrite_expires_at = None
+            self.mode_updated_at = time.time()
+
+    def get_mode_status(self) -> dict[str, Any]:
+        now = time.time()
+        with self.lock:
+            self._sync_mode_locked(now)
+            rem = 0
+            if not self._readonly and self.readwrite_expires_at is not None:
+                rem = int(max(0, self.readwrite_expires_at - now))
+            return {
+                "readonly": self._readonly,
+                "mode": "readonly" if self._readonly else "readwrite",
+                "readwrite_expires_at": self.readwrite_expires_at,
+                "readwrite_remaining_seconds": rem,
+                "mode_updated_at": self.mode_updated_at,
+            }
+
+    def set_mode(self, readonly: bool, duration_minutes: int | None = None) -> dict[str, Any]:
+        now = time.time()
+        with self.lock:
+            if readonly:
+                self._readonly = True
+                self.readwrite_expires_at = None
+            else:
+                self._readonly = False
+                if duration_minutes is not None and int(duration_minutes) > 0:
+                    mins = max(1, min(1440, int(duration_minutes)))
+                    self.readwrite_expires_at = now + mins * 60
+                else:
+                    self.readwrite_expires_at = None
+            self.mode_updated_at = now
+            return {"ok": True, **self.get_mode_status()}
 
     @staticmethod
     def _join_code_status(meta: dict[str, Any], now: float | None = None) -> str:
@@ -990,10 +1574,14 @@ class HubState:
                 code_counts["total"] += 1
                 if st in code_counts:
                     code_counts[st] += 1
+            mode_info = self.get_mode_status()
             return {
                 "server": SERVER_NAME,
                 "version": SERVER_VERSION,
-                "readonly": self.readonly,
+                "readonly": mode_info["readonly"],
+                "mode": mode_info["mode"],
+                "readwrite_expires_at": mode_info["readwrite_expires_at"],
+                "readwrite_remaining_seconds": mode_info["readwrite_remaining_seconds"],
                 "public_url": hub_url,
                 "github_repo": self.github_repo,
                 "offline_after": self.offline_after,
@@ -1288,8 +1876,10 @@ def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str
     if name == "list_targets":
         include_offline = bool(args.get("include_offline", False))
         targets = state.list_targets(include_offline=include_offline)
+        mode_info = state.get_mode_status()
         return _tool_result({
-            "readonly_mode": state.readonly,
+            "readonly_mode": mode_info["readonly"],
+            "readwrite_remaining_seconds": mode_info["readwrite_remaining_seconds"],
             "count": len(targets),
             "targets": targets,
         })
@@ -1300,6 +1890,18 @@ def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str
         deny_reason = validate_command(cmd)
         if deny_reason:
             return _tool_result({"ok": False, "error": deny_reason}, is_error=True)
+
+        if state.readonly:
+            ro_reason = validate_readonly_command(cmd)
+            if ro_reason:
+                return _tool_result(
+                    {
+                        "ok": False,
+                        "readonly_blocked": True,
+                        "error": f"[READONLY MODE] {ro_reason}. Switch Hub to read-write mode in Web Console to run write commands.",
+                    },
+                    is_error=True,
+                )
 
         ag, err = state.resolve_target(target)
         if err or ag is None:
@@ -1351,7 +1953,11 @@ def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str
     if name == "upload_file":
         if state.readonly:
             return _tool_result(
-                {"ok": False, "error": "hub is running in --readonly mode; upload_file is disabled"},
+                {
+                    "ok": False,
+                    "readonly_blocked": True,
+                    "error": "[READONLY MODE] upload_file is disabled while Hub is in readonly mode. Switch Hub to read-write mode in Web Console first.",
+                },
                 is_error=True,
             )
         target = str(args.get("target") or "")
@@ -1461,7 +2067,11 @@ def handle_jsonrpc(
                     "to inspect, extend (+30m), or revoke join codes, list_targets to inspect online targets, "
                     "exec_cmd/read_file/upload_file to troubleshoot or deploy, check_hub_update to check GitHub Releases, "
                     "and disconnect_target when finished."
-                    + (" [READONLY MODE: upload_file disabled]" if state.readonly else "")
+                    + (
+                        " [READONLY MODE: only read-only diagnostic commands are allowed in exec_cmd and upload_file is disabled; mode can only be switched in Web Console]"
+                        if state.readonly
+                        else ""
+                    )
                 ),
             },
         }
@@ -1663,8 +2273,10 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             inc_raw = (qs.get("include_offline") or ["true"])[0].strip().lower()
             include_offline = inc_raw not in ("0", "false", "no")
             targets = self.state.list_targets(include_offline=include_offline)
+            mode_info = self.state.get_mode_status()
             self._send_json(200, {
-                "readonly_mode": self.state.readonly,
+                "readonly_mode": mode_info["readonly"],
+                "readwrite_remaining_seconds": mode_info["readwrite_remaining_seconds"],
                 "count": len(targets),
                 "targets": targets,
             })
@@ -1683,11 +2295,13 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
 
         if path == "/health":
             online = len(self.state.list_targets(include_offline=False))
+            mode_info = self.state.get_mode_status()
             self._send_json(200, {
                 "status": "ok",
                 "server": SERVER_NAME,
                 "version": SERVER_VERSION,
-                "readonly": self.state.readonly,
+                "readonly": mode_info["readonly"],
+                "mode": mode_info["mode"],
                 "online_targets": online,
             })
             return
@@ -1785,6 +2399,10 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
 
         if path == "/api/admin/update/apply":
             self._handle_admin_apply_update()
+            return
+
+        if path == "/api/admin/mode":
+            self._handle_admin_set_mode()
             return
 
         if path == "/api/admin/targets/disconnect":
@@ -1904,6 +2522,55 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             return
 
         res = {**res, "restarting": False}
+        self._send_json(200, res)
+
+    def _handle_admin_set_mode(self) -> None:
+        data = self._read_admin_json()
+        if data is None:
+            return
+
+        if "readonly" in data:
+            ro_raw = data.get("readonly")
+            if isinstance(ro_raw, bool):
+                readonly = ro_raw
+            elif isinstance(ro_raw, (int, str)):
+                s = str(ro_raw).strip().lower()
+                if s in ("1", "true", "yes", "on"):
+                    readonly = True
+                elif s in ("0", "false", "no", "off"):
+                    readonly = False
+                else:
+                    self._send_json(400, {"ok": False, "error": "invalid readonly value"})
+                    return
+            else:
+                self._send_json(400, {"ok": False, "error": "invalid readonly value"})
+                return
+        elif "mode" in data:
+            mode_val = str(data.get("mode") or "").strip().lower()
+            if mode_val == "readonly":
+                readonly = True
+            elif mode_val == "readwrite":
+                readonly = False
+            else:
+                self._send_json(400, {"ok": False, "error": "mode must be 'readonly' or 'readwrite'"})
+                return
+        else:
+            self._send_json(400, {"ok": False, "error": "readonly or mode is required"})
+            return
+
+        duration_raw = data.get("duration_minutes")
+        duration_minutes: int | None = None
+        if duration_raw is not None and str(duration_raw).strip() != "":
+            try:
+                duration_minutes = int(duration_raw)
+            except (TypeError, ValueError):
+                self._send_json(400, {"ok": False, "error": "duration_minutes must be an integer"})
+                return
+            if duration_minutes < 0 or duration_minutes > 1440:
+                self._send_json(400, {"ok": False, "error": "duration_minutes must be between 0 and 1440"})
+                return
+
+        res = self.state.set_mode(readonly=readonly, duration_minutes=duration_minutes)
         self._send_json(200, res)
 
     def _handle_admin_disconnect_target(self) -> None:
@@ -2266,8 +2933,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--readonly",
         action="store_true",
-        default=_env_bool("MCP_HUB_READONLY", False),
-        help="Disable upload_file tool on the Hub.",
+        default=False,
+        help="Start Hub in readonly mode (default unless --readwrite or MCP_HUB_READONLY=0).",
+    )
+    parser.add_argument(
+        "--readwrite",
+        action="store_true",
+        default=False,
+        help="Start Hub in read-write mode (overrides default readonly).",
     )
     parser.add_argument(
         "--static-join-key",
@@ -2373,10 +3046,17 @@ def main(argv: list[str] | None = None) -> int:
         token = secrets.token_hex(16)
         generated = True
 
+    if args.readwrite:
+        initial_readonly = False
+    elif args.readonly:
+        initial_readonly = True
+    else:
+        initial_readonly = _env_bool("MCP_HUB_READONLY", True)
+
     state = HubState(
         token=token,
         public_url=args.public_url,
-        readonly=args.readonly,
+        readonly=initial_readonly,
         static_join_key=args.static_join_key,
         offline_after=args.offline_after,
         github_repo=args.github_repo,

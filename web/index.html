@@ -452,8 +452,16 @@
       <div class="topbar-left">
         <div class="topbar-title">
           <h1>Ops MCP Hub</h1>
-          <span id="versionBadge" class="badge badge-used">v0.2.4</span>
-          <span id="modeBadge" class="badge badge-active">读写模式</span>
+          <span id="versionBadge" class="badge badge-used">v0.2.5</span>
+          <span id="modeBadge" class="badge badge-warn">只读模式</span>
+          <span id="rwCountdownText" class="subtext mono hidden"></span>
+          <select id="rwDurationSelect" style="width:auto; padding:4px 8px; font-size:12px;">
+            <option value="15" selected>15 分钟后自动回落只读</option>
+            <option value="30">30 分钟后自动回落只读</option>
+            <option value="60">60 分钟后自动回落只读</option>
+            <option value="0">手动关闭（不自动回落）</option>
+          </select>
+          <button id="toggleModeBtn" type="button" class="btn btn-sm btn-emerald">开启读写</button>
           <button id="checkUpdateTopBtn" type="button" class="btn btn-sm btn-ghost">检查更新</button>
         </div>
         <div class="topbar-meta">
@@ -612,6 +620,7 @@
                 <th>系统 / 运行时</th>
                 <th>用户 / 工作目录</th>
                 <th>最近心跳</th>
+                <th>空闲剩余时间</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -640,7 +649,10 @@
         <div class="card">
           <div class="card-header">
             <h2 class="card-title">执行 Shell 命令（exec_cmd）</h2>
-            <span class="subtext">内置高危命令拦截（如 rm -rf /、mkfs、reboot 等）</span>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span id="readonlyExecNotice" class="badge badge-warn hidden">只读模式：仅放行只读诊断命令</span>
+              <span class="subtext">内置高危命令拦截（如 rm -rf /、mkfs、reboot 等）</span>
+            </div>
           </div>
           <form id="execForm">
             <div style="display:grid; grid-template-columns: 2fr 1fr 120px auto; gap:10px; align-items:end;">
@@ -785,7 +797,7 @@
         <div class="kpi-grid" style="margin-bottom: 14px;">
           <div class="kpi-card">
             <div class="kpi-label">当前版本</div>
-            <div id="updCurrentVer" class="kpi-value" style="font-size:22px;">v0.2.4</div>
+            <div id="updCurrentVer" class="kpi-value" style="font-size:22px;">v0.2.5</div>
             <div id="updRepoLink" class="kpi-sub mono">-</div>
           </div>
           <div class="kpi-card">
@@ -968,16 +980,38 @@
     function renderOverview() {
       const ov = state.overview;
       if (!ov) return;
-      $("versionBadge").textContent = `v${ov.version || "0.2.4"}`;
+      $("versionBadge").textContent = `v${ov.version || "0.2.5"}`;
+      const rwRem = Number(ov.readwrite_remaining_seconds || 0);
+      const rwEl = $("rwCountdownText");
       if (ov.readonly) {
         $("modeBadge").textContent = "只读模式";
         $("modeBadge").className = "badge badge-warn";
+        rwEl.classList.add("hidden");
+        rwEl.removeAttribute("data-rem-base");
+        rwEl.textContent = "";
+        $("rwDurationSelect").classList.remove("hidden");
+        $("toggleModeBtn").textContent = "开启读写";
+        $("toggleModeBtn").className = "btn btn-sm btn-emerald";
         $("readonlyNotice").classList.remove("hidden");
+        $("readonlyExecNotice").classList.remove("hidden");
         $("uploadSubmitBtn").disabled = true;
       } else {
         $("modeBadge").textContent = "读写模式";
         $("modeBadge").className = "badge badge-active";
+        $("rwDurationSelect").classList.add("hidden");
+        $("toggleModeBtn").textContent = "切回只读";
+        $("toggleModeBtn").className = "btn btn-sm btn-danger";
+        if (rwRem > 0) {
+          rwEl.dataset.remBase = String(rwRem);
+          rwEl.textContent = formatDuration(rwRem);
+          rwEl.classList.remove("hidden");
+        } else {
+          rwEl.removeAttribute("data-rem-base");
+          rwEl.textContent = "手动关闭";
+          rwEl.classList.remove("hidden");
+        }
         $("readonlyNotice").classList.add("hidden");
+        $("readonlyExecNotice").classList.add("hidden");
         $("uploadSubmitBtn").disabled = false;
       }
       $("hubUrlText").textContent = ov.public_url || window.location.origin;
@@ -1002,7 +1036,7 @@
       $("tabCountTargets").textContent = ov.online_targets ?? 0;
 
       const repo = ov.github_repo || "Jeanbin/mcp_hub";
-      $("updCurrentVer").textContent = `v${ov.version || "0.2.4"}`;
+      $("updCurrentVer").textContent = `v${ov.version || "0.2.5"}`;
       $("updRepoLink").textContent = repo;
       $("shUpdateCmd").textContent = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/deploy/update_server.sh | bash`;
 
@@ -1036,6 +1070,8 @@
           ttlHtml = `<span class="mono" data-rem-base="${escapeHtml(c.remaining_seconds)}">${escapeHtml(formatDuration(rem))}</span><div class="subtext">有效期 ${escapeHtml(c.ttl_minutes)}m</div>${renewNote}`;
         } else if (c.status === "revoked" && c.revoked_at) {
           ttlHtml = `<span class="subtext">撤销于 ${escapeHtml(formatTime(c.revoked_at))}</span>${renewNote}`;
+        } else if (c.status === "used") {
+          ttlHtml = `<span class="subtext">创建于 ${escapeHtml(formatTime(c.created_at))}</span><div class="subtext">容器空闲倒计时见「目标主机 / 容器」</div>${renewNote}`;
         } else {
           ttlHtml = `<span class="subtext">创建于 ${escapeHtml(formatTime(c.created_at))}</span>${renewNote}`;
         }
@@ -1093,6 +1129,10 @@
           `
           : `<span class="subtext">已离线</span>`;
 
+        const idleRemHtml = isOnline
+          ? `<span class="mono" data-rem-base="${escapeHtml(t.idle_remaining_seconds ?? 0)}">${escapeHtml(formatDuration(t.idle_remaining_seconds ?? 0))}</span><div class="subtext">空闲超时 ${escapeHtml(t.idle_minutes)}m</div>`
+          : `<span class="subtext">-</span>`;
+
         return `
           <tr>
             <td>${statusBadge(t.status)}</td>
@@ -1116,6 +1156,7 @@
               <div>${escapeHtml(t.last_seen_seconds_ago)}s 前</div>
               <div class="subtext">空闲 ${escapeHtml(t.idle_minutes)}m</div>
             </td>
+            <td>${idleRemHtml}</td>
             <td><div class="actions-cell">${actions}</div></td>
           </tr>
         `;
@@ -1172,7 +1213,7 @@
       const wbCfg = {
         mcpServers: {
           "ops-hub-streamable": {
-            type: "streamable-http",
+            type: "http",
             url: mcpUrl,
             headers: {
               Authorization: `Bearer ${tok}`
@@ -1230,10 +1271,19 @@
 
       state.countdownTimer = setInterval(() => {
         const elapsedSec = Math.floor((Date.now() - state.renderedAtMs) / 1000);
+        let needModeRefresh = false;
         document.querySelectorAll("[data-rem-base]").forEach((el) => {
           const base = Number(el.dataset.remBase || 0);
-          el.textContent = formatDuration(Math.max(0, base - elapsedSec));
+          const rem = Math.max(0, base - elapsedSec);
+          el.textContent = formatDuration(rem);
+          if (el.id === "rwCountdownText" && rem === 0 && state.overview && !state.overview.readonly && !el.dataset.refreshed) {
+            el.dataset.refreshed = "1";
+            needModeRefresh = true;
+          }
         });
+        if (needModeRefresh) {
+          refreshAll().catch(() => {});
+        }
       }, 1000);
     }
 
@@ -1283,6 +1333,37 @@
 
     $("refreshNowBtn").addEventListener("click", () => {
       refreshAll().then(() => toast("已刷新")).catch((err) => toast(err.message, "err"));
+    });
+
+    $("toggleModeBtn").addEventListener("click", async () => {
+      const isReadonly = !state.overview || Boolean(state.overview.readonly);
+      if (isReadonly) {
+        const dur = Number($("rwDurationSelect").value || 0);
+        const durDesc = dur > 0 ? `${dur} 分钟后自动切回只读` : "需手动切回只读";
+        if (!confirm(`确认开启「读写模式」？（${durDesc}）\n开启后将放行 upload_file 与全部 Shell 命令。`)) return;
+        try {
+          await apiFetch("/api/admin/mode", {
+            method: "POST",
+            body: JSON.stringify({ readonly: false, duration_minutes: dur })
+          });
+          toast(`已开启读写模式（${durDesc}）`);
+          delete $("rwCountdownText").dataset.refreshed;
+          await refreshAll();
+        } catch (err) {
+          toast(`切换失败: ${err.message}`, "err");
+        }
+      } else {
+        try {
+          await apiFetch("/api/admin/mode", {
+            method: "POST",
+            body: JSON.stringify({ readonly: true })
+          });
+          toast("已切回只读模式");
+          await refreshAll();
+        } catch (err) {
+          toast(`切换失败: ${err.message}`, "err");
+        }
+      }
     });
 
     document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -1523,7 +1604,7 @@
 
     function renderUpdateInfo(info) {
       state.updateInfo = info;
-      $("updCurrentVer").textContent = `v${info.current_version || "0.2.4"}`;
+      $("updCurrentVer").textContent = `v${info.current_version || "0.2.5"}`;
       $("updRepoLink").textContent = info.repo || "Jeanbin/mcp_hub";
       $("updLatestVer").textContent = info.tag_name || "-";
       $("updPublishedAt").textContent = info.published_at ? `发布于 ${new Date(info.published_at).toLocaleString("zh-CN", { hour12: false })}` : "-";

@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "ops-hub-streamable": {
-      "type": "streamable-http",
+      "type": "http",
       "url": "https://你的域名或IP/mcp",
       "headers": {
         "Authorization": "Bearer 你的MCP_HUB_TOKEN"
