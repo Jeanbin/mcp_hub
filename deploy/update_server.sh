@@ -85,6 +85,10 @@ PORT="${MCP_HUB_PORT:-8787}"
 if command -v curl >/dev/null 2>&1; then
   sleep 1
   echo "[update] Health check:"
-  curl -sS "http://127.0.0.1:${PORT}/health" || true
+  if [ -n "${MCP_HUB_TLS_CERT:-}" ] || [ "${MCP_HUB_TLS_SELF_SIGNED:-0}" = "1" ] || [ "${MCP_HUB_TLS_SELF_SIGNED:-}" = "true" ]; then
+    curl -ksS "https://127.0.0.1:${PORT}/health" || true
+  else
+    curl -sS "http://127.0.0.1:${PORT}/health" || true
+  fi
   echo ""
 fi

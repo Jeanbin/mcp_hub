@@ -453,6 +453,7 @@
         <div class="topbar-title">
           <h1>Ops MCP Hub</h1>
           <span id="versionBadge" class="badge badge-used">v0.2.5</span>
+          <span id="tlsBadge" class="badge badge-active hidden">TLS</span>
           <span id="modeBadge" class="badge badge-warn">只读模式</span>
           <span id="rwCountdownText" class="subtext mono hidden"></span>
           <select id="rwDurationSelect" style="width:auto; padding:4px 8px; font-size:12px;">
@@ -981,6 +982,11 @@
       const ov = state.overview;
       if (!ov) return;
       $("versionBadge").textContent = `v${ov.version || "0.2.5"}`;
+      if (ov.tls) {
+        $("tlsBadge").classList.remove("hidden");
+      } else {
+        $("tlsBadge").classList.add("hidden");
+      }
       const rwRem = Number(ov.readwrite_remaining_seconds || 0);
       const rwEl = $("rwCountdownText");
       if (ov.readonly) {
