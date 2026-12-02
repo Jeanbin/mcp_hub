@@ -15,6 +15,7 @@ D:\tools\mcp_hub\
 │   └── agent.sh               # POSIX /bin/sh + curl/wget 兜底 Agent
 ├── deploy/
 │   ├── deploy_server.sh       # Linux 一键安装/注册 systemd 服务脚本
+│   ├── setup_tls.sh           # 原生 TLS 傻瓜式交互配置向导（自签 / Cloudflare 源证书）
 │   ├── update_server.sh       # 基于 GitHub Release 的命令行一键更新脚本
 │   ├── Caddyfile.example      # Caddy 自动 HTTPS 反代模板
 │   ├── nginx.conf.example     # Nginx HTTPS 反代模板（已关闭缓冲）
@@ -54,7 +55,7 @@ bash deploy/deploy_server.sh
 python3 hub.py --port 8787 --public-url http://<你的韩国服务器公网IP>:8787
 ```
 
-### 方式 2：挂载域名 + HTTPS（推荐长期使用）
+### 方式 2：挂载域名 + HTTPS（反向代理模式）
 
 将域名（如 `ops.example.com`）解析到韩国服务器后：
 - **Caddy**：参考 [Caddyfile.example](deploy/Caddyfile.example) 自动申请证书；
@@ -64,6 +65,36 @@ python3 hub.py --port 8787 --public-url http://<你的韩国服务器公网IP>:8
 ```bash
 systemctl restart ops-mcp-hub
 ```
+
+### 方式 3：原生 TLS 直连（适配 Cloudflare CDN 2096 等非标端口，无需 Nginx/Caddy）
+
+如果域名接入了 **Cloudflare CDN（开启小黄云代理）** 并希望直接通过 Cloudflare 支持的 HTTPS 端口（`443 / 2053 / 2083 / 2087 / 2096 / 8443`）访问，例如 `https://ops.example.com:2096/`：
+
+#### 傻瓜式配置方式 A：一行开启自动自签证书（零手动申请，适配 Cloudflare `Full` 模式）
+
+直接运行交互向导或一行命令，Hub 会自动生成并持久化 10 年期自签证书（重启自动复用）：
+
+```bash
+# 方式 1：交互式向导（按提示选 1 或 2 即可）
+bash /opt/ops-mcp-hub/deploy/setup_tls.sh
+
+# 方式 2：非交互一行配置并重启 systemd 服务
+bash /opt/ops-mcp-hub/deploy/setup_tls.sh --self-signed --domain ops.example.com --port 2096
+
+# 方式 3：首次安装时直接一行开启
+PORT=2096 PUBLIC_URL=https://ops.example.com:2096 TLS_SELF_SIGNED=1 bash deploy/deploy_server.sh
+
+# 方式 4：前台手动测试运行
+python3 hub.py --port 2096 --tls-self-signed --public-url https://ops.example.com:2096
+```
+
+然后在 Cloudflare **SSL/TLS → 概述** 中设为 **完全（Full）**，放行服务器 `2096/TCP` 即可立即访问。
+
+#### 傻瓜式配置方式 B：粘贴 Cloudflare 源服务器证书（适配 Cloudflare `Full (strict)`，15 年有效）
+
+运行 `bash /opt/ops-mcp-hub/deploy/setup_tls.sh`，选择 **`2) 粘贴 Cloudflare 源服务器证书`**，按提示粘贴证书和私钥，脚本会自动校验匹配、写入权限与 `/etc/ops-mcp-hub.env` 并重启服务。
+
+> 若需手动配置 `/etc/ops-mcp-hub.env`，可设置 `MCP_HUB_TLS_CERT`、`MCP_HUB_TLS_KEY`（单 PEM 合并文件时可省略）以及可选的 `MCP_HUB_TLS_CLIENT_CA`（Cloudflare Authenticated Origin Pulls mTLS）。原生 TLS 强制最低版本 TLS 1.2，握手在工作线程内异步执行并带 15 秒超时，不会阻塞主监听线程。
 
 ---
 

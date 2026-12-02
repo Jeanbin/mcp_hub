@@ -8,6 +8,7 @@ import base64
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import re
 import secrets
 import shlex
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -49,6 +51,7 @@ UPDATE_FILES = [
     "agents/agent.mjs",
     "agents/agent.sh",
     "deploy/deploy_server.sh",
+    "deploy/setup_tls.sh",
     "deploy/update_server.sh",
     "deploy/Caddyfile.example",
     "deploy/nginx.conf.example",
@@ -62,6 +65,7 @@ EXECUTABLE_FILES = {
     "agents/agent.mjs",
     "agents/agent.sh",
     "deploy/deploy_server.sh",
+    "deploy/setup_tls.sh",
     "deploy/update_server.sh",
 }
 
@@ -648,6 +652,144 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return val in ("1", "true", "yes", "on")
 
 
+def build_ssl_context(
+    tls_cert: str = "",
+    tls_key: str = "",
+    tls_client_ca: str = "",
+) -> ssl.SSLContext | None:
+    """Build a TLS 1.2+ server SSLContext when native TLS certificate options are provided."""
+    cert_path = (tls_cert or "").strip()
+    key_path = (tls_key or "").strip()
+    ca_path = (tls_client_ca or "").strip()
+
+    if not cert_path and not key_path and not ca_path:
+        return None
+    if not cert_path:
+        raise ValueError("--tls-cert (or MCP_HUB_TLS_CERT) is required to enable native TLS")
+    if not Path(cert_path).is_file():
+        raise FileNotFoundError(f"TLS certificate file not found: {cert_path}")
+    if key_path and not Path(key_path).is_file():
+        raise FileNotFoundError(f"TLS private key file not found: {key_path}")
+    if ca_path and not Path(ca_path).is_file():
+        raise FileNotFoundError(f"TLS client CA file not found: {ca_path}")
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=cert_path, keyfile=key_path or None)
+    if ca_path:
+        ctx.load_verify_locations(cafile=ca_path)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+
+def _find_openssl_bin() -> str | None:
+    found = shutil.which("openssl")
+    if found:
+        return found
+    if os.name == "nt":
+        for candidate in (
+            r"C:\Program Files\Git\usr\bin\openssl.exe",
+            r"C:\Program Files\Git\mingw64\bin\openssl.exe",
+        ):
+            if Path(candidate).is_file():
+                return candidate
+    return None
+
+
+def ensure_self_signed_cert(
+    tls_dir: Path | str,
+    public_url: str = "",
+    host: str = "",
+) -> tuple[str, str]:
+    """Ensure a persistent 10-year self-signed certificate exists (reused across restarts)."""
+    target_dir = Path(tls_dir).resolve()
+    cert_path = target_dir / "selfsigned.pem"
+    key_path = target_dir / "selfsigned.key"
+
+    if cert_path.is_file() and key_path.is_file():
+        try:
+            probe = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            probe.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+            return str(cert_path), str(key_path)
+        except Exception:
+            pass
+
+    openssl_bin = _find_openssl_bin()
+    if not openssl_bin:
+        raise RuntimeError(
+            "openssl is required for --tls-self-signed (install openssl or provide --tls-cert/--tls-key)"
+        )
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target_dir, 0o700)
+    except OSError:
+        pass
+
+    cn = "localhost"
+    candidate_host = ""
+    if public_url.strip():
+        parsed = urlparse(public_url.strip() if "://" in public_url else f"https://{public_url.strip()}")
+        candidate_host = (parsed.hostname or "").strip()
+    if not candidate_host and host.strip() and host.strip() not in ("0.0.0.0", "::", "*"):
+        candidate_host = host.strip()
+
+    san_entries: list[str] = ["DNS:localhost", "IP:127.0.0.1"]
+    if candidate_host:
+        cn = candidate_host
+        try:
+            ipaddress.ip_address(candidate_host)
+            entry = f"IP:{candidate_host}"
+        except ValueError:
+            entry = f"DNS:{candidate_host}"
+        if entry not in san_entries:
+            san_entries.insert(0, entry)
+
+    base_cmd = [
+        openssl_bin,
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-sha256",
+        "-days",
+        "3650",
+        "-nodes",
+        "-keyout",
+        str(key_path),
+        "-out",
+        str(cert_path),
+        "-subj",
+        f"/CN={cn}",
+    ]
+    proc = subprocess.run(
+        [*base_cmd, "-addext", f"subjectAltName={','.join(san_entries)}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        # Fallback for older OpenSSL (<1.1.1) without -addext
+        proc = subprocess.run(
+            base_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    if proc.returncode != 0 or not cert_path.is_file() or not key_path.is_file():
+        err_detail = (proc.stderr or proc.stdout or "unknown openssl error").strip()
+        raise RuntimeError(f"Failed to generate self-signed TLS certificate: {err_detail}")
+
+    try:
+        os.chmod(key_path, 0o600)
+        os.chmod(cert_path, 0o644)
+    except OSError:
+        pass
+    return str(cert_path), str(key_path)
+
+
 def _b64_encode(text: str) -> str:
     return base64.b64encode(text.encode("utf-8", errors="replace")).decode("ascii")
 
@@ -1086,12 +1228,14 @@ class HubState:
         github_token: str = "",
         github_api_base: str = "",
         install_dir: Path | None = None,
+        tls_enabled: bool = False,
     ) -> None:
         self.token = token
         self.public_url = public_url.rstrip("/")
         self.lock = threading.RLock()
         self.update_lock = threading.Lock()
         self._readonly = bool(readonly)
+        self.tls_enabled = bool(tls_enabled)
         self.readwrite_expires_at: float | None = None
         self.mode_updated_at = time.time()
         self.static_join_key = static_join_key.strip()
@@ -1578,6 +1722,7 @@ class HubState:
             return {
                 "server": SERVER_NAME,
                 "version": SERVER_VERSION,
+                "tls": self.tls_enabled,
                 "readonly": mode_info["readonly"],
                 "mode": mode_info["mode"],
                 "readwrite_expires_at": mode_info["readwrite_expires_at"],
@@ -2166,7 +2311,8 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
     def _public_hub_url(self) -> str:
         if self.state.public_url:
             return self.state.public_url
-        proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip() or "http"
+        default_proto = "https" if getattr(self.server, "tls_enabled", False) else "http"
+        proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip() or default_proto
         host = (
             self.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
             or self.headers.get("Host", "").strip()
@@ -2175,6 +2321,9 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         return f"{proto}://{host}"
 
     def _client_ip(self) -> str:
+        cf_ip = self.headers.get("CF-Connecting-IP", "").strip()
+        if cf_ip:
+            return cf_ip
         xff = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
         return xff or self.client_address[0]
 
@@ -2208,7 +2357,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             if body:
                 self.wfile.write(body)
             self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
             pass
 
     def _send_json(
@@ -2300,6 +2449,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "server": SERVER_NAME,
                 "version": SERVER_VERSION,
+                "tls": bool(getattr(self.server, "tls_enabled", False)),
                 "readonly": mode_info["readonly"],
                 "mode": mode_info["mode"],
                 "online_targets": online,
@@ -2899,11 +3049,43 @@ class OpsHubServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple[str, int], hub_state: HubState) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        hub_state: HubState,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
         self.hub_state = hub_state
+        self.ssl_context = ssl_context
+        self.tls_enabled = ssl_context is not None
+        self.hub_state.tls_enabled = self.tls_enabled
         self._stop_sse = False
         self.restart_hook: Any = None
         super().__init__(server_address, HubHTTPHandler)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        if self.ssl_context is not None:
+            tls_sock = None
+            try:
+                request.settimeout(15.0)
+                tls_sock = self.ssl_context.wrap_socket(
+                    request,
+                    server_side=True,
+                    do_handshake_on_connect=False,
+                )
+                tls_sock.do_handshake()
+                tls_sock.settimeout(None)
+                request = tls_sock
+            except (ssl.SSLError, OSError):
+                self.shutdown_request(tls_sock or request)
+                return
+        super().process_request_thread(request, client_address)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError, ssl.SSLError)):
+            return
+        super().handle_error(request, client_address)
 
     def shutdown(self) -> None:
         self._stop_sse = True
@@ -2930,6 +3112,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=int(os.environ.get("MCP_HUB_PORT", "8787")))
     parser.add_argument("--token", default=os.environ.get("MCP_HUB_TOKEN", ""))
     parser.add_argument("--public-url", default=os.environ.get("MCP_HUB_PUBLIC_URL", ""))
+    parser.add_argument(
+        "--tls-cert",
+        default=os.environ.get("MCP_HUB_TLS_CERT", ""),
+        help="Path to PEM TLS certificate (or fullchain/combined cert+key PEM) to serve native HTTPS.",
+    )
+    parser.add_argument(
+        "--tls-key",
+        default=os.environ.get("MCP_HUB_TLS_KEY", ""),
+        help="Path to PEM TLS private key (optional if private key is bundled inside --tls-cert).",
+    )
+    parser.add_argument(
+        "--tls-client-ca",
+        default=os.environ.get("MCP_HUB_TLS_CLIENT_CA", ""),
+        help="Optional CA certificate PEM to require client certificate verification (e.g. Cloudflare Authenticated Origin Pulls).",
+    )
+    parser.add_argument(
+        "--tls-self-signed",
+        action="store_true",
+        default=False,
+        help="Auto-generate and reuse a self-signed TLS certificate (ideal for Cloudflare Full SSL mode).",
+    )
+    parser.add_argument(
+        "--tls-dir",
+        default=os.environ.get("MCP_HUB_TLS_DIR", ""),
+        help="Directory to store auto-generated self-signed TLS files (default: <hub_dir>/.tls).",
+    )
     parser.add_argument(
         "--readonly",
         action="store_true",
@@ -3053,6 +3261,33 @@ def main(argv: list[str] | None = None) -> int:
     else:
         initial_readonly = _env_bool("MCP_HUB_READONLY", True)
 
+    tls_cert = args.tls_cert.strip()
+    tls_key = args.tls_key.strip()
+    tls_client_ca = args.tls_client_ca.strip()
+    use_self_signed = bool(args.tls_self_signed or _env_bool("MCP_HUB_TLS_SELF_SIGNED", False))
+    tls_mode_desc = "OFF"
+
+    try:
+        if not tls_cert and not tls_key and use_self_signed:
+            tls_dir = Path(args.tls_dir.strip()) if args.tls_dir.strip() else (BASE_DIR / ".tls")
+            tls_cert, tls_key = ensure_self_signed_cert(
+                tls_dir=tls_dir,
+                public_url=args.public_url,
+                host=args.host,
+            )
+            tls_mode_desc = f"ON (self-signed: {tls_cert})"
+        elif tls_cert or tls_key or tls_client_ca:
+            tls_mode_desc = f"ON (cert: {tls_cert})"
+
+        ssl_ctx = build_ssl_context(
+            tls_cert=tls_cert,
+            tls_key=tls_key,
+            tls_client_ca=tls_client_ca,
+        )
+    except Exception as exc:
+        sys.stderr.write(f"[{SERVER_NAME}] TLS configuration error: {exc}\n")
+        return 1
+
     state = HubState(
         token=token,
         public_url=args.public_url,
@@ -3061,16 +3296,19 @@ def main(argv: list[str] | None = None) -> int:
         offline_after=args.offline_after,
         github_repo=args.github_repo,
         github_token=args.github_token,
+        tls_enabled=ssl_ctx is not None,
     )
-    server = OpsHubServer((args.host, args.port), state)
+    server = OpsHubServer((args.host, args.port), state, ssl_context=ssl_ctx)
     actual_port = server.server_address[1]
-    display_url = state.public_url or f"http://{args.host if args.host != '0.0.0.0' else '<SERVER_IP>'}:{actual_port}"
+    scheme = "https" if ssl_ctx is not None else "http"
+    display_url = state.public_url or f"{scheme}://{args.host if args.host != '0.0.0.0' else '<SERVER_IP>'}:{actual_port}"
 
-    print(f"[{SERVER_NAME}] Listening on http://{args.host}:{actual_port}")
+    print(f"[{SERVER_NAME}] Listening on {scheme}://{args.host}:{actual_port}")
     print(f"[{SERVER_NAME}] Public URL: {display_url}")
     print(f"[{SERVER_NAME}] Web Console:         {display_url}/")
     print(f"[{SERVER_NAME}] MCP Streamable HTTP: {display_url}/mcp")
     print(f"[{SERVER_NAME}] MCP Legacy SSE:      {display_url}/sse")
+    print(f"[{SERVER_NAME}] Native TLS:          {tls_mode_desc}")
     print(f"[{SERVER_NAME}] Readonly mode:       {'ON' if state.readonly else 'OFF'}")
     if generated:
         print(f"[{SERVER_NAME}] Generated Bearer Token (set MCP_HUB_TOKEN to persist): {token}")

@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -1768,6 +1770,298 @@ with socket.create_connection((host, port), timeout=timeout_s) as sock:
         self.assertEqual(tgt_off["status"], "offline")
         self.assertEqual(tgt_off["idle_remaining_seconds"], 0)
         self.assertIsNone(tgt_off["idle_expires_at"])
+
+    def _generate_self_signed_pem(self, out_dir: Path, cn: str = "127.0.0.1") -> tuple[Path, Path] | None:
+        cert_path = out_dir / f"{cn}.pem"
+        key_path = out_dir / f"{cn}.key"
+        openssl_bin = shutil.which("openssl")
+        if not openssl_bin and os.name == "nt":
+            git_openssl = Path(r"C:\Program Files\Git\usr\bin\openssl.exe")
+            if git_openssl.is_file():
+                openssl_bin = str(git_openssl)
+        if openssl_bin:
+            proc = subprocess.run(
+                [
+                    openssl_bin,
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-keyout",
+                    str(key_path),
+                    "-out",
+                    str(cert_path),
+                    "-days",
+                    "1",
+                    "-nodes",
+                    "-subj",
+                    f"/CN={cn}",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0 and cert_path.is_file() and key_path.is_file():
+                return cert_path, key_path
+        return None
+
+    def test_build_ssl_context_validation_and_args(self) -> None:
+        self.assertIsNone(hub.build_ssl_context("", "", ""))
+        with self.assertRaises(ValueError):
+            hub.build_ssl_context("", "/tmp/missing.key", "")
+        with self.assertRaises(ValueError):
+            hub.build_ssl_context("", "", "/tmp/missing-ca.pem")
+        with self.assertRaises(FileNotFoundError):
+            hub.build_ssl_context("/nonexistent/cert.pem", "/nonexistent/key.pem")
+
+        parsed = hub.parse_args([
+            "--port", "2096",
+            "--tls-cert", "/etc/ops-mcp-hub/origin.pem",
+            "--tls-key", "/etc/ops-mcp-hub/origin.key",
+            "--tls-client-ca", "/etc/ops-mcp-hub/ca.pem",
+        ])
+        self.assertEqual(parsed.port, 2096)
+        self.assertEqual(parsed.tls_cert, "/etc/ops-mcp-hub/origin.pem")
+        self.assertEqual(parsed.tls_key, "/etc/ops-mcp-hub/origin.key")
+        self.assertEqual(parsed.tls_client_ca, "/etc/ops-mcp-hub/ca.pem")
+
+    def test_native_tls_server_https_and_agent_e2e(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-tls-test-"))
+        self.temp_dirs.append(tmp_dir)
+        pair = self._generate_self_signed_pem(tmp_dir, "127.0.0.1")
+        if pair is None:
+            self.skipTest("openssl binary unavailable to generate test certificate")
+        cert_path, key_path = pair
+
+        # Also test combined cert+key PEM without separate key argument
+        combined_path = tmp_dir / "combined.pem"
+        combined_path.write_text(
+            cert_path.read_text(encoding="utf-8") + "\n" + key_path.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        combined_ctx = hub.build_ssl_context(str(combined_path))
+        self.assertIsNotNone(combined_ctx)
+
+        ssl_ctx = hub.build_ssl_context(str(cert_path), str(key_path))
+        self.assertIsNotNone(ssl_ctx)
+
+        tls_state = hub.HubState(token=self.admin_token, offline_after=45, readonly=False)
+        tls_server = hub.OpsHubServer(("127.0.0.1", 0), tls_state, ssl_context=ssl_ctx)
+        tls_port = tls_server.server_address[1]
+        tls_base = f"https://127.0.0.1:{tls_port}"
+        tls_thread = threading.Thread(target=tls_server.serve_forever, daemon=True)
+        tls_thread.start()
+
+        client_ctx = ssl.create_default_context()
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+
+        def _https(path: str, method: str = "GET", body: bytes | None = None, headers: dict[str, str] | None = None):
+            req = urllib.request.Request(
+                f"{tls_base}{path}",
+                data=body,
+                headers=headers or {},
+                method=method,
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15, context=client_ctx) as resp:
+                    return resp.status, dict(resp.headers), resp.read()
+            except urllib.error.HTTPError as exc:
+                return exc.code, dict(exc.headers), exc.read()
+
+        proc = None
+        try:
+            # 1. Plain HTTP / garbage probe against TLS port must not crash or block server
+            with socket.create_connection(("127.0.0.1", tls_port), timeout=5) as raw_sock:
+                raw_sock.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                try:
+                    raw_sock.recv(1024)
+                except OSError:
+                    pass
+
+            # 2. HTTPS /health reports tls=True
+            st_h, _, raw_h = _https("/health")
+            self.assertEqual(st_h, 200)
+            health = json.loads(raw_h.decode("utf-8"))
+            self.assertTrue(health["tls"])
+
+            # 3. HTTPS /api/admin/overview infers https:// scheme automatically
+            admin_hdrs = {"Authorization": f"Bearer {self.admin_token}"}
+            st_ov, _, raw_ov = _https("/api/admin/overview", headers=admin_hdrs)
+            self.assertEqual(st_ov, 200)
+            ov = json.loads(raw_ov.decode("utf-8"))
+            self.assertTrue(ov["tls"])
+            self.assertTrue(ov["public_url"].startswith("https://127.0.0.1:"))
+
+            # 4. HTTPS /join.sh injects https:// HUB_URL
+            st_j, _, raw_j = _https("/join.sh")
+            self.assertEqual(st_j, 200)
+            self.assertIn(f'DEFAULT_HUB_URL="{tls_base}"', raw_j.decode("utf-8"))
+
+            # 5. HTTPS MCP + CF-Connecting-IP + real agent.py --insecure roundtrip
+            code_meta = tls_state.create_join_code(name_override="tls-svc", idle_minutes=15)
+            agent_wd = tmp_dir / "ops-agent-tls"
+            agent_wd.mkdir(parents=True, exist_ok=True)
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(ROOT_DIR / "agents" / "agent.py"),
+                    "--hub", tls_base,
+                    "--code", code_meta["code"],
+                    "--idle", "15",
+                    "--workdir", str(agent_wd),
+                    "--insecure",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            self.spawned_procs.append(proc)
+
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                if tls_state.list_targets(include_offline=False):
+                    break
+                time.sleep(0.15)
+            self.assertEqual(len(tls_state.list_targets(include_offline=False)), 1)
+
+            st_mcp, _, raw_mcp = _https(
+                "/mcp",
+                method="POST",
+                body=json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "exec_cmd", "arguments": {"target": "tls-svc", "cmd": "echo tls_ok"}},
+                }).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {self.admin_token}",
+                    "Content-Type": "application/json",
+                    "CF-Connecting-IP": "198.51.100.42",
+                },
+            )
+            self.assertEqual(st_mcp, 200)
+            mcp_data = json.loads(raw_mcp.decode("utf-8"))
+            exec_res = json.loads(mcp_data["result"]["content"][0]["text"])
+            self.assertTrue(exec_res["ok"])
+            self.assertIn("tls_ok", exec_res["stdout"])
+
+            # Disconnect cleanly over HTTPS
+            _https(
+                "/mcp",
+                method="POST",
+                body=json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "disconnect_target", "arguments": {"target": "tls-svc"}},
+                }).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {self.admin_token}",
+                    "Content-Type": "application/json",
+                },
+            )
+            proc.wait(timeout=8)
+        finally:
+            tls_server.shutdown()
+            tls_server.server_close()
+            tls_thread.join(timeout=3)
+
+    def test_native_tls_client_ca_mtls(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-mtls-test-"))
+        self.temp_dirs.append(tmp_dir)
+        srv_pair = self._generate_self_signed_pem(tmp_dir, "server-local")
+        cli_pair = self._generate_self_signed_pem(tmp_dir, "client-local")
+        if srv_pair is None or cli_pair is None:
+            self.skipTest("openssl binary unavailable to generate test certificate")
+        srv_cert, srv_key = srv_pair
+        cli_cert, cli_key = cli_pair
+
+        ssl_ctx = hub.build_ssl_context(str(srv_cert), str(srv_key), str(cli_cert))
+        self.assertIsNotNone(ssl_ctx)
+
+        mtls_state = hub.HubState(token=self.admin_token, offline_after=45, readonly=True)
+        mtls_server = hub.OpsHubServer(("127.0.0.1", 0), mtls_state, ssl_context=ssl_ctx)
+        mtls_port = mtls_server.server_address[1]
+        mtls_url = f"https://127.0.0.1:{mtls_port}/health"
+        mtls_thread = threading.Thread(target=mtls_server.serve_forever, daemon=True)
+        mtls_thread.start()
+
+        try:
+            # Client without client cert must fail TLS handshake
+            no_cert_ctx = ssl.create_default_context()
+            no_cert_ctx.check_hostname = False
+            no_cert_ctx.verify_mode = ssl.CERT_NONE
+            with self.assertRaises((urllib.error.URLError, ssl.SSLError, OSError)):
+                urllib.request.urlopen(mtls_url, timeout=5, context=no_cert_ctx)
+
+            # Client presenting trusted client cert must succeed
+            with_cert_ctx = ssl.create_default_context()
+            with_cert_ctx.check_hostname = False
+            with_cert_ctx.verify_mode = ssl.CERT_NONE
+            with_cert_ctx.load_cert_chain(certfile=str(cli_cert), keyfile=str(cli_key))
+            with urllib.request.urlopen(mtls_url, timeout=5, context=with_cert_ctx) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(data["tls"])
+        finally:
+            mtls_server.shutdown()
+            mtls_server.server_close()
+            mtls_thread.join(timeout=3)
+
+    def test_self_signed_auto_cert_generation_and_reuse(self) -> None:
+        if hub._find_openssl_bin() is None:
+            self.skipTest("openssl binary unavailable")
+
+        parsed = hub.parse_args([
+            "--port", "2096",
+            "--tls-self-signed",
+            "--tls-dir", "/tmp/ops-tls-dir",
+            "--public-url", "https://mcp.592222.xyz:2096",
+        ])
+        self.assertTrue(parsed.tls_self_signed)
+        self.assertEqual(parsed.tls_dir, "/tmp/ops-tls-dir")
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-selfsigned-test-"))
+        self.temp_dirs.append(tmp_dir)
+        cert1, key1 = hub.ensure_self_signed_cert(
+            tls_dir=tmp_dir,
+            public_url="https://mcp.592222.xyz:2096",
+        )
+        self.assertTrue(Path(cert1).is_file())
+        self.assertTrue(Path(key1).is_file())
+        first_pem = Path(cert1).read_text(encoding="utf-8")
+
+        # Calling again must reuse the existing valid certificate instead of regenerating
+        cert2, key2 = hub.ensure_self_signed_cert(
+            tls_dir=tmp_dir,
+            public_url="https://mcp.592222.xyz:2096",
+        )
+        self.assertEqual(cert1, cert2)
+        self.assertEqual(key1, key2)
+        self.assertEqual(Path(cert2).read_text(encoding="utf-8"), first_pem)
+
+        # Must boot a real HTTPS server and respond to /health
+        ssl_ctx = hub.build_ssl_context(cert1, key1)
+        self.assertIsNotNone(ssl_ctx)
+        ss_state = hub.HubState(token=self.admin_token, offline_after=45, readonly=True)
+        ss_server = hub.OpsHubServer(("127.0.0.1", 0), ss_state, ssl_context=ssl_ctx)
+        ss_port = ss_server.server_address[1]
+        ss_thread = threading.Thread(target=ss_server.serve_forever, daemon=True)
+        ss_thread.start()
+        try:
+            client_ctx = ssl.create_default_context()
+            client_ctx.check_hostname = False
+            client_ctx.verify_mode = ssl.CERT_NONE
+            with urllib.request.urlopen(f"https://127.0.0.1:{ss_port}/health", timeout=5, context=client_ctx) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(data["tls"])
+        finally:
+            ss_server.shutdown()
+            ss_server.server_close()
+            ss_thread.join(timeout=3)
 
 
 if __name__ == "__main__":
