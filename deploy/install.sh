@@ -7,6 +7,15 @@ set -euo pipefail
 # and local execution inside a cloned repo:
 #   bash deploy/install.sh
 
+# Global temp dir so EXIT trap works safely under `set -u` outside main().
+INSTALL_TMP_DIR=""
+cleanup_install_tmp() {
+  if [ -n "${INSTALL_TMP_DIR:-}" ] && [ -d "$INSTALL_TMP_DIR" ]; then
+    rm -rf "$INSTALL_TMP_DIR"
+  fi
+}
+trap cleanup_install_tmp EXIT
+
 main() {
   local GITHUB_REPO="${GITHUB_REPO:-${MCP_HUB_GITHUB_REPO:-Jeanbin/mcp_hub}}"
   local GITHUB_TOKEN="${MCP_HUB_GITHUB_TOKEN:-}"
@@ -202,7 +211,6 @@ EOF
 
   # Locate local repo files or download latest release from GitHub
   local SRC_ROOT=""
-  local TMP_DIR=""
   local SCRIPT_PATH="${BASH_SOURCE[0]:-}"
   if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ]; then
     local CAND_ROOT
@@ -213,9 +221,49 @@ EOF
     fi
   fi
 
+  normalize_tree_scripts() {
+    local root_dir="$1"
+    python3 - "$root_dir" <<'PY'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+for p in root.rglob("*.sh"):
+    try:
+        raw = p.read_bytes()
+        if b"\r\n" in raw or b"\r" in raw:
+            p.write_bytes(raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+    except Exception:
+        pass
+PY
+  }
+
+  download_and_extract() {
+    local url="$1"
+    local dest_sub="$2"
+    local archive="${INSTALL_TMP_DIR}/${dest_sub}.tar.gz"
+    local out_dir="${INSTALL_TMP_DIR}/${dest_sub}"
+    mkdir -p "$out_dir"
+    if command -v curl >/dev/null 2>&1; then
+      curl -fSL "$url" -o "$archive"
+    elif command -v wget >/dev/null 2>&1; then
+      wget -qO "$archive" "$url"
+    else
+      echo "[install] Error: 需要 curl 或 wget 来下载安装包。" >&2
+      return 1
+    fi
+    tar -xzf "$archive" -C "$out_dir"
+    local hub_match
+    hub_match="$(find "$out_dir" -maxdepth 3 -name hub.py | head -n 1 || true)"
+    if [ -z "$hub_match" ]; then
+      return 1
+    fi
+    local extracted_root
+    extracted_root="$(dirname "$hub_match")"
+    normalize_tree_scripts "$extracted_root"
+    echo "$extracted_root"
+  }
+
   if [ -z "$SRC_ROOT" ]; then
-    TMP_DIR="$(mktemp -d)"
-    trap 'rm -rf "$TMP_DIR"' EXIT
+    INSTALL_TMP_DIR="$(mktemp -d)"
     echo "[install] 正在从 GitHub (${GITHUB_REPO}) 拉取安装包..."
 
     local DL_URL=""
@@ -250,19 +298,18 @@ print(dl)
 PY
 )"
 
-    if command -v curl >/dev/null 2>&1; then
-      curl -fSL "$DL_URL" -o "$TMP_DIR/release.tar.gz"
-    elif command -v wget >/dev/null 2>&1; then
-      wget -qO "$TMP_DIR/release.tar.gz" "$DL_URL"
-    else
-      echo "[install] Error: 需要 curl 或 wget 来下载安装包。" >&2
-      exit 1
+    SRC_ROOT="$(download_and_extract "$DL_URL" "release" || true)"
+
+    # If user requested Cloudflare Tunnel (and did not pin an explicit --version)
+    # but the latest published GitHub Release predates setup_cf_tunnel.sh,
+    # automatically fall back to main branch archive.
+    if [ "$MODE" != "direct" ] && [ -z "$TARGET_TAG" ]; then
+      if [ -z "$SRC_ROOT" ] || [ ! -f "$SRC_ROOT/deploy/setup_cf_tunnel.sh" ] || ! grep -q -- '--cf-tunnel' "$SRC_ROOT/hub.py" 2>/dev/null; then
+        echo "[install] 最新 Release 尚未包含 Cloudflare 隧道功能，正在自动拉取 main 分支最新代码..."
+        SRC_ROOT="$(download_and_extract "https://github.com/${GITHUB_REPO}/archive/refs/heads/main.tar.gz" "main" || true)"
+      fi
     fi
 
-    tar -xzf "$TMP_DIR/release.tar.gz" -C "$TMP_DIR"
-    local HUB_MATCH
-    HUB_MATCH="$(find "$TMP_DIR" -maxdepth 3 -name hub.py | head -n 1 || true)"
-    SRC_ROOT="$( [ -n "$HUB_MATCH" ] && dirname "$HUB_MATCH" || true )"
     if [ -z "$SRC_ROOT" ] || [ ! -f "$SRC_ROOT/deploy/deploy_server.sh" ]; then
       echo "[install] Error: 下载的安装包中未找到 hub.py 或 deploy/deploy_server.sh。" >&2
       exit 1

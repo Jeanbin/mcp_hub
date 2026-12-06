@@ -2738,12 +2738,14 @@ if "login" in args:
     print("You have successfully logged in.")
     sys.exit(0)
 if "create" in args:
+    assert os.environ.get("TUNNEL_ORIGIN_CERT"), "TUNNEL_ORIGIN_CERT missing"
     cred_path = pathlib.Path(args[args.index("--credentials-file") + 1])
     uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
     cred_path.write_text(json.dumps({"TunnelID": uuid, "AccountTag": "acc", "TunnelSecret": "sec"}))
     print(f"Created tunnel {args[-1]} with id {uuid}")
     sys.exit(0)
 if "route" in args and "dns" in args:
+    assert os.environ.get("TUNNEL_ORIGIN_CERT"), "TUNNEL_ORIGIN_CERT missing"
     print(f"Added CNAME {args[-1]}")
     sys.exit(0)
 if "validate" in args:

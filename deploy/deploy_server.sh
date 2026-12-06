@@ -61,6 +61,17 @@ done
 for f in install.sh deploy_server.sh setup_tls.sh setup_cf_tunnel.sh update_server.sh Caddyfile.example nginx.conf.example Dockerfile docker-compose.cf-tunnel.yml; do
   if [ -f "$SCRIPT_DIR/deploy/$f" ]; then
     cp "$SCRIPT_DIR/deploy/$f" "$INSTALL_DIR/deploy/$f"
+    case "$f" in
+      *.sh)
+        python3 - "$INSTALL_DIR/deploy/$f" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+b = p.read_bytes()
+if b"\r" in b:
+    p.write_bytes(b.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+PY
+        ;;
+    esac
   fi
 done
 [ -f "$INSTALL_DIR/deploy/install.sh" ] && chmod +x "$INSTALL_DIR/deploy/install.sh"

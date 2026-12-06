@@ -786,17 +786,26 @@ if [ "$MODE" = "auto-login" ]; then
   CRED_FILE="${CF_CONFIG_DIR}/${TUNNEL_NAME}.json"
 
   set +e
-  CREATE_OUT="$("$RESOLVED_BIN" --no-autoupdate tunnel --origincert "$ORIGINCERT" create --credentials-file "$CRED_FILE" "$TUNNEL_NAME" 2>&1)"
+  CREATE_OUT="$(TUNNEL_ORIGIN_CERT="$ORIGINCERT" "$RESOLVED_BIN" --no-autoupdate tunnel create --credentials-file "$CRED_FILE" "$TUNNEL_NAME" 2>&1)"
   CREATE_RC=$?
+  if [ "$CREATE_RC" -ne 0 ]; then
+    # Fallback for cloudflared builds that place credentials in ~/.cloudflared/<uuid>.json by default
+    CREATE_OUT="$(TUNNEL_ORIGIN_CERT="$ORIGINCERT" "$RESOLVED_BIN" --no-autoupdate tunnel create "$TUNNEL_NAME" 2>&1)"
+    CREATE_RC=$?
+  fi
   set -e
   if [ "$CREATE_RC" -ne 0 ]; then
     echo "[cf-tunnel] Error: 创建 Cloudflare 隧道失败：" >&2
     echo "$CREATE_OUT" >&2
     exit 1
   fi
-  chmod 600 "$CRED_FILE" 2>/dev/null || true
 
   TUNNEL_UUID="$(extract_uuid "$CREATE_OUT")"
+  if [ -n "$TUNNEL_UUID" ] && [ ! -f "$CRED_FILE" ] && [ -f "${HOME:-/root}/.cloudflared/${TUNNEL_UUID}.json" ]; then
+    cp "${HOME:-/root}/.cloudflared/${TUNNEL_UUID}.json" "$CRED_FILE"
+  fi
+  chmod 600 "$CRED_FILE" 2>/dev/null || true
+
   if [ -z "$TUNNEL_UUID" ] && [ -f "$CRED_FILE" ]; then
     TUNNEL_UUID="$(python3 - "$CRED_FILE" <<'PY'
 import json, sys
@@ -808,19 +817,19 @@ except Exception:
 PY
 )"
   fi
-  if [ -z "$TUNNEL_UUID" ]; then
-    echo "[cf-tunnel] Error: 隧道已创建但未能解析 Tunnel UUID。原始输出：" >&2
+  if [ -z "$TUNNEL_UUID" ] || [ ! -f "$CRED_FILE" ]; then
+    echo "[cf-tunnel] Error: 隧道已创建但未能定位 Tunnel UUID 或凭证文件 (${CRED_FILE})。原始输出：" >&2
     echo "$CREATE_OUT" >&2
     exit 1
   fi
   echo "[cf-tunnel] 已创建隧道: ${TUNNEL_NAME} (UUID: ${TUNNEL_UUID})"
 
   set +e
-  DNS_OUT="$("$RESOLVED_BIN" --no-autoupdate tunnel --origincert "$ORIGINCERT" route dns --overwrite-dns "$TUNNEL_UUID" "$DOMAIN_HOST" 2>&1)"
+  DNS_OUT="$(TUNNEL_ORIGIN_CERT="$ORIGINCERT" "$RESOLVED_BIN" --no-autoupdate tunnel route dns --overwrite-dns "$TUNNEL_UUID" "$DOMAIN_HOST" 2>&1)"
   DNS_RC=$?
   if [ "$DNS_RC" -ne 0 ]; then
     # Fallback for older cloudflared without --overwrite-dns
-    DNS_OUT="$("$RESOLVED_BIN" --no-autoupdate tunnel --origincert "$ORIGINCERT" route dns "$TUNNEL_UUID" "$DOMAIN_HOST" 2>&1)"
+    DNS_OUT="$(TUNNEL_ORIGIN_CERT="$ORIGINCERT" "$RESOLVED_BIN" --no-autoupdate tunnel route dns "$TUNNEL_UUID" "$DOMAIN_HOST" 2>&1)"
     DNS_RC=$?
   fi
   set -e
