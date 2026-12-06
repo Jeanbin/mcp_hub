@@ -659,6 +659,33 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return val in ("1", "true", "yes", "on")
 
 
+def _parse_bool_value(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if not s:
+        return default
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _parse_optional_int(val: Any) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError("must be an integer")
+    if isinstance(val, str) and not val.strip():
+        return None
+    return int(val)
+
+
 def build_ssl_context(
     tls_cert: str = "",
     tls_key: str = "",
@@ -1878,9 +1905,13 @@ class AgentRecord:
     def to_summary(self, offline_after: int) -> dict[str, Any]:
         online = self.is_online(offline_after)
         now = time.time()
-        idle_total_sec = max(60, int(self.idle_minutes) * 60)
-        idle_remaining = int(max(0, idle_total_sec - max(0.0, now - self.last_task_at))) if online else 0
-        idle_expires_at = (self.last_task_at + idle_total_sec) if online else None
+        if int(self.idle_minutes) <= 0:
+            idle_remaining: int | None = None
+            idle_expires_at: float | None = None
+        else:
+            idle_total_sec = max(60, int(self.idle_minutes) * 60)
+            idle_remaining = int(max(0, idle_total_sec - max(0.0, now - self.last_task_at))) if online else 0
+            idle_expires_at = (self.last_task_at + idle_total_sec) if online else None
         return {
             "name": self.name,
             "agent_id": self.agent_id,
@@ -1917,6 +1948,7 @@ class HubState:
         install_dir: Path | None = None,
         tls_enabled: bool = False,
         tunnel_manager: CloudflareTunnelManager | None = None,
+        codes_file: Path | str | None = None,
     ) -> None:
         self.token = token
         self.public_url = public_url.rstrip("/")
@@ -1934,11 +1966,13 @@ class HubState:
         self.github_token = (github_token or "").strip()
         self.github_api_base = (github_api_base or "").strip()
         self.install_dir = (install_dir or BASE_DIR).resolve()
+        self.codes_file: Path | None = Path(codes_file).resolve() if codes_file else None
         self.started_at = time.time()
         self.join_codes: dict[str, dict[str, Any]] = {}
         self.agents: dict[str, AgentRecord] = {}
         self.mcp_sessions: dict[str, dict[str, Any]] = {}
         self.sse_sessions: dict[str, queue.Queue[tuple[str, str]]] = {}
+        self._load_persisted_codes()
 
     def set_tunnel_public_url(self, url: str) -> None:
         with self.lock:
@@ -2047,13 +2081,92 @@ class HubState:
             return {"ok": True, **self.get_mode_status()}
 
     @staticmethod
+    def _is_persisted_code(meta: dict[str, Any]) -> bool:
+        return meta.get("expires_at") is None or bool(meta.get("permanent", False))
+
+    def _load_persisted_codes(self) -> None:
+        if self.codes_file is None or not self.codes_file.is_file():
+            return
+        try:
+            raw = json.loads(self.codes_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            sys.stderr.write(f"[{SERVER_NAME}] Warning: failed to load persisted codes from {self.codes_file}: {exc}\n")
+            return
+        items = raw.get("codes") if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            return
+        now = time.time()
+        with self.lock:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                code = str(item.get("code") or "").strip()
+                if not code:
+                    continue
+                expires_raw = item.get("expires_at")
+                expires_at = float(expires_raw) if expires_raw is not None else None
+                ttl_val = max(0, min(1440, int(item.get("ttl_minutes", 0 if expires_at is None else 10))))
+                idle_val = max(0, min(1440, int(item.get("idle_minutes", 0))))
+                max_uses_val = max(0, min(100, int(item.get("max_uses", 0))))
+                uses_val = max(0, int(item.get("uses", 0)))
+                revoked = bool(item.get("revoked", False))
+                revoked_raw = item.get("revoked_at")
+                revoked_at = float(revoked_raw) if revoked_raw is not None else None
+                created_at = float(item.get("created_at") or now)
+                reg_targets = item.get("registered_targets")
+                if not isinstance(reg_targets, list):
+                    reg_targets = []
+                last_renewed_raw = item.get("last_renewed_at")
+                self.join_codes[code] = {
+                    "code": code,
+                    "permanent": bool(item.get("permanent", False)) or (ttl_val == 0 and idle_val == 0 and max_uses_val == 0),
+                    "created_at": created_at,
+                    "expires_at": expires_at,
+                    "ttl_minutes": ttl_val,
+                    "max_uses": max_uses_val,
+                    "uses": uses_val,
+                    "name_override": str(item.get("name_override") or "").strip(),
+                    "idle_minutes": idle_val,
+                    "revoked": revoked,
+                    "revoked_at": revoked_at,
+                    "renew_count": max(0, int(item.get("renew_count", 0))),
+                    "last_renewed_at": float(last_renewed_raw) if last_renewed_raw is not None else None,
+                    "registered_targets": [t for t in reg_targets if isinstance(t, dict)][-100:],
+                }
+            self.cleanup_expired_codes()
+
+    def _save_persisted_codes_locked(self) -> None:
+        if self.codes_file is None:
+            return
+        persisted = [
+            meta
+            for meta in self.join_codes.values()
+            if self._is_persisted_code(meta)
+        ]
+        payload = json.dumps({"version": 1, "codes": persisted}, ensure_ascii=False, indent=2).encode("utf-8")
+        try:
+            self.codes_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.codes_file.with_name(f".{self.codes_file.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+            tmp_path.write_bytes(payload)
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+            os.replace(tmp_path, self.codes_file)
+        except OSError as exc:
+            sys.stderr.write(f"[{SERVER_NAME}] Warning: failed to persist join codes to {self.codes_file}: {exc}\n")
+
+    @staticmethod
     def _join_code_status(meta: dict[str, Any], now: float | None = None) -> str:
         ts = time.time() if now is None else now
         if meta.get("revoked"):
             return "revoked"
-        if meta["uses"] >= meta["max_uses"]:
+        max_uses = int(meta.get("max_uses", 1))
+        if max_uses > 0 and meta["uses"] >= max_uses:
             return "used"
-        if meta["expires_at"] <= ts:
+        expires_at = meta.get("expires_at")
+        if expires_at is not None and expires_at <= ts:
             return "expired"
         return "active"
 
@@ -2065,56 +2178,88 @@ class HubState:
             status = self._join_code_status(meta, now)
             if status == "active":
                 continue
-            if meta["created_at"] < now - 86400:
+            ref_ts = max(
+                float(meta.get("created_at") or 0.0),
+                float(meta.get("revoked_at") or 0.0),
+                float(meta.get("expires_at") or 0.0),
+            )
+            if ref_ts < now - 86400:
                 to_delete.append(code)
             else:
-                inactive.append((code, meta["created_at"]))
+                inactive.append((code, ref_ts))
 
+        removed_persisted = False
         for code in to_delete:
-            del self.join_codes[code]
+            meta = self.join_codes.pop(code, None)
+            if meta is not None and self._is_persisted_code(meta):
+                removed_persisted = True
 
         if len(inactive) > 200:
             inactive.sort(key=lambda item: item[1])
             for code, _ in inactive[: len(inactive) - 200]:
-                self.join_codes.pop(code, None)
+                meta = self.join_codes.pop(code, None)
+                if meta is not None and self._is_persisted_code(meta):
+                    removed_persisted = True
+
+        if removed_persisted:
+            self._save_persisted_codes_locked()
 
     def create_join_code(
         self,
         name_override: str = "",
-        ttl_minutes: int = 10,
-        idle_minutes: int = 30,
-        max_uses: int = 1,
+        ttl_minutes: int | None = None,
+        idle_minutes: int | None = None,
+        max_uses: int | None = None,
+        permanent: bool = False,
     ) -> dict[str, Any]:
-        ttl_minutes = max(1, min(1440, int(ttl_minutes)))
-        idle_minutes = max(1, min(1440, int(idle_minutes)))
-        max_uses = max(1, min(100, int(max_uses)))
-        code = f"{secrets.randbelow(900000) + 100000}"
+        is_permanent_req = bool(permanent)
+        if is_permanent_req:
+            ttl_val = 0
+            idle_val = 0
+            max_uses_val = 0
+        else:
+            ttl_val = 10 if ttl_minutes is None else max(0, min(1440, int(ttl_minutes)))
+            idle_val = 30 if idle_minutes is None else max(0, min(1440, int(idle_minutes)))
+            max_uses_val = 1 if max_uses is None else max(0, min(100, int(max_uses)))
+
+        is_permanent = is_permanent_req or (ttl_val == 0 and idle_val == 0 and max_uses_val == 0)
         now = time.time()
-        expires_at = now + ttl_minutes * 60
+        expires_at: float | None = None if ttl_val == 0 else (now + ttl_val * 60)
+
+        def _gen_code() -> str:
+            if expires_at is None:
+                return f"perm_{secrets.token_hex(10)}"
+            return f"{secrets.randbelow(900000) + 100000}"
+
+        code = _gen_code()
         with self.lock:
             self.cleanup_expired_codes()
             while code in self.join_codes:
-                code = f"{secrets.randbelow(900000) + 100000}"
+                code = _gen_code()
             self.join_codes[code] = {
                 "code": code,
+                "permanent": is_permanent,
                 "created_at": now,
                 "expires_at": expires_at,
-                "ttl_minutes": ttl_minutes,
-                "max_uses": max_uses,
+                "ttl_minutes": ttl_val,
+                "max_uses": max_uses_val,
                 "uses": 0,
                 "name_override": name_override.strip(),
-                "idle_minutes": idle_minutes,
+                "idle_minutes": idle_val,
                 "revoked": False,
                 "revoked_at": None,
                 "renew_count": 0,
                 "last_renewed_at": None,
                 "registered_targets": [],
             }
+            if self._is_persisted_code(self.join_codes[code]):
+                self._save_persisted_codes_locked()
         return {
             "code": code,
-            "ttl_minutes": ttl_minutes,
-            "idle_minutes": idle_minutes,
-            "max_uses": max_uses,
+            "permanent": is_permanent,
+            "ttl_minutes": ttl_val,
+            "idle_minutes": idle_val,
+            "max_uses": max_uses_val,
             "name_override": name_override.strip(),
             "expires_at": expires_at,
         }
@@ -2150,10 +2295,11 @@ class HubState:
                     return None, "invalid or expired join code"
                 code_meta["uses"] += 1
                 code_name_override = code_meta.get("name_override", "")
-                effective_idle = idle_minutes or code_meta.get("idle_minutes", 30)
+                code_idle = int(code_meta.get("idle_minutes", 30))
+                effective_idle = int(idle_minutes) if idle_minutes is not None else code_idle
             elif self.static_join_key and hmac.compare_digest(code, self.static_join_key):
                 code_name_override = ""
-                effective_idle = idle_minutes or 30
+                effective_idle = int(idle_minutes) if idle_minutes is not None else 30
             else:
                 return None, "invalid or expired join code"
 
@@ -2172,7 +2318,7 @@ class HubState:
                 cwd=cwd or "/",
                 user=user or "unknown",
                 remote_ip=remote_ip,
-                idle_minutes=max(1, min(1440, int(effective_idle))),
+                idle_minutes=max(0, min(1440, int(effective_idle))),
             )
             self.agents[agent_id] = rec
             if code_meta is not None:
@@ -2183,6 +2329,10 @@ class HubState:
                     "remote_ip": rec.remote_ip,
                     "registered_at": rec.registered_at,
                 })
+                if len(code_meta["registered_targets"]) > 100:
+                    code_meta["registered_targets"] = code_meta["registered_targets"][-100:]
+                if self._is_persisted_code(code_meta):
+                    self._save_persisted_codes_locked()
             return rec, None
 
     def _assign_target_name_locked(self, base_name: str) -> str:
@@ -2338,8 +2488,14 @@ class HubState:
                 if status_filter and st != status_filter:
                     continue
 
-                rem_sec = int(max(0, meta["expires_at"] - now)) if st == "active" else 0
-                rem_uses = max(0, meta["max_uses"] - meta["uses"]) if st == "active" else 0
+                expires_at = meta.get("expires_at")
+                max_uses = int(meta.get("max_uses", 1))
+                if st == "active":
+                    rem_sec: int | None = int(max(0, expires_at - now)) if expires_at is not None else None
+                    rem_uses: int | None = max(0, max_uses - meta["uses"]) if max_uses > 0 else None
+                else:
+                    rem_sec = 0 if expires_at is not None else None
+                    rem_uses = 0 if max_uses > 0 else None
                 cmds = (
                     _build_join_commands(
                         hub_url,
@@ -2352,20 +2508,21 @@ class HubState:
                 )
                 items.append({
                     "code": code,
+                    "permanent": bool(meta.get("permanent", False)),
                     "status": st,
                     "uses": meta["uses"],
-                    "max_uses": meta["max_uses"],
+                    "max_uses": max_uses,
                     "remaining_uses": rem_uses,
                     "name_override": meta.get("name_override", ""),
                     "ttl_minutes": meta.get("ttl_minutes", 10),
                     "idle_minutes": meta.get("idle_minutes", 30),
                     "created_at": meta["created_at"],
-                    "expires_at": meta["expires_at"],
+                    "expires_at": expires_at,
                     "remaining_seconds": rem_sec,
                     "revoked_at": meta.get("revoked_at"),
                     "renew_count": int(meta.get("renew_count", 0)),
                     "last_renewed_at": meta.get("last_renewed_at"),
-                    "can_renew": st in ("active", "expired"),
+                    "can_renew": st in ("active", "expired") and expires_at is not None,
                     "registered_targets": list(meta.get("registered_targets", [])),
                     "commands": cmds,
                 })
@@ -2389,6 +2546,8 @@ class HubState:
                 return {"ok": False, "error": f"join code '{code}' has been revoked and cannot be renewed"}
             if st == "used":
                 return {"ok": False, "error": f"join code '{code}' is already used and cannot be renewed"}
+            if meta.get("expires_at") is None:
+                return {"ok": False, "error": f"join code '{code}' has no expiration and does not need renewal"}
 
             base_ts = max(float(meta["expires_at"]), now)
             meta["expires_at"] = base_ts + extend_minutes * 60
@@ -2410,11 +2569,12 @@ class HubState:
                 "idle_minutes": meta.get("idle_minutes", 30),
             }
 
-    def revoke_join_code(self, code: str) -> dict[str, Any]:
+    def revoke_join_code(self, code: str, disconnect_targets: bool = False) -> dict[str, Any]:
         code = (code or "").strip()
         if not code:
             return {"ok": False, "error": "code is required"}
         now = time.time()
+        targets_to_disconnect: list[str] = []
         with self.lock:
             self.cleanup_expired_codes()
             meta = self.join_codes.get(code)
@@ -2425,7 +2585,33 @@ class HubState:
                 return {"ok": False, "error": f"join code '{code}' is already {st}"}
             meta["revoked"] = True
             meta["revoked_at"] = now
-            return {"ok": True, "code": code, "status": "revoked"}
+            if self._is_persisted_code(meta):
+                self._save_persisted_codes_locked()
+            if disconnect_targets:
+                seen_ids: set[str] = set()
+                for entry in meta.get("registered_targets", []):
+                    aid = str(entry.get("agent_id") or "")
+                    if not aid or aid in seen_ids:
+                        continue
+                    ag = self.agents.get(aid)
+                    if ag is not None and ag.is_online(self.offline_after):
+                        seen_ids.add(aid)
+                        targets_to_disconnect.append(aid)
+
+        disconnected: list[dict[str, Any]] = []
+        for aid in targets_to_disconnect:
+            dres = self.disconnect_target(aid)
+            if dres.get("ok"):
+                disconnected.append({
+                    "agent_id": dres.get("agent_id", aid),
+                    "target": dres.get("target", ""),
+                })
+
+        res: dict[str, Any] = {"ok": True, "code": code, "status": "revoked"}
+        if disconnect_targets:
+            res["disconnected_targets"] = disconnected
+            res["disconnected_count"] = len(disconnected)
+        return res
 
     def purge_inactive_codes(self) -> int:
         now = time.time()
@@ -2435,8 +2621,13 @@ class HubState:
                 for code, meta in self.join_codes.items()
                 if self._join_code_status(meta, now) != "active"
             ]
+            removed_persisted = False
             for code in to_delete:
-                del self.join_codes[code]
+                meta = self.join_codes.pop(code, None)
+                if meta is not None and self._is_persisted_code(meta):
+                    removed_persisted = True
+            if removed_persisted:
+                self._save_persisted_codes_locked()
             return len(to_delete)
 
     def purge_offline_targets(self) -> int:
@@ -2529,8 +2720,8 @@ MCP_TOOLS = [
     {
         "name": "create_join_command",
         "description": (
-            "Generate a short-lived join code and one-line wget/curl commands to run inside a "
-            "TKE container or Linux server so it connects to this Hub."
+            "Generate a short-lived or long-lived (permanent) join code and one-line wget/curl commands "
+            "to run inside a TKE container or Linux server so it connects to this Hub."
         ),
         "inputSchema": {
             "type": "object",
@@ -2539,19 +2730,27 @@ MCP_TOOLS = [
                     "type": "string",
                     "description": "Optional logical target name override. If omitted, K8s Pod suffixes are stripped automatically.",
                 },
+                "permanent": {
+                    "type": "boolean",
+                    "description": (
+                        "Generate a long-lived permanent code: no expiration, no agent idle auto-exit, "
+                        "unlimited uses, persisted across Hub restarts, invalidated only by manual revocation."
+                    ),
+                    "default": False,
+                },
                 "ttl_minutes": {
                     "type": "integer",
-                    "description": "Code validity window in minutes (default 10).",
+                    "description": "Code validity window in minutes (default 10; set 0 for never-expiring).",
                     "default": 10,
                 },
                 "idle_minutes": {
                     "type": "integer",
-                    "description": "Auto-exit idle timeout for the remote agent in minutes (default 30).",
+                    "description": "Auto-exit idle timeout for the remote agent in minutes (default 30; set 0 to disable idle auto-exit).",
                     "default": 30,
                 },
                 "max_uses": {
                     "type": "integer",
-                    "description": "How many containers may register with this code (default 1).",
+                    "description": "How many containers/servers may register with this code (default 1; set 0 for unlimited uses until manually revoked).",
                     "default": 1,
                 },
             },
@@ -2684,7 +2883,12 @@ MCP_TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "code": {"type": "string", "description": "6-digit join code to revoke."},
+                "code": {"type": "string", "description": "Join code to revoke (6-digit temporary code or long-lived perm_* code)."},
+                "disconnect_targets": {
+                    "type": "boolean",
+                    "description": "Also disconnect online targets that registered using this code (default false).",
+                    "default": False,
+                },
             },
             "required": ["code"],
             "additionalProperties": False,
@@ -2692,11 +2896,11 @@ MCP_TOOLS = [
     },
     {
         "name": "renew_join_code",
-        "description": "Extend the expiration time of an unused, non-revoked join code by 30 minutes (or a specified number of minutes).",
+        "description": "Extend the expiration time of an unused, non-revoked temporary join code by 30 minutes (or a specified number of minutes).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "code": {"type": "string", "description": "6-digit join code to renew."},
+                "code": {"type": "string", "description": "Join code to renew."},
                 "extend_minutes": {
                     "type": "integer",
                     "description": "Minutes to extend validity by (default 30).",
@@ -2750,11 +2954,22 @@ def _build_join_commands(hub_url: str, code: str, name_override: str, idle_minut
 
 def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str) -> dict[str, Any]:
     if name == "create_join_command":
+        permanent = _parse_bool_value(args.get("permanent", False))
+        try:
+            ttl_val = _parse_optional_int(args.get("ttl_minutes"))
+            idle_val = _parse_optional_int(args.get("idle_minutes"))
+            max_uses_val = _parse_optional_int(args.get("max_uses"))
+        except (TypeError, ValueError):
+            return _tool_result(
+                {"ok": False, "error": "ttl_minutes, idle_minutes, and max_uses must be integers"},
+                is_error=True,
+            )
         info = state.create_join_code(
             name_override=str(args.get("name") or ""),
-            ttl_minutes=int(args.get("ttl_minutes", 10)),
-            idle_minutes=int(args.get("idle_minutes", 30)),
-            max_uses=int(args.get("max_uses", 1)),
+            ttl_minutes=ttl_val,
+            idle_minutes=idle_val,
+            max_uses=max_uses_val,
+            permanent=permanent,
         )
         cmds = _build_join_commands(
             hub_url,
@@ -2887,7 +3102,8 @@ def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str
 
     if name == "revoke_join_code":
         code = str(args.get("code") or "")
-        res = state.revoke_join_code(code)
+        disconnect_targets = _parse_bool_value(args.get("disconnect_targets", False))
+        res = state.revoke_join_code(code, disconnect_targets=disconnect_targets)
         return _tool_result(res, is_error=not bool(res.get("ok", False)))
 
     if name == "renew_join_code":
@@ -3387,11 +3603,21 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         if data is None:
             return
 
+        permanent = _parse_bool_value(data.get("permanent", False))
+        try:
+            ttl_val = _parse_optional_int(data.get("ttl_minutes"))
+            idle_val = _parse_optional_int(data.get("idle_minutes"))
+            max_uses_val = _parse_optional_int(data.get("max_uses"))
+        except (TypeError, ValueError):
+            self._send_json(400, {"ok": False, "error": "ttl_minutes, idle_minutes, and max_uses must be integers"})
+            return
+
         info = self.state.create_join_code(
             name_override=str(data.get("name") or ""),
-            ttl_minutes=int(data.get("ttl_minutes", 10)),
-            idle_minutes=int(data.get("idle_minutes", 30)),
-            max_uses=int(data.get("max_uses", 1)),
+            ttl_minutes=ttl_val,
+            idle_minutes=idle_val,
+            max_uses=max_uses_val,
+            permanent=permanent,
         )
         hub_url = self._public_hub_url()
         cmds = _build_join_commands(hub_url, info["code"], info["name_override"], info["idle_minutes"])
@@ -3401,7 +3627,8 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         data = self._read_admin_json()
         if data is None:
             return
-        res = self.state.revoke_join_code(str(data.get("code") or ""))
+        disconnect_targets = _parse_bool_value(data.get("disconnect_targets", False))
+        res = self.state.revoke_join_code(str(data.get("code") or ""), disconnect_targets=disconnect_targets)
         self._send_json(200 if res.get("ok") else 400, res)
 
     def _handle_admin_renew_code(self) -> None:
@@ -3541,7 +3768,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             runtime = kv.get("runtime", "sh")
             cwd = _b64_decode(kv.get("cwd_b64", "")) or kv.get("cwd", "/")
             user = kv.get("user", "")
-            idle_raw = kv.get("idle_minutes", "")
+            idle_raw = kv.get("idle_minutes", "").strip()
             idle_minutes = int(idle_raw) if idle_raw.isdigit() else None
         else:
             try:
@@ -3558,7 +3785,10 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             cwd = str(data.get("cwd") or "/")
             user = str(data.get("user") or "")
             idle_val = data.get("idle_minutes")
-            idle_minutes = int(idle_val) if idle_val is not None else None
+            try:
+                idle_minutes = _parse_optional_int(idle_val)
+            except (TypeError, ValueError):
+                idle_minutes = None
 
         rec, err = self.state.register_agent(
             code=code,
@@ -3988,6 +4218,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional reusable join key (disabled by default).",
     )
     parser.add_argument(
+        "--codes-file",
+        default=os.environ.get("MCP_HUB_CODES_FILE", ""),
+        help="Path to JSON file for persisting permanent join codes across restarts (default: <hub_dir>/.join_codes.json; set 'off' to disable).",
+    )
+    parser.add_argument(
         "--offline-after",
         type=int,
         default=int(os.environ.get("MCP_HUB_OFFLINE_AFTER", "45")),
@@ -4131,6 +4366,14 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"[{SERVER_NAME}] Cloudflare Tunnel configuration error: {exc}\n")
         return 1
 
+    codes_file_arg = args.codes_file.strip()
+    if codes_file_arg.lower() in ("off", "none", "disabled", "0", "false"):
+        codes_file_path: Path | None = None
+    elif codes_file_arg:
+        codes_file_path = Path(codes_file_arg)
+    else:
+        codes_file_path = BASE_DIR / ".join_codes.json"
+
     state = HubState(
         token=token,
         public_url=args.public_url,
@@ -4140,6 +4383,7 @@ def main(argv: list[str] | None = None) -> int:
         github_repo=args.github_repo,
         github_token=args.github_token,
         tls_enabled=ssl_ctx is not None,
+        codes_file=codes_file_path,
     )
     server = OpsHubServer((args.host, args.port), state, ssl_context=ssl_ctx)
     actual_port = server.server_address[1]

@@ -226,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hub", required=True)
     parser.add_argument("--code", required=True)
     parser.add_argument("--name", default="")
-    parser.add_argument("--idle", type=int, default=30)
+    parser.add_argument("--idle", type=int, default=None)
     parser.add_argument("--workdir", default="")
     parser.add_argument("--insecure", action="store_true")
     args = parser.parse_args(argv)
@@ -255,8 +255,9 @@ def main(argv: list[str] | None = None) -> int:
         "runtime": f"python-{platform.python_version()}",
         "cwd": os.getcwd(),
         "user": user,
-        "idle_minutes": args.idle,
     }
+    if args.idle is not None:
+        reg_payload["idle_minutes"] = args.idle
 
     status, resp, raw_err = _http_json(
         f"{hub}/api/agent/register?proto=json",
@@ -273,16 +274,24 @@ def main(argv: list[str] | None = None) -> int:
     agent_id = resp["agent_id"]
     agent_token = resp["agent_token"]
     target_name = resp["target_name"]
-    idle_seconds = max(60, int(resp.get("idle_minutes", args.idle)) * 60)
+    raw_idle = resp.get("idle_minutes")
+    if raw_idle is None:
+        raw_idle = 30 if args.idle is None else args.idle
+    idle_minutes = int(raw_idle)
+    idle_seconds = 0 if idle_minutes <= 0 else max(60, idle_minutes * 60)
+    idle_label = "never" if idle_seconds <= 0 else f"{idle_minutes}m"
 
-    print(f"REGISTERED target={target_name} id={agent_id} runtime={reg_payload['runtime']}", flush=True)
+    print(
+        f"REGISTERED target={target_name} id={agent_id} runtime={reg_payload['runtime']} idle={idle_label}",
+        flush=True,
+    )
 
     last_task_at = time.monotonic()
     consecutive_errors = 0
 
     try:
         while not _STOP_REQUESTED:
-            if (time.monotonic() - last_task_at) >= idle_seconds:
+            if idle_seconds > 0 and (time.monotonic() - last_task_at) >= idle_seconds:
                 print(f"IDLE_TIMEOUT exiting after {idle_seconds}s", flush=True)
                 break
 
@@ -302,10 +311,10 @@ def main(argv: list[str] | None = None) -> int:
                 break
             if poll_status != 200 or not isinstance(poll_data, dict):
                 consecutive_errors += 1
-                if consecutive_errors >= 12:
+                if idle_seconds > 0 and consecutive_errors >= 12:
                     print("TOO_MANY_POLL_ERRORS exiting", file=sys.stderr, flush=True)
                     break
-                time.sleep(min(10, consecutive_errors * 2))
+                time.sleep(min(30 if idle_seconds <= 0 else 10, consecutive_errors * 2))
                 continue
 
             consecutive_errors = 0

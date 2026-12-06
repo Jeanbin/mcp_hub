@@ -100,6 +100,10 @@
       border-color: var(--primary);
       box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.18);
     }
+    input:disabled, select:disabled, textarea:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
 
     .btn {
       display: inline-flex;
@@ -286,6 +290,7 @@
     .badge-expired, .badge-offline { background: var(--slate-bg); color: #cbd5e1; }
     .badge-revoked { background: var(--rose-bg); color: #fda4af; }
     .badge-warn { background: var(--amber-bg); color: #fcd34d; }
+    .badge-perm { background: rgba(99, 102, 241, 0.22); color: #c7d2fe; }
 
     /* Table */
     .table-wrap { overflow-x: auto; }
@@ -311,6 +316,11 @@
       font-weight: 700;
       letter-spacing: 0.08em;
       color: #e2e8f0;
+    }
+    .code-chip.code-perm {
+      font-size: 13px;
+      letter-spacing: 0.03em;
+      word-break: break-all;
     }
     .subtext { font-size: 12px; color: var(--text-muted); }
     .actions-cell { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -525,8 +535,14 @@
     <section id="tab-codes" class="tab-panel">
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">生成新接入码</h2>
-          <span class="subtext">生成后有效期与使用次数受服务端实时管控，使用完或过期自动保留记录便于追溯</span>
+          <div>
+            <h2 class="card-title">生成新接入码</h2>
+            <div id="createCodeHint" class="subtext">临时码默认 10 分钟过期、Agent 空闲 30 分钟自动退出（各项填 0 可单独取消限制）</div>
+          </div>
+          <div id="codeTypeToggle" class="filter-pills">
+            <button type="button" class="pill-btn active" data-code-type="temp">临时码</button>
+            <button type="button" class="pill-btn" data-code-type="permanent">长效码</button>
+          </div>
         </div>
         <form id="createCodeForm" class="form-grid">
           <div class="field">
@@ -535,24 +551,25 @@
           </div>
           <div class="field">
             <label for="codeTtlInput">有效期（分钟）</label>
-            <input id="codeTtlInput" type="number" min="1" max="1440" value="10" />
+            <input id="codeTtlInput" type="number" min="0" max="1440" value="10" />
           </div>
           <div class="field">
             <label for="codeIdleInput">空闲自动退出（分钟）</label>
-            <input id="codeIdleInput" type="number" min="1" max="1440" value="30" />
+            <input id="codeIdleInput" type="number" min="0" max="1440" value="30" />
           </div>
           <div class="field">
             <label for="codeMaxUsesInput">可用次数</label>
-            <input id="codeMaxUsesInput" type="number" min="1" max="100" value="1" />
+            <input id="codeMaxUsesInput" type="number" min="0" max="100" value="1" />
           </div>
-          <button type="submit" class="btn btn-primary">生成接入码</button>
+          <button id="createCodeSubmitBtn" type="submit" class="btn btn-primary">生成接入码</button>
         </form>
 
         <div id="createdCodeBanner" class="cmd-banner hidden">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-            <div>
-              <strong>新接入码已生成：</strong>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <strong id="createdCodeTitle">新接入码已生成：</strong>
               <span id="createdCodeValue" class="code-chip"></span>
+              <span id="createdCodeTypeBadge" class="badge badge-perm hidden">长效码 · 无有效期 · 无空闲退出 · 仅手动撤销</span>
             </div>
             <button id="closeCreatedBannerBtn" type="button" class="btn btn-sm btn-ghost">收起</button>
           </div>
@@ -952,6 +969,8 @@
       token: localStorage.getItem(TOKEN_KEY) || "",
       activeTab: "codes",
       codeFilter: "",
+      codeCreateMode: "temp",
+      savedTempForm: { ttl: "10", idle: "30", maxUses: "1" },
       includeOffline: true,
       overview: null,
       codesData: { summary: {}, codes: [] },
@@ -1156,17 +1175,32 @@
       const elapsedSec = Math.floor((Date.now() - state.renderedAtMs) / 1000);
 
       tbody.innerHTML = codes.map((c) => {
-        const targetsHtml = (c.registered_targets && c.registered_targets.length)
-          ? c.registered_targets.map((t) =>
-              `<div><strong>${escapeHtml(t.name)}</strong> <span class="subtext">(${escapeHtml(t.remote_ip || "-")})</span></div>`
-            ).join("")
-          : `<span class="subtext">-</span>`;
+        const isNoExpire = c.expires_at === null || c.expires_at === undefined;
+        const isPermanent = Boolean(c.permanent);
+        const isUnlimitedUses = Number(c.max_uses) === 0;
+        const isNoIdle = Number(c.idle_minutes) === 0;
+
+        const regList = Array.isArray(c.registered_targets) ? c.registered_targets : [];
+        let targetsHtml = `<span class="subtext">-</span>`;
+        if (regList.length) {
+          const shown = regList.slice(-5);
+          const extraNote = regList.length > 5
+            ? `<div class="subtext">共 ${escapeHtml(regList.length)} 次接入（显示最近 5 条）</div>`
+            : "";
+          targetsHtml = shown.map((t) =>
+            `<div><strong>${escapeHtml(t.name)}</strong> <span class="subtext">(${escapeHtml(t.remote_ip || "-")})</span></div>`
+          ).join("") + extraNote;
+        }
 
         let ttlHtml = `<span class="subtext">-</span>`;
         const renewNote = c.renew_count > 0 ? `<div class="subtext">已续期 ${escapeHtml(c.renew_count)} 次</div>` : "";
         if (c.status === "active") {
-          const rem = Math.max(0, (c.remaining_seconds || 0) - elapsedSec);
-          ttlHtml = `<span class="mono" data-rem-base="${escapeHtml(c.remaining_seconds)}">${escapeHtml(formatDuration(rem))}</span><div class="subtext">有效期 ${escapeHtml(c.ttl_minutes)}m</div>${renewNote}`;
+          if (isNoExpire) {
+            ttlHtml = `<span class="badge badge-perm">永不过期</span><div class="subtext">仅手动撤销</div>`;
+          } else {
+            const rem = Math.max(0, (c.remaining_seconds || 0) - elapsedSec);
+            ttlHtml = `<span class="mono" data-rem-base="${escapeHtml(c.remaining_seconds)}">${escapeHtml(formatDuration(rem))}</span><div class="subtext">有效期 ${escapeHtml(c.ttl_minutes)}m</div>${renewNote}`;
+          }
         } else if (c.status === "revoked" && c.revoked_at) {
           ttlHtml = `<span class="subtext">撤销于 ${escapeHtml(formatTime(c.revoked_at))}</span>${renewNote}`;
         } else if (c.status === "used") {
@@ -1180,21 +1214,31 @@
           actions.push(`<button type="button" class="btn btn-sm btn-emerald" data-copy-wget="${escapeHtml(c.code)}">复制 wget</button>`);
           actions.push(`<button type="button" class="btn btn-sm btn-ghost" data-copy-curl="${escapeHtml(c.code)}">复制 curl</button>`);
         }
-        if (c.can_renew || c.status === "active" || (c.status === "expired" && c.uses < c.max_uses)) {
+        if (c.can_renew) {
           actions.push(`<button type="button" class="btn btn-sm btn-primary" data-renew-code="${escapeHtml(c.code)}">续期 +30m</button>`);
         }
         if (c.status === "active") {
           actions.push(`<button type="button" class="btn btn-sm btn-danger" data-revoke-code="${escapeHtml(c.code)}">撤销</button>`);
         }
 
+        const permBadge = isPermanent
+          ? `<span class="badge badge-perm" style="margin-left:6px;">长效</span>`
+          : (isNoExpire ? `<span class="badge badge-perm" style="margin-left:6px;">永不过期</span>` : "");
+        const usesHtml = isUnlimitedUses
+          ? `<span class="mono">${escapeHtml(c.uses)} / ∞</span><div class="subtext">不限次数</div>`
+          : `<span class="mono">${escapeHtml(c.uses)} / ${escapeHtml(c.max_uses)}</span>`;
+        const idleSubHtml = isNoIdle
+          ? `<div class="subtext" style="color:#a5b4fc;">无空闲退出</div>`
+          : `<div class="subtext">空闲 ${escapeHtml(c.idle_minutes)} 分钟</div>`;
+
         return `
           <tr>
-            <td><span class="code-chip">${escapeHtml(c.code)}</span></td>
+            <td><div style="display:flex; align-items:center; flex-wrap:wrap; gap:4px;"><span class="code-chip${isNoExpire ? " code-perm" : ""}">${escapeHtml(c.code)}</span>${permBadge}</div></td>
             <td>${statusBadge(c.status)}</td>
-            <td><span class="mono">${escapeHtml(c.uses)} / ${escapeHtml(c.max_uses)}</span></td>
+            <td>${usesHtml}</td>
             <td>
               <div>${c.name_override ? `<code>${escapeHtml(c.name_override)}</code>` : `<span class="subtext">自动识别</span>`}</div>
-              <div class="subtext">空闲 ${escapeHtml(c.idle_minutes)} 分钟</div>
+              ${idleSubHtml}
             </td>
             <td>${ttlHtml}</td>
             <td>${targetsHtml}</td>
@@ -1228,9 +1272,15 @@
           `
           : `<span class="subtext">已离线</span>`;
 
-        const idleRemHtml = isOnline
-          ? `<span class="mono" data-rem-base="${escapeHtml(t.idle_remaining_seconds ?? 0)}">${escapeHtml(formatDuration(t.idle_remaining_seconds ?? 0))}</span><div class="subtext">空闲超时 ${escapeHtml(t.idle_minutes)}m</div>`
-          : `<span class="subtext">-</span>`;
+        const noIdle = Number(t.idle_minutes) <= 0;
+        const idleRemHtml = !isOnline
+          ? `<span class="subtext">-</span>`
+          : (noIdle
+              ? `<span class="badge badge-perm">无空闲退出</span><div class="subtext">仅手动断开</div>`
+              : `<span class="mono" data-rem-base="${escapeHtml(t.idle_remaining_seconds ?? 0)}">${escapeHtml(formatDuration(t.idle_remaining_seconds ?? 0))}</span><div class="subtext">空闲超时 ${escapeHtml(t.idle_minutes)}m</div>`);
+        const heartbeatIdleSub = noIdle
+          ? `<div class="subtext" style="color:#a5b4fc;">无空闲退出</div>`
+          : `<div class="subtext">空闲 ${escapeHtml(t.idle_minutes)}m</div>`;
 
         return `
           <tr>
@@ -1253,7 +1303,7 @@
             </td>
             <td>
               <div>${escapeHtml(t.last_seen_seconds_ago)}s 前</div>
-              <div class="subtext">空闲 ${escapeHtml(t.idle_minutes)}m</div>
+              ${heartbeatIdleSub}
             </td>
             <td>${idleRemHtml}</td>
             <td><div class="actions-cell">${actions}</div></td>
@@ -1574,23 +1624,101 @@
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
 
+    function parseNonNegInt(raw, fallback) {
+      const s = String(raw ?? "").trim();
+      if (s === "") return fallback;
+      const n = Number(s);
+      return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : fallback;
+    }
+
+    function setCodeCreateMode(mode) {
+      const nextMode = mode === "permanent" ? "permanent" : "temp";
+      if (state.codeCreateMode === "temp" && nextMode === "permanent") {
+        state.savedTempForm = {
+          ttl: $("codeTtlInput").value,
+          idle: $("codeIdleInput").value,
+          maxUses: $("codeMaxUsesInput").value
+        };
+      }
+      state.codeCreateMode = nextMode;
+      document.querySelectorAll("#codeTypeToggle [data-code-type]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.codeType === nextMode);
+      });
+
+      const isPerm = nextMode === "permanent";
+      $("codeTtlInput").disabled = isPerm;
+      $("codeIdleInput").disabled = isPerm;
+      $("codeMaxUsesInput").disabled = isPerm;
+      if (isPerm) {
+        $("codeTtlInput").value = "";
+        $("codeIdleInput").value = "";
+        $("codeMaxUsesInput").value = "";
+        $("codeTtlInput").placeholder = "永不过期";
+        $("codeIdleInput").placeholder = "无空闲退出";
+        $("codeMaxUsesInput").placeholder = "不限次数";
+        $("createCodeSubmitBtn").textContent = "生成长效码";
+        $("createCodeHint").textContent = "长效码无有效期、无空闲退出、不限使用次数，重启 Hub 仍保留，仅手动撤销后失效";
+      } else {
+        $("codeTtlInput").placeholder = "";
+        $("codeIdleInput").placeholder = "";
+        $("codeMaxUsesInput").placeholder = "";
+        $("codeTtlInput").value = state.savedTempForm.ttl ?? "10";
+        $("codeIdleInput").value = state.savedTempForm.idle ?? "30";
+        $("codeMaxUsesInput").value = state.savedTempForm.maxUses ?? "1";
+        $("createCodeSubmitBtn").textContent = "生成接入码";
+        $("createCodeHint").textContent = "临时码默认 10 分钟过期、Agent 空闲 30 分钟自动退出（各项填 0 可单独取消限制）";
+      }
+    }
+
+    document.querySelectorAll("#codeTypeToggle [data-code-type]").forEach((btn) => {
+      btn.addEventListener("click", () => setCodeCreateMode(btn.dataset.codeType));
+    });
+
     $("createCodeForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
+        const isPerm = state.codeCreateMode === "permanent";
+        const payload = isPerm
+          ? {
+              name: $("codeNameInput").value.trim(),
+              permanent: true,
+              ttl_minutes: 0,
+              idle_minutes: 0,
+              max_uses: 0
+            }
+          : {
+              name: $("codeNameInput").value.trim(),
+              permanent: false,
+              ttl_minutes: parseNonNegInt($("codeTtlInput").value, 10),
+              idle_minutes: parseNonNegInt($("codeIdleInput").value, 30),
+              max_uses: parseNonNegInt($("codeMaxUsesInput").value, 1)
+            };
         const res = await apiFetch("/api/admin/code", {
           method: "POST",
-          body: JSON.stringify({
-            name: $("codeNameInput").value.trim(),
-            ttl_minutes: Number($("codeTtlInput").value || 10),
-            idle_minutes: Number($("codeIdleInput").value || 30),
-            max_uses: Number($("codeMaxUsesInput").value || 1)
-          })
+          body: JSON.stringify(payload)
         });
+        const isRespPerm = Boolean(res.permanent);
+        const isNoExpire = res.expires_at === null || res.expires_at === undefined;
+        $("createdCodeTitle").textContent = isRespPerm ? "新长效码已生成：" : "新接入码已生成：";
         $("createdCodeValue").textContent = res.code;
+        $("createdCodeValue").classList.toggle("code-perm", isNoExpire);
+        if (isRespPerm) {
+          $("createdCodeTypeBadge").textContent = "长效码 · 无有效期 · 无空闲退出 · 仅手动撤销";
+          $("createdCodeTypeBadge").classList.remove("hidden");
+        } else if (isNoExpire || Number(res.idle_minutes) === 0 || Number(res.max_uses) === 0) {
+          const tags = [];
+          if (isNoExpire) tags.push("永不过期");
+          if (Number(res.idle_minutes) === 0) tags.push("无空闲退出");
+          if (Number(res.max_uses) === 0) tags.push("不限次数");
+          $("createdCodeTypeBadge").textContent = tags.join(" · ");
+          $("createdCodeTypeBadge").classList.remove("hidden");
+        } else {
+          $("createdCodeTypeBadge").classList.add("hidden");
+        }
         $("createdWgetCmd").textContent = res.commands?.wget || "";
         $("createdCurlCmd").textContent = res.commands?.curl || "";
         $("createdCodeBanner").classList.remove("hidden");
-        toast(`已生成接入码 ${res.code}`);
+        toast(isRespPerm ? `已生成长效接入码 ${res.code}` : `已生成接入码 ${res.code}`);
         await refreshAll();
       } catch (err) {
         toast(`生成失败: ${err.message}`, "err");
@@ -1646,13 +1774,28 @@
         return;
       }
       if (revCode) {
+        const item = (state.codesData.codes || []).find((x) => x.code === revCode);
+        const regIds = new Set(((item && item.registered_targets) || []).map((t) => t.agent_id));
+        const onlineTargets = (state.targetsData.targets || []).filter((t) => t.status === "online" && regIds.has(t.agent_id));
         if (!confirm(`确认立即撤销接入码 ${revCode}？撤销后将不可再用于注册。`)) return;
+        let disconnectTargets = false;
+        if (onlineTargets.length > 0) {
+          const names = onlineTargets.map((t) => t.name).slice(0, 5).join(", ");
+          const more = onlineTargets.length > 5 ? ` 等 ${onlineTargets.length} 台` : "";
+          disconnectTargets = confirm(
+            `该接入码当前有 ${onlineTargets.length} 台在线目标（${names}${more}）。\n\n点击「确定」同时断开这些在线目标；点击「取消」仅撤销接入码并保留现有连接。`
+          );
+        }
         try {
-          await apiFetch("/api/admin/codes/revoke", {
+          const res = await apiFetch("/api/admin/codes/revoke", {
             method: "POST",
-            body: JSON.stringify({ code: revCode })
+            body: JSON.stringify({ code: revCode, disconnect_targets: disconnectTargets })
           });
-          toast(`已撤销接入码 ${revCode}`);
+          if (disconnectTargets && res.disconnected_count > 0) {
+            toast(`已撤销接入码 ${revCode}，并断开 ${res.disconnected_count} 台在线目标`);
+          } else {
+            toast(`已撤销接入码 ${revCode}`);
+          }
           await refreshAll();
         } catch (err) {
           toast(`撤销失败: ${err.message}`, "err");

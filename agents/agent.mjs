@@ -24,13 +24,16 @@ function extractErrorMessage(data, raw) {
 }
 
 function parseArgs(argv) {
-  const args = { hub: "", code: "", name: "", idle: 30, workdir: "", insecure: false };
+  const args = { hub: "", code: "", name: "", idle: null, workdir: "", insecure: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--hub" && i + 1 < argv.length) { args.hub = argv[++i]; }
     else if (a === "--code" && i + 1 < argv.length) { args.code = argv[++i]; }
     else if (a === "--name" && i + 1 < argv.length) { args.name = argv[++i]; }
-    else if (a === "--idle" && i + 1 < argv.length) { args.idle = parseInt(argv[++i], 10) || 30; }
+    else if (a === "--idle" && i + 1 < argv.length) {
+      const parsed = parseInt(argv[++i], 10);
+      if (!Number.isNaN(parsed)) args.idle = parsed;
+    }
     else if (a === "--workdir" && i + 1 < argv.length) { args.workdir = argv[++i]; }
     else if (a === "--insecure") { args.insecure = true; }
   }
@@ -252,8 +255,10 @@ async function main() {
     runtime: `node-${process.version}`,
     cwd: process.cwd(),
     user: username,
-    idle_minutes: args.idle,
   };
+  if (args.idle !== null) {
+    regPayload.idle_minutes = args.idle;
+  }
 
   const reg = await httpJson(`${hub}/api/agent/register?proto=json`, {
     method: "POST",
@@ -269,15 +274,20 @@ async function main() {
   }
 
   const { agent_id, agent_token, target_name, idle_minutes } = reg.data;
-  const idleMs = Math.max(60, Number(idle_minutes || args.idle) * 60) * 1000;
-  console.log(`REGISTERED target=${target_name} id=${agent_id} runtime=${regPayload.runtime}`);
+  const rawIdle = idle_minutes !== undefined && idle_minutes !== null
+    ? Number(idle_minutes)
+    : (args.idle !== null ? args.idle : 30);
+  const idleMin = Number.isFinite(rawIdle) ? rawIdle : 30;
+  const idleMs = idleMin <= 0 ? 0 : Math.max(60, idleMin * 60) * 1000;
+  const idleLabel = idleMs <= 0 ? "never" : `${idleMin}m`;
+  console.log(`REGISTERED target=${target_name} id=${agent_id} runtime=${regPayload.runtime} idle=${idleLabel}`);
 
   let lastTaskAt = Date.now();
   let consecutiveErrors = 0;
 
   try {
     while (!stopRequested) {
-      if (Date.now() - lastTaskAt >= idleMs) {
+      if (idleMs > 0 && Date.now() - lastTaskAt >= idleMs) {
         console.log(`IDLE_TIMEOUT exiting after ${Math.floor(idleMs / 1000)}s`);
         break;
       }
@@ -299,11 +309,12 @@ async function main() {
       }
       if (poll.status !== 200 || !poll.data || typeof poll.data !== "object") {
         consecutiveErrors += 1;
-        if (consecutiveErrors >= 12) {
+        if (idleMs > 0 && consecutiveErrors >= 12) {
           console.error("TOO_MANY_POLL_ERRORS exiting");
           break;
         }
-        await sleepMs(Math.min(10000, consecutiveErrors * 2000));
+        const maxBackoff = idleMs <= 0 ? 30000 : 10000;
+        await sleepMs(Math.min(maxBackoff, consecutiveErrors * 2000));
         continue;
       }
 

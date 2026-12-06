@@ -4,7 +4,7 @@
 HUB=""
 CODE=""
 NAME=""
-IDLE="30"
+IDLE=""
 WORKDIR=""
 INSECURE="0"
 
@@ -315,8 +315,10 @@ arch=$ARCH_INFO
 runtime=posix-sh
 cwd_b64=$CWD_B64
 user=$USER_NAME
-idle_minutes=$IDLE
 EOF
+if [ -n "$IDLE" ]; then
+  printf 'idle_minutes=%s\n' "$IDLE" >> "$REG_BODY"
+fi
 
 REG_CODE=$(http_req POST "${HUB}/api/agent/register?proto=line" "$REG_OUT" "$REG_BODY" "" 15)
 STATUS_VAL=$(kv_get "$REG_OUT" "STATUS")
@@ -336,12 +338,21 @@ AGENT_ID=$(kv_get "$REG_OUT" "AGENT_ID")
 AGENT_TOKEN=$(kv_get "$REG_OUT" "AGENT_TOKEN")
 TARGET_NAME=$(kv_get "$REG_OUT" "TARGET_NAME")
 IDLE_MIN=$(kv_get "$REG_OUT" "IDLE_MINUTES")
-[ -z "$IDLE_MIN" ] && IDLE_MIN="$IDLE"
-IDLE_SEC=$((IDLE_MIN * 60))
-[ "$IDLE_SEC" -lt 60 ] && IDLE_SEC=60
+[ -z "$IDLE_MIN" ] && IDLE_MIN="${IDLE:-30}"
+case "$IDLE_MIN" in
+  ''|*[!0-9]*) IDLE_MIN=30 ;;
+esac
+if [ "$IDLE_MIN" -le 0 ]; then
+  IDLE_SEC=0
+  IDLE_LABEL="never"
+else
+  IDLE_SEC=$((IDLE_MIN * 60))
+  [ "$IDLE_SEC" -lt 60 ] && IDLE_SEC=60
+  IDLE_LABEL="${IDLE_MIN}m"
+fi
 
 REGISTERED=1
-echo "REGISTERED target=$TARGET_NAME id=$AGENT_ID runtime=posix-sh"
+echo "REGISTERED target=$TARGET_NAME id=$AGENT_ID runtime=posix-sh idle=$IDLE_LABEL"
 
 LAST_TASK_TS=$(date +%s)
 CONSEC_ERR=0
@@ -350,10 +361,12 @@ RES_BODY="${TMP_DIR}/res_body.txt"
 RES_OUT="${TMP_DIR}/res_out.txt"
 
 while [ "$STOP_REQUESTED" = "0" ]; do
-  NOW_TS=$(date +%s)
-  if [ $((NOW_TS - LAST_TASK_TS)) -ge "$IDLE_SEC" ]; then
-    echo "IDLE_TIMEOUT exiting after ${IDLE_SEC}s"
-    break
+  if [ "$IDLE_SEC" -gt 0 ]; then
+    NOW_TS=$(date +%s)
+    if [ $((NOW_TS - LAST_TASK_TS)) -ge "$IDLE_SEC" ]; then
+      echo "IDLE_TIMEOUT exiting after ${IDLE_SEC}s"
+      break
+    fi
   fi
 
   PCODE=$(http_req GET "${HUB}/api/agent/poll?id=${AGENT_ID}&wait=25&proto=line" "$POLL_OUT" "" "$AGENT_TOKEN" 35)
@@ -367,11 +380,15 @@ while [ "$STOP_REQUESTED" = "0" ]; do
   fi
   if [ "$PCODE" != "200" ]; then
     CONSEC_ERR=$((CONSEC_ERR + 1))
-    if [ "$CONSEC_ERR" -ge 12 ]; then
+    if [ "$IDLE_SEC" -gt 0 ] && [ "$CONSEC_ERR" -ge 12 ]; then
       echo "TOO_MANY_POLL_ERRORS exiting" >&2
       break
     fi
-    sleep 3
+    if [ "$IDLE_SEC" -le 0 ] && [ "$CONSEC_ERR" -ge 5 ]; then
+      sleep 15
+    else
+      sleep 3
+    fi
     continue
   fi
 

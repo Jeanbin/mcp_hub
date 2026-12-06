@@ -2,6 +2,8 @@ __pycache__/
 *.py[cod]
 *$py.class
 .update_backup/
+.tls/
+.join_codes.json
 *.zip
 *.tar.gz
 *.tgz

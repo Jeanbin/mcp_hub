@@ -2876,6 +2876,363 @@ sys.exit(0)
         self.assertIn("MCP_HUB_CF_TUNNEL=off\n", t4)
         self.assertIn("MCP_HUB_PORT=8787\n", t4)
 
+    def test_permanent_join_code_lifecycle_agents_and_persistence(self) -> None:
+        admin_hdrs = {
+            "Authorization": f"Bearer {self.admin_token}",
+            "Content-Type": "application/json",
+        }
+
+        # 1. Create permanent join code via MCP tool (even if schema defaults are also sent)
+        created = self._tool_call(
+            "create_join_command",
+            {
+                "name": "perm-svc",
+                "permanent": True,
+                "ttl_minutes": 10,
+                "idle_minutes": 30,
+                "max_uses": 1,
+            },
+        )
+        self.assertFalse(created["isError"])
+        cdata = created["data"]
+        perm_code = cdata["code"]
+        self.assertTrue(perm_code.startswith("perm_"))
+        self.assertGreaterEqual(len(perm_code), 20)
+        self.assertTrue(cdata["permanent"])
+        self.assertEqual(cdata["ttl_minutes"], 0)
+        self.assertEqual(cdata["idle_minutes"], 0)
+        self.assertEqual(cdata["max_uses"], 0)
+        self.assertIsNone(cdata["expires_at"])
+        self.assertIn(f"--code {perm_code}", cdata["commands"]["wget"])
+        self.assertIn("--idle 0", cdata["commands"]["wget"])
+        self.assertIn("--idle 0", cdata["commands"]["curl"])
+
+        # 2. Verify list_join_codes fields and that permanent codes cannot be renewed
+        listed = self._tool_call("list_join_codes", {})["data"]
+        by_code = {item["code"]: item for item in listed["codes"]}
+        pitem = by_code[perm_code]
+        self.assertEqual(pitem["status"], "active")
+        self.assertTrue(pitem["permanent"])
+        self.assertEqual(pitem["max_uses"], 0)
+        self.assertIsNone(pitem["expires_at"])
+        self.assertIsNone(pitem["remaining_seconds"])
+        self.assertIsNone(pitem["remaining_uses"])
+        self.assertFalse(pitem["can_renew"])
+
+        renew_fail = self._tool_call("renew_join_code", {"code": perm_code})
+        self.assertTrue(renew_fail["isError"])
+        self.assertIn("no expiration", renew_fail["data"]["error"])
+
+        # Permanent code stays active even if created 30 days ago
+        with self.state.lock:
+            self.state.join_codes[perm_code]["created_at"] = time.time() - 30 * 86400
+            self.state.cleanup_expired_codes()
+            self.assertIn(perm_code, self.state.join_codes)
+
+        # 3. Connect multiple real agents (Python without --idle, Node with --idle 0) using the SAME permanent code
+        tmp_parent = Path(tempfile.mkdtemp(prefix="mcp_test_perm_"))
+        self.temp_dirs.append(tmp_parent)
+        py_wd = tmp_parent / "ops-agent-perm-py"
+        py_wd.mkdir(parents=True)
+        py_proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT_DIR / "agents" / "agent.py"),
+                "--hub",
+                self.base_url,
+                "--code",
+                perm_code,
+                "--workdir",
+                str(py_wd),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.spawned_procs.append(py_proc)
+
+        py_tgt = self._wait_for_target("perm-svc")
+        self.assertEqual(py_tgt["idle_minutes"], 0)
+        self.assertIsNone(py_tgt["idle_remaining_seconds"])
+        self.assertIsNone(py_tgt["idle_expires_at"])
+
+        py_exec = self._tool_call("exec_cmd", {"target": "perm-svc", "cmd": "echo perm_py_ok"})
+        self.assertFalse(py_exec["isError"])
+        self.assertIn("perm_py_ok", py_exec["data"]["stdout"])
+
+        node_proc = None
+        node_wd = tmp_parent / "ops-agent-perm-node"
+        if shutil.which("node"):
+            node_wd.mkdir(parents=True)
+            node_proc = subprocess.Popen(
+                [
+                    "node",
+                    str(ROOT_DIR / "agents" / "agent.mjs"),
+                    "--hub",
+                    self.base_url,
+                    "--code",
+                    perm_code,
+                    "--idle",
+                    "0",
+                    "--workdir",
+                    str(node_wd),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.spawned_procs.append(node_proc)
+
+            node_tgt = self._wait_for_target("perm-svc-2")
+            self.assertEqual(node_tgt["idle_minutes"], 0)
+            self.assertIsNone(node_tgt["idle_remaining_seconds"])
+            self.assertIsNone(node_tgt["idle_expires_at"])
+
+            node_exec = self._tool_call("exec_cmd", {"target": "perm-svc-2", "cmd": "echo perm_node_ok"})
+            self.assertFalse(node_exec["isError"])
+            self.assertIn("perm_node_ok", node_exec["data"]["stdout"])
+
+        # Line protocol registration without idle_minutes also inherits IDLE_MINUTES=0
+        sh_proc = None
+        sh_wd = tmp_parent / "ops-agent-perm-sh"
+        sh_bin = self._find_posix_sh()
+        if sh_bin and shutil.which("curl"):
+            sh_wd.mkdir(parents=True)
+            sh_env = dict(os.environ)
+            sh_dir = str(Path(sh_bin).resolve().parent)
+            sh_env["PATH"] = f"{sh_dir}{os.pathsep}{sh_env.get('PATH', '')}"
+            sh_proc = subprocess.Popen(
+                [
+                    sh_bin,
+                    self._to_posix_path(ROOT_DIR / "agents" / "agent.sh"),
+                    "--hub",
+                    self.base_url,
+                    "--code",
+                    perm_code,
+                    "--name",
+                    "perm-sh",
+                    "--workdir",
+                    self._to_posix_path(sh_wd),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=sh_env,
+            )
+            self.spawned_procs.append(sh_proc)
+            sh_tgt = self._wait_for_target("perm-sh")
+            self.assertEqual(sh_tgt["idle_minutes"], 0)
+            self.assertIsNone(sh_tgt["idle_remaining_seconds"])
+            self.assertIsNone(sh_tgt["idle_expires_at"])
+            sh_exec = self._tool_call("exec_cmd", {"target": "perm-sh", "cmd": "echo perm_sh_ok"})
+            self.assertFalse(sh_exec["isError"])
+            self.assertIn("perm_sh_ok", sh_exec["data"]["stdout"])
+        else:
+            reg_line = (
+                f"code={perm_code}\n"
+                f"hostname=perm-line-host\n"
+                f"name=perm-line\n"
+                f"os=Linux\n"
+                f"arch=x86_64\n"
+                f"runtime=posix-sh\n"
+                f"user=root\n"
+            ).encode("utf-8")
+            st_line, _, raw_line = self._http("/api/agent/register?proto=line", method="POST", body=reg_line)
+            self.assertEqual(st_line, 200)
+            kv_line = hub._parse_line_kv(raw_line)
+            self.assertEqual(kv_line["STATUS"], "OK")
+            self.assertEqual(kv_line["IDLE_MINUTES"], "0")
+            with self.state.lock:
+                self.state.agents[kv_line["AGENT_ID"]].disconnected = True
+
+        # Code is STILL active after multiple uses
+        listed_mid = self._tool_call("list_join_codes", {})["data"]
+        mid_item = next(i for i in listed_mid["codes"] if i["code"] == perm_code)
+        self.assertEqual(mid_item["status"], "active")
+        self.assertGreaterEqual(mid_item["uses"], 2)
+
+        # 4. Revoke permanent code with disconnect_targets=True -> rejects new joins & stops connected agents
+        st_rev, _, raw_rev = self._http(
+            "/api/admin/codes/revoke",
+            method="POST",
+            body=json.dumps({"code": perm_code, "disconnect_targets": True}).encode("utf-8"),
+            headers=admin_hdrs,
+        )
+        self.assertEqual(st_rev, 200)
+        rev_data = json.loads(raw_rev.decode("utf-8"))
+        self.assertTrue(rev_data["ok"])
+        self.assertEqual(rev_data["status"], "revoked")
+        self.assertGreaterEqual(rev_data["disconnected_count"], 1)
+
+        py_out, _ = py_proc.communicate(timeout=8)
+        self.assertEqual(py_proc.returncode, 0)
+        self.assertIn("idle=never", py_out)
+        self.assertFalse(py_wd.exists())
+        if node_proc is not None:
+            node_out, _ = node_proc.communicate(timeout=8)
+            self.assertEqual(node_proc.returncode, 0)
+            self.assertIn("idle=never", node_out)
+            self.assertFalse(node_wd.exists())
+        if sh_proc is not None:
+            sh_out, _ = sh_proc.communicate(timeout=8)
+            self.assertEqual(sh_proc.returncode, 0)
+            self.assertIn("idle=never", sh_out)
+            self.assertFalse(sh_wd.exists())
+
+        # Revoked permanent code is rejected on new registration
+        st_after_rev, _, raw_after_rev = self._http(
+            "/api/agent/register?proto=json",
+            method="POST",
+            body=json.dumps({"code": perm_code, "hostname": "late-host"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_after_rev, 403)
+        self.assertIn("revoked", json.loads(raw_after_rev.decode("utf-8"))["error"])
+
+        # Revoked old permanent code stays in audit list for 24h after revoked_at (not instantly dropped)
+        with self.state.lock:
+            self.state.cleanup_expired_codes()
+            self.assertIn(perm_code, self.state.join_codes)
+
+        # 5. HTTP /api/admin/code permanent creation & default revoke keeps existing targets online
+        st_http_perm, _, raw_http_perm = self._http(
+            "/api/admin/code",
+            method="POST",
+            body=json.dumps({"name": "keep-svc", "permanent": True}).encode("utf-8"),
+            headers=admin_hdrs,
+        )
+        self.assertEqual(st_http_perm, 200)
+        http_perm = json.loads(raw_http_perm.decode("utf-8"))
+        self.assertTrue(http_perm["permanent"])
+        self.assertEqual(http_perm["ttl_minutes"], 0)
+        self.assertEqual(http_perm["idle_minutes"], 0)
+        self.assertEqual(http_perm["max_uses"], 0)
+
+        st_rkeep, _, raw_rkeep = self._http(
+            "/api/agent/register?proto=json",
+            method="POST",
+            body=json.dumps({"code": http_perm["code"], "hostname": "keep-host"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_rkeep, 200)
+        keep_aid = json.loads(raw_rkeep.decode("utf-8"))["agent_id"]
+
+        rev_keep = self._tool_call("revoke_join_code", {"code": http_perm["code"]})
+        self.assertFalse(rev_keep["isError"])
+        self.assertEqual(rev_keep["data"]["status"], "revoked")
+        # Target remains online when disconnect_targets is not set
+        online_ids = {t["agent_id"] for t in self._tool_call("list_targets", {})["data"]["targets"]}
+        self.assertIn(keep_aid, online_ids)
+
+        # 6. Partial zero combination: non-expiring + no-idle + max_uses=2
+        st_part, _, raw_part = self._http(
+            "/api/admin/code",
+            method="POST",
+            body=json.dumps({"ttl_minutes": 0, "idle_minutes": 0, "max_uses": 2}).encode("utf-8"),
+            headers=admin_hdrs,
+        )
+        self.assertEqual(st_part, 200)
+        part_data = json.loads(raw_part.decode("utf-8"))
+        self.assertFalse(part_data["permanent"])
+        self.assertIsNone(part_data["expires_at"])
+        self.assertEqual(part_data["idle_minutes"], 0)
+        self.assertEqual(part_data["max_uses"], 2)
+        for idx in range(2):
+            st_u, _, _ = self._http(
+                "/api/agent/register?proto=json",
+                method="POST",
+                body=json.dumps({"code": part_data["code"], "hostname": f"part-{idx}"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_u, 200)
+        st_u3, _, _ = self._http(
+            "/api/agent/register?proto=json",
+            method="POST",
+            body=json.dumps({"code": part_data["code"], "hostname": "part-3"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_u3, 403)
+
+        # 7. Persistence across Hub restarts via codes_file
+        codes_path = tmp_parent / "codes.json"
+        st_a = hub.HubState(token="t", codes_file=codes_path)
+        tmp_c = st_a.create_join_code(name_override="temp-only")["code"]
+        perm_c = st_a.create_join_code(name_override="persist-svc", permanent=True)["code"]
+        rec, err = st_a.register_agent(
+            code=perm_c,
+            hostname="host-1",
+            explicit_name="",
+            os_info="Linux",
+            arch="x86_64",
+            runtime="python",
+            cwd="/",
+            user="root",
+            remote_ip="127.0.0.1",
+            idle_minutes=None,
+        )
+        self.assertIsNone(err)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec.idle_minutes, 0)
+        self.assertTrue(codes_path.is_file())
+
+        # Reload into a new HubState (simulates server restart)
+        st_b = hub.HubState(token="t", codes_file=codes_path)
+        self.assertNotIn(tmp_c, st_b.join_codes)
+        self.assertIn(perm_c, st_b.join_codes)
+        self.assertEqual(st_b.join_codes[perm_c]["uses"], 1)
+        rec2, err2 = st_b.register_agent(
+            code=perm_c,
+            hostname="host-2",
+            explicit_name="",
+            os_info="Linux",
+            arch="x86_64",
+            runtime="python",
+            cwd="/",
+            user="root",
+            remote_ip="127.0.0.1",
+            idle_minutes=None,
+        )
+        self.assertIsNone(err2)
+        self.assertIsNotNone(rec2)
+        self.assertEqual(rec2.idle_minutes, 0)
+
+        # Revoke persisted permanent code -> stays revoked across restart
+        rev_p = st_b.revoke_join_code(perm_c)
+        self.assertTrue(rev_p["ok"])
+        st_c = hub.HubState(token="t", codes_file=codes_path)
+        rec3, err3 = st_c.register_agent(
+            code=perm_c,
+            hostname="host-3",
+            explicit_name="",
+            os_info="Linux",
+            arch="x86_64",
+            runtime="python",
+            cwd="/",
+            user="root",
+            remote_ip="127.0.0.1",
+            idle_minutes=None,
+        )
+        self.assertIsNone(rec3)
+        self.assertIn("revoked", err3 or "")
+
+        # Purge inactive removes revoked permanent code from persisted file
+        self.assertEqual(st_c.purge_inactive_codes(), 1)
+        st_d = hub.HubState(token="t", codes_file=codes_path)
+        self.assertNotIn(perm_c, st_d.join_codes)
+
+        # CLI --codes-file arg check & Web Console UI markers
+        parsed_cli = hub.parse_args(["--codes-file", str(codes_path)])
+        self.assertEqual(parsed_cli.codes_file, str(codes_path))
+        st_ui, _, raw_ui = self._http("/")
+        self.assertEqual(st_ui, 200)
+        ui_html = raw_ui.decode("utf-8")
+        self.assertIn("codeTypeToggle", ui_html)
+        self.assertIn('data-code-type="permanent"', ui_html)
+        self.assertIn("生成长效码", ui_html)
+        self.assertIn("无空闲退出", ui_html)
+        self.assertIn("disconnect_targets", ui_html)
+
 
 if __name__ == "__main__":
     unittest.main()

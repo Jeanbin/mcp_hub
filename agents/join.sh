@@ -5,7 +5,7 @@ DEFAULT_HUB_URL="__HUB_URL__"
 HUB="$DEFAULT_HUB_URL"
 CODE=""
 NAME=""
-IDLE="30"
+IDLE=""
 FOREGROUND="0"
 INSECURE="0"
 
@@ -13,7 +13,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --code) CODE="${2:-}"; shift 2 ;;
     --name) NAME="${2:-}"; shift 2 ;;
-    --idle) IDLE="${2:-30}"; shift 2 ;;
+    --idle) IDLE="${2:-}"; shift 2 ;;
     --hub) HUB="${2:-$HUB}"; shift 2 ;;
     --foreground) FOREGROUND="1"; shift 1 ;;
     --insecure) INSECURE="1"; shift 1 ;;
@@ -106,7 +106,10 @@ if ! download_file "${HUB}/dl/${AGENT_FILE}" "$AGENT_PATH"; then
 fi
 chmod 700 "$AGENT_PATH" 2>/dev/null || true
 
-set -- --hub "$HUB" --code "$CODE" --idle "$IDLE" --workdir "$WORKDIR"
+set -- --hub "$HUB" --code "$CODE" --workdir "$WORKDIR"
+if [ -n "$IDLE" ]; then
+  set -- "$@" --idle "$IDLE"
+fi
 if [ -n "$NAME" ]; then
   set -- "$@" --name "$NAME"
 fi
@@ -161,7 +164,16 @@ if [ -z "$REG_LINE" ] && [ -f "$LOG_FILE" ]; then
 fi
 
 if [ -n "$REG_LINE" ]; then
-  echo "[ops-agent] Connected! $REG_LINE runner=$RUNTIME pid=$AGENT_PID idle=${IDLE}m"
+  case "$REG_LINE" in
+    *" idle="*)
+      echo "[ops-agent] Connected! $REG_LINE runner=$RUNTIME pid=$AGENT_PID"
+      ;;
+    *)
+      IDLE_DISP="${IDLE:-30}m"
+      [ "$IDLE" = "0" ] && IDLE_DISP="never"
+      echo "[ops-agent] Connected! $REG_LINE runner=$RUNTIME pid=$AGENT_PID idle=$IDLE_DISP"
+      ;;
+  esac
   echo "[ops-agent] Stop manually anytime: kill $AGENT_PID (auto-cleans $WORKDIR)"
   exit 0
 fi
