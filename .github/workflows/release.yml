@@ -1,0 +1,384 @@
+name: Auto Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump level (ignored if custom version is set)"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      version:
+        description: "Optional explicit version tag (e.g. v0.3.0)"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Test, Tag & Publish Release
+    runs-on: ubuntu-latest
+    # Skip bot-authored version bump commits and explicit [skip release] / [skip ci] markers.
+    if: >-
+      github.event_name != 'push' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      (
+        github.actor != 'github-actions[bot]' &&
+        !contains(github.event.head_commit.message, '[skip release]') &&
+        !contains(github.event.head_commit.message, '[skip ci]') &&
+        !startsWith(github.event.head_commit.message, 'chore(release):') &&
+        !startsWith(github.event.head_commit.message, 'chore: bump version')
+      )
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check whether release should run
+        id: guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.ref }}" == refs/heads/* ]]; then
+            if git tag --points-at HEAD | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+'; then
+              echo "HEAD is already tagged with a release version; skipping duplicate release."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+
+      - name: Syntax checks (Python, Shell, Web UI JS)
+        if: steps.guard.outputs.should_release == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile hub.py mcp_stdio_bridge.py agents/agent.py tests/test_e2e.py
+          for f in deploy/*.sh agents/join.sh agents/agent.sh; do
+            bash -n "$f"
+          done
+          python3 - <<'PY'
+          import re, subprocess, sys
+          html = open("web/index.html", encoding="utf-8").read()
+          m = re.search(r"<script>([\s\S]*?)</script>", html)
+          assert m, "missing inline <script> block in web/index.html"
+          p = subprocess.run(["node", "--check"], input=m.group(1), text=True, capture_output=True)
+          if p.returncode != 0:
+              sys.stderr.write(p.stderr)
+              sys.exit(p.returncode)
+          print("Web Console JS syntax OK")
+          PY
+
+      - name: Run full E2E test suite
+        if: steps.guard.outputs.should_release == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest tests/test_e2e.py -v
+
+      - name: Resolve target release version
+        id: ver
+        if: steps.guard.outputs.should_release == 'true'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
+          INPUT_BUMP: ${{ inputs.bump || 'patch' }}
+          INPUT_VERSION: ${{ inputs.version || '' }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease || false }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          event = os.environ["EVENT_NAME"]
+          full_ref = os.environ["FULL_REF"]
+          ref_name = os.environ["REF_NAME"]
+          bump = (os.environ.get("INPUT_BUMP") or "patch").strip().lower()
+          explicit = (os.environ.get("INPUT_VERSION") or "").strip()
+          prerelease = str(os.environ.get("INPUT_PRERELEASE") or "false").lower() == "true"
+
+          def parse_semver(s: str) -> tuple[int, int, int] | None:
+              m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)$", s.strip())
+              if not m:
+                  return None
+              return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+          need_commit_tag = True
+          if event == "push" and full_ref.startswith("refs/tags/v"):
+              tag = ref_name
+              version = tag.lstrip("vV")
+              need_commit_tag = False
+              if "-" in version:
+                  prerelease = True
+          elif explicit:
+              tag = explicit if explicit.startswith("v") else f"v{explicit}"
+              if not re.match(r"^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$", tag):
+                  raise SystemExit(f"Invalid explicit version tag: {tag}")
+              version = tag[1:]
+              if "-" in version:
+                  prerelease = True
+          else:
+              candidates = []
+              tags_out = subprocess.check_output(["git", "tag", "-l", "v*"], text=True)
+              for line in tags_out.splitlines():
+                  sv = parse_semver(line)
+                  if sv:
+                      candidates.append(sv)
+              hub_text = open("hub.py", encoding="utf-8").read()
+              m_cur = re.search(r'(?m)^SERVER_VERSION\s*=\s*"([^"]+)"$', hub_text)
+              if m_cur:
+                  sv = parse_semver(m_cur.group(1))
+                  if sv:
+                      candidates.append(sv)
+              major, minor, patch = max(candidates) if candidates else (0, 1, 0)
+              if bump == "major":
+                  major, minor, patch = major + 1, 0, 0
+              elif bump == "minor":
+                  minor, patch = minor + 1, 0
+              else:
+                  patch += 1
+              version = f"{major}.{minor}.{patch}"
+              tag = f"v{version}"
+
+          if need_commit_tag:
+              existing = subprocess.run(
+                  ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+              if existing.returncode == 0:
+                  raise SystemExit(f"Tag {tag} already exists! Specify a higher version.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version={version}\n")
+              out.write(f"need_commit_tag={'true' if need_commit_tag else 'false'}\n")
+              out.write(f"prerelease={'true' if prerelease else 'false'}\n")
+
+          print(f"Resolved release: tag={tag}, version={version}, need_commit_tag={need_commit_tag}, prerelease={prerelease}")
+          PY
+
+      - name: Sync version strings, commit & push tag
+        if: steps.guard.outputs.should_release == 'true' && steps.ver.outputs.need_commit_tag == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - "$VERSION" <<'PY'
+          import pathlib, re, sys
+
+          ver = sys.argv[1]
+
+          hub_path = pathlib.Path("hub.py")
+          hub_text = hub_path.read_text(encoding="utf-8")
+          new_hub, n_hub = re.subn(
+              r'(?m)^SERVER_VERSION\s*=\s*"[^"]+"$',
+              f'SERVER_VERSION = "{ver}"',
+              hub_text,
+              count=1,
+          )
+          assert n_hub == 1, "Failed to update SERVER_VERSION in hub.py"
+          hub_path.write_text(new_hub, encoding="utf-8", newline="\n")
+
+          ui_path = pathlib.Path("web/index.html")
+          ui_text = ui_path.read_text(encoding="utf-8")
+          ui_text, n1 = re.subn(
+              r'(<span id="versionBadge"[^>]*>)v[^<]+(</span>)',
+              rf'\g<1>v{ver}\g<2>',
+              ui_text,
+          )
+          ui_text, n2 = re.subn(
+              r'(<div id="updCurrentVer"[^>]*>)v[^<]+(</div>)',
+              rf'\g<1>v{ver}\g<2>',
+              ui_text,
+          )
+          ui_text, n3 = re.subn(
+              r'(\$\("(?:versionBadge|updCurrentVer)"\)\.textContent = `v\$\{(?:ov\.version|info\.current_version) \|\| ")[^"]+("\}`;)',
+              rf'\g<1>{ver}\g<2>',
+              ui_text,
+          )
+          assert n1 >= 1 and n2 >= 1 and n3 >= 1, f"Failed to sync version in web/index.html (n1={n1}, n2={n2}, n3={n3})"
+          ui_path.write_text(ui_text, encoding="utf-8", newline="\n")
+          print(f"Synced version {ver} in hub.py and web/index.html ({n1 + n2 + n3} UI refs)")
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git diff --quiet hub.py web/index.html; then
+            git add hub.py web/index.html
+            git commit -m "chore(release): bump version to ${TAG} [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+          git tag -a "$TAG" -m "Ops MCP Hub ${TAG}"
+          git push origin "$TAG"
+
+      - name: Build and verify clean LF release archives
+        if: steps.guard.outputs.should_release == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - "$TAG" <<'PY'
+          import hashlib, os, pathlib, py_compile, shutil, subprocess, tarfile, tempfile, zipfile, sys
+
+          tag = sys.argv[1]
+          pkg_name = f"ops-mcp-hub-{tag}"
+          dist_dir = pathlib.Path("dist")
+          if dist_dir.exists():
+              shutil.rmtree(dist_dir)
+          stage_dir = dist_dir / pkg_name
+          stage_dir.mkdir(parents=True, exist_ok=True)
+
+          include_files = [
+              "hub.py",
+              "mcp_stdio_bridge.py",
+              "README.md",
+              "LICENSE",
+              "web/index.html",
+              "agents/join.sh",
+              "agents/agent.py",
+              "agents/agent.mjs",
+              "agents/agent.sh",
+              "configs/antigravity_mcp.json",
+              "configs/workbuddy_mcp.json",
+              "deploy/install.sh",
+              "deploy/deploy_server.sh",
+              "deploy/setup_tls.sh",
+              "deploy/setup_cf_tunnel.sh",
+              "deploy/update_server.sh",
+              "deploy/Caddyfile.example",
+              "deploy/nginx.conf.example",
+              "deploy/Dockerfile",
+              "deploy/docker-compose.cf-tunnel.yml",
+          ]
+          exec_files = {
+              "hub.py",
+              "mcp_stdio_bridge.py",
+              "agents/join.sh",
+              "agents/agent.py",
+              "agents/agent.mjs",
+              "agents/agent.sh",
+              "deploy/install.sh",
+              "deploy/deploy_server.sh",
+              "deploy/setup_tls.sh",
+              "deploy/setup_cf_tunnel.sh",
+              "deploy/update_server.sh",
+          }
+
+          for rel in include_files:
+              src = pathlib.Path(rel)
+              if not src.is_file():
+                  continue
+              dst = stage_dir / rel
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              raw = src.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+              dst.write_bytes(raw)
+              os.chmod(dst, 0o755 if rel in exec_files else 0o644)
+
+          tar_path = dist_dir / f"{pkg_name}.tar.gz"
+          with tarfile.open(tar_path, "w:gz") as tf:
+              tf.add(stage_dir, arcname=pkg_name)
+
+          zip_path = dist_dir / f"{pkg_name}.zip"
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for path in sorted(stage_dir.rglob("*")):
+                  if path.is_file():
+                      arc = f"{pkg_name}/{path.relative_to(stage_dir).as_posix()}"
+                      info = zipfile.ZipInfo(arc)
+                      mode = 0o755 if path.relative_to(stage_dir).as_posix() in exec_files else 0o644
+                      info.external_attr = (0o100000 | mode) << 16
+                      zf.writestr(info, path.read_bytes())
+
+          # Self-verify extracted tarball: LF-only shell scripts, bash -n, and hub.py syntax
+          with tempfile.TemporaryDirectory() as td:
+              with tarfile.open(tar_path, "r:gz") as tf:
+                  tf.extractall(td)
+              root = pathlib.Path(td) / pkg_name
+              py_compile.compile(str(root / "hub.py"), doraise=True)
+              for sh in root.rglob("*.sh"):
+                  data = sh.read_bytes()
+                  assert b"\r" not in data, f"CR byte found in {sh}"
+                  r = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
+                  assert r.returncode == 0, f"bash -n failed for {sh}: {r.stderr}"
+
+          sums = []
+          for artifact in (tar_path, zip_path):
+              digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+              sums.append(f"{digest}  {artifact.name}")
+          (dist_dir / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8", newline="\n")
+          print("Built and verified artifacts:")
+          for line in sums:
+              print(" ", line)
+          PY
+
+      - name: Create or update GitHub Release
+        if: steps.guard.outputs.should_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          PRERELEASE: ${{ steps.ver.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="ops-mcp-hub-${TAG}"
+          ASSETS=(
+            "dist/${PKG_NAME}.tar.gz"
+            "dist/${PKG_NAME}.zip"
+            "dist/SHA256SUMS.txt"
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; uploading updated assets..."
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            CREATE_ARGS=(
+              "$TAG"
+              "${ASSETS[@]}"
+              --title "Ops MCP Hub ${TAG}"
+              --generate-notes
+            )
+            if [ "$PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+          fi
