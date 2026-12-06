@@ -454,6 +454,7 @@
           <h1>Ops MCP Hub</h1>
           <span id="versionBadge" class="badge badge-used">v0.2.7</span>
           <span id="tlsBadge" class="badge badge-active hidden">TLS</span>
+          <button id="tunnelBadge" type="button" class="badge badge-active hidden" style="border:none; cursor:pointer;" title="查看 Cloudflare 隧道状态与日志">CF Tunnel</button>
           <span id="modeBadge" class="badge badge-warn">只读模式</span>
           <span id="rwCountdownText" class="subtext mono hidden"></span>
           <select id="rwDurationSelect" style="width:auto; padding:4px 8px; font-size:12px;">
@@ -514,6 +515,9 @@
       </button>
       <button class="tab-btn" data-tab="ops">快捷运维台</button>
       <button class="tab-btn" data-tab="config">MCP 客户端配置</button>
+      <button class="tab-btn" data-tab="tunnel">
+        Cloudflare 隧道 <span id="tabTunnelBadge" class="tab-count">OFF</span>
+      </button>
       <button class="tab-btn" data-tab="update">系统更新</button>
     </nav>
 
@@ -781,7 +785,93 @@
         </div>
       </section>
 
-    <!-- Tab 5: System Update -->
+    <!-- Tab 5: Cloudflare Tunnel -->
+    <section id="tab-tunnel" class="tab-panel hidden">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Cloudflare 隧道（无公网 IP 内网穿透）</h2>
+            <div class="subtext">通过 cloudflared 主动出站打通公网 HTTPS，无需公网 IP 或开放入站端口；Token 与隧道参数仅在服务端向导或环境变量中维护</div>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button id="refreshTunnelBtn" type="button" class="btn btn-ghost">刷新状态与日志</button>
+            <button id="reconnectTunnelBtn" type="button" class="btn btn-primary" disabled>一键重连隧道</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid" style="margin-bottom: 14px;">
+          <div class="kpi-card">
+            <div class="kpi-label">隧道状态</div>
+            <div id="cfStatusValue" class="kpi-value" style="font-size:20px; color:var(--text-muted);">未启用</div>
+            <div id="cfModeSub" class="kpi-sub">模式：已关闭</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">隧道公网地址</div>
+            <div style="display:flex; align-items:center; gap:6px; margin-top:4px; min-height:26px;">
+              <code id="cfPublicUrlText" style="font-size:12px; word-break:break-all; color:var(--sky);">-</code>
+            </div>
+            <div style="display:flex; align-items:center; gap:6px; margin-top:8px; flex-wrap:wrap;">
+              <button id="copyCfUrlBtn" type="button" class="btn btn-sm btn-ghost hidden">复制地址</button>
+              <a id="openCfUrlLink" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-ghost hidden" style="text-decoration:none;">打开</a>
+            </div>
+            <div id="cfOriginSub" class="kpi-sub mono">本地回源：-</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">协议与边缘节点</div>
+            <div id="cfProtoValue" class="kpi-value" style="font-size:20px;">-</div>
+            <div id="cfEdgeSub" class="kpi-sub">边缘节点：-</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">进程与稳定性</div>
+            <div id="cfPidValue" class="kpi-value" style="font-size:20px;">-</div>
+            <div id="cfStabilitySub" class="kpi-sub">重连次数 0 · 运行时长 -</div>
+          </div>
+        </div>
+
+        <div id="cfErrorBanner" class="cmd-banner hidden" style="margin-top:0; margin-bottom:14px; border-color:rgba(244,63,94,0.45); background:rgba(244,63,94,0.08);">
+          <strong style="color:#fda4af;">隧道连接提示 / 最近错误</strong>
+          <div id="cfErrorDetail" class="subtext mono" style="margin-top:4px; color:#fecdd3; word-break:break-word;"></div>
+          <div class="subtext" style="margin-top:6px;">排查建议：若内网或运营商限制 UDP/QUIC，请在服务端环境变量中设置 <code>MCP_HUB_CF_TUNNEL_PROTOCOL=http2</code> 后重启服务。</div>
+        </div>
+
+        <div id="cfLogsWrap" class="hidden">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <strong>cloudflared 最近运行日志（已自动脱敏）</strong>
+            <button id="copyCfLogsBtn" type="button" class="btn btn-sm btn-ghost">复制日志</button>
+          </div>
+          <pre id="cfLogsPre" class="terminal-box" style="min-height:140px;">暂无日志输出</pre>
+        </div>
+      </div>
+
+      <div id="cfGuideCard" class="card">
+        <div class="card-header">
+          <h2 class="card-title">服务端配置命令（无公网 IP 傻瓜式部署）</h2>
+          <span class="subtext">支持无参数交互式一键安装、固定域名 Token/浏览器授权隧道及免账号临时 Quick 隧道</span>
+        </div>
+        <div class="cmd-row">
+          <span class="badge badge-active">一键交互安装</span>
+          <code id="cfInstallCmd">curl -fsSL https://raw.githubusercontent.com/Jeanbin/mcp_hub/main/deploy/install.sh | bash</code>
+          <button id="copyCfInstallBtn" type="button" class="btn btn-sm btn-emerald">复制</button>
+        </div>
+        <div class="cmd-row">
+          <span class="badge badge-active">隧道向导</span>
+          <code id="cfWizardCmd">bash /opt/ops-mcp-hub/deploy/setup_cf_tunnel.sh</code>
+          <button id="copyCfWizardBtn" type="button" class="btn btn-sm btn-ghost">复制</button>
+        </div>
+        <div class="cmd-row">
+          <span class="badge badge-used">临时 Quick 隧道</span>
+          <code id="cfQuickCmd">python3 hub.py --host 127.0.0.1 --cf-tunnel quick --cf-tunnel-protocol http2</code>
+          <button id="copyCfQuickBtn" type="button" class="btn btn-sm btn-ghost">复制</button>
+        </div>
+        <div class="cmd-row">
+          <span class="badge badge-warn">固定域名 Token</span>
+          <code id="cfTokenCmd">MCP_HUB_HOST=127.0.0.1 MCP_HUB_CF_TUNNEL=token MCP_HUB_CF_TUNNEL_PROTOCOL=http2 MCP_HUB_CF_TUNNEL_TOKEN=&lt;你的Token&gt; python3 hub.py</code>
+          <button id="copyCfTokenBtn" type="button" class="btn btn-sm btn-ghost">复制</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 6: System Update -->
     <section id="tab-update" class="tab-panel hidden">
       <div class="card">
         <div class="card-header">
@@ -866,6 +956,7 @@
       overview: null,
       codesData: { summary: {}, codes: [] },
       targetsData: { targets: [], readonly_mode: false },
+      tunnelData: null,
       updateInfo: null,
       timer: null,
       countdownTimer: null,
@@ -987,6 +1078,7 @@
       } else {
         $("tlsBadge").classList.add("hidden");
       }
+      renderTunnelSummary(ov.tunnel, ov.public_url);
       const rwRem = Number(ov.readwrite_remaining_seconds || 0);
       const rwEl = $("rwCountdownText");
       if (ov.readonly) {
@@ -1045,6 +1137,7 @@
       $("updCurrentVer").textContent = `v${ov.version || "0.2.7"}`;
       $("updRepoLink").textContent = repo;
       $("shUpdateCmd").textContent = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/deploy/update_server.sh | bash`;
+      $("cfInstallCmd").textContent = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/deploy/install.sh | bash`;
 
       renderMcpConfigs();
     }
@@ -1233,6 +1326,100 @@
       $("wbPre").textContent = JSON.stringify(wbCfg, null, 2);
     }
 
+    function renderTunnelSummary(tunnel, fallbackPublicUrl = "") {
+      const t = tunnel || { enabled: false, mode: "off", status: "disabled" };
+      const topBadge = $("tunnelBadge");
+      const tabBadge = $("tabTunnelBadge");
+
+      const statusMeta = {
+        running: ["运行中", "badge-active", "var(--emerald)", "ON"],
+        starting: ["连接中", "badge-warn", "var(--amber)", "..."],
+        reconnecting: ["重连中", "badge-warn", "var(--amber)", "..."],
+        error: ["异常", "badge-revoked", "var(--rose)", "ERR"],
+        stopped: ["已停止", "badge-offline", "var(--text-muted)", "OFF"],
+        disabled: ["未启用", "badge-offline", "var(--text-muted)", "OFF"]
+      };
+      const [label, badgeCls, colorVal, shortTag] = statusMeta[t.status] || [t.status || "未知", "badge-offline", "var(--text-muted)", "?"];
+      const modeNames = {
+        quick: "临时免费 Quick 隧道 (trycloudflare.com)",
+        token: "固定域名 Token 隧道 (Zero Trust)",
+        config: "固定域名本地配置隧道 (浏览器授权)",
+        off: "已关闭"
+      };
+
+      if (t.enabled) {
+        topBadge.textContent = `CF Tunnel · ${label}`;
+        topBadge.className = `badge ${badgeCls}`;
+        topBadge.classList.remove("hidden");
+        tabBadge.textContent = shortTag;
+      } else {
+        topBadge.classList.add("hidden");
+        tabBadge.textContent = "OFF";
+      }
+
+      $("reconnectTunnelBtn").disabled = !t.enabled;
+      $("cfStatusValue").textContent = label;
+      $("cfStatusValue").style.color = colorVal;
+      const tidSuffix = t.tunnel_id ? ` · ID ${t.tunnel_id.slice(0, 8)}` : "";
+      $("cfModeSub").textContent = `模式：${modeNames[t.mode] || t.mode || "已关闭"}${tidSuffix}`;
+
+      const effUrl = t.public_url || (t.enabled ? fallbackPublicUrl : "");
+      $("cfPublicUrlText").textContent = effUrl || (t.enabled ? (t.mode === "quick" ? "等待分配 trycloudflare.com 地址..." : "未显式配置 MCP_HUB_PUBLIC_URL") : "未启用");
+      if (effUrl && /^https?:\/\//i.test(effUrl)) {
+        $("copyCfUrlBtn").classList.remove("hidden");
+        $("openCfUrlLink").href = effUrl;
+        $("openCfUrlLink").classList.remove("hidden");
+      } else {
+        $("copyCfUrlBtn").classList.add("hidden");
+        $("openCfUrlLink").classList.add("hidden");
+      }
+      $("cfOriginSub").textContent = `本地回源：${t.origin_url || "-"}`;
+
+      if (t.enabled) {
+        const protoLabel = (t.active_protocol || t.protocol || "auto").toUpperCase();
+        const ipLabel = t.edge_ip_version && t.edge_ip_version !== "auto" ? ` · IPv${t.edge_ip_version}` : "";
+        $("cfProtoValue").textContent = `${protoLabel}${ipLabel}`;
+        const locs = Array.isArray(t.edge_locations) && t.edge_locations.length ? t.edge_locations.join(", ") : "-";
+        $("cfEdgeSub").textContent = `边缘节点：${locs}（活跃连接 ${t.active_connections ?? 0}）`;
+
+        $("cfPidValue").textContent = t.pid ? `PID ${t.pid}` : "等待启动";
+        const upTxt = t.uptime_seconds > 0 ? formatDuration(t.uptime_seconds) : "-";
+        $("cfStabilitySub").textContent = `重连次数 ${t.restart_count ?? 0} · 运行时长 ${upTxt}`;
+        $("cfLogsWrap").classList.remove("hidden");
+      } else {
+        $("cfProtoValue").textContent = "-";
+        $("cfEdgeSub").textContent = "边缘节点：-";
+        $("cfPidValue").textContent = "-";
+        $("cfStabilitySub").textContent = "重连次数 0 · 运行时长 -";
+        $("cfLogsWrap").classList.add("hidden");
+      }
+
+      if (t.last_error) {
+        $("cfErrorDetail").textContent = t.last_error;
+        $("cfErrorBanner").classList.remove("hidden");
+      } else {
+        $("cfErrorBanner").classList.add("hidden");
+      }
+
+      if (Array.isArray(t.logs)) {
+        $("cfLogsPre").textContent = t.logs.length ? t.logs.join("\n") : "(暂无 cloudflared 日志输出)";
+      }
+    }
+
+    async function fetchTunnelDetail(silent = false) {
+      $("refreshTunnelBtn").disabled = true;
+      try {
+        const res = await apiFetch("/api/admin/tunnel");
+        state.tunnelData = res.tunnel;
+        renderTunnelSummary(res.tunnel, res.public_url || (state.overview && state.overview.public_url) || "");
+        if (!silent) toast("隧道状态与日志已刷新");
+      } catch (err) {
+        if (!silent) toast(`获取隧道状态失败: ${err.message}`, "err");
+      } finally {
+        $("refreshTunnelBtn").disabled = false;
+      }
+    }
+
     async function refreshAll() {
       if (!state.token) return;
       const codeQuery = state.codeFilter
@@ -1240,11 +1427,15 @@
         : "/api/admin/codes";
       const targetQuery = `/api/admin/targets?include_offline=${state.includeOffline ? "true" : "false"}`;
 
-      const [ov, codes, targets] = await Promise.all([
+      const reqs = [
         apiFetch("/api/admin/overview"),
         apiFetch(codeQuery),
         apiFetch(targetQuery)
-      ]);
+      ];
+      if (state.activeTab === "tunnel") {
+        reqs.push(apiFetch("/api/admin/tunnel"));
+      }
+      const [ov, codes, targets, tunnelResp] = await Promise.all(reqs);
       state.overview = ov;
       state.codesData = codes;
       state.targetsData = targets;
@@ -1252,6 +1443,10 @@
       renderOverview();
       renderCodes();
       renderTargets();
+      if (tunnelResp && tunnelResp.tunnel) {
+        state.tunnelData = tunnelResp.tunnel;
+        renderTunnelSummary(tunnelResp.tunnel, tunnelResp.public_url || ov.public_url || "");
+      }
     }
 
     function switchTab(tabName) {
@@ -1262,6 +1457,9 @@
       document.querySelectorAll(".tab-panel").forEach((p) => {
         p.classList.toggle("hidden", p.id !== `tab-${tabName}`);
       });
+      if (tabName === "tunnel") {
+        fetchTunnelDetail(true);
+      }
       if (tabName === "update" && !state.updateInfo && typeof checkHubUpdate === "function") {
         checkHubUpdate(true);
       }
@@ -1600,6 +1798,35 @@
     $("copyWbBtn").addEventListener("click", () => copyText($("wbPre").textContent, " WorkBuddy 配置"));
     $("copyCliUpdateBtn").addEventListener("click", () => copyText($("cliUpdateCmd").textContent, " CLI 更新命令"));
     $("copyShUpdateBtn").addEventListener("click", () => copyText($("shUpdateCmd").textContent, "脚本更新命令"));
+
+    $("tunnelBadge").addEventListener("click", () => switchTab("tunnel"));
+    $("refreshTunnelBtn").addEventListener("click", () => fetchTunnelDetail(false));
+    $("copyCfUrlBtn").addEventListener("click", () => copyText($("cfPublicUrlText").textContent, "隧道公网地址"));
+    $("copyCfLogsBtn").addEventListener("click", () => copyText($("cfLogsPre").textContent, "隧道日志"));
+    $("copyCfInstallBtn").addEventListener("click", () => copyText($("cfInstallCmd").textContent, "一键安装命令"));
+    $("copyCfWizardBtn").addEventListener("click", () => copyText($("cfWizardCmd").textContent, "向导命令"));
+    $("copyCfQuickBtn").addEventListener("click", () => copyText($("cfQuickCmd").textContent, " Quick 隧道命令"));
+    $("copyCfTokenBtn").addEventListener("click", () => copyText($("cfTokenCmd").textContent, " Token 隧道命令"));
+
+    $("reconnectTunnelBtn").addEventListener("click", async () => {
+      const curTunnel = state.tunnelData || (state.overview && state.overview.tunnel);
+      const isQuick = curTunnel && curTunnel.mode === "quick";
+      const msg = isQuick
+        ? "确认立即重连 Cloudflare Quick 隧道？\n注意：Quick 临时隧道重连后会分配新的 trycloudflare.com 随机域名，若当前正通过该域名访问控制台，页面将短暂断开。"
+        : "确认立即重启并重连 Cloudflare 隧道？重连期间公网访问会短暂中断数秒。";
+      if (!confirm(msg)) return;
+      $("reconnectTunnelBtn").disabled = true;
+      try {
+        await apiFetch("/api/admin/tunnel/reconnect", { method: "POST", body: "{}" });
+        toast("已触发 Cloudflare 隧道重连，正在重建连接...");
+        setTimeout(() => { fetchTunnelDetail(true); refreshAll().catch(() => {}); }, 1500);
+        setTimeout(() => { fetchTunnelDetail(true); refreshAll().catch(() => {}); }, 4000);
+      } catch (err) {
+        toast(`重连失败: ${err.message}`, "err");
+      } finally {
+        $("reconnectTunnelBtn").disabled = !(curTunnel && curTunnel.enabled);
+      }
+    });
 
     function updateApplyButtonState() {
       const info = state.updateInfo;

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +19,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -25,7 +27,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import urllib.error
 from urllib.parse import parse_qs, urlparse
 import urllib.request
@@ -50,12 +52,15 @@ UPDATE_FILES = [
     "agents/agent.py",
     "agents/agent.mjs",
     "agents/agent.sh",
+    "deploy/install.sh",
     "deploy/deploy_server.sh",
     "deploy/setup_tls.sh",
+    "deploy/setup_cf_tunnel.sh",
     "deploy/update_server.sh",
     "deploy/Caddyfile.example",
     "deploy/nginx.conf.example",
     "deploy/Dockerfile",
+    "deploy/docker-compose.cf-tunnel.yml",
 ]
 EXECUTABLE_FILES = {
     "hub.py",
@@ -64,8 +69,10 @@ EXECUTABLE_FILES = {
     "agents/agent.py",
     "agents/agent.mjs",
     "agents/agent.sh",
+    "deploy/install.sh",
     "deploy/deploy_server.sh",
     "deploy/setup_tls.sh",
+    "deploy/setup_cf_tunnel.sh",
     "deploy/update_server.sh",
 }
 
@@ -790,6 +797,686 @@ def ensure_self_signed_cert(
     return str(cert_path), str(key_path)
 
 
+CF_TUNNEL_MODES = ("off", "quick", "token", "config")
+CF_TUNNEL_PROTOCOLS = ("auto", "http2", "quic")
+CF_TUNNEL_EDGE_IPS = ("auto", "4", "6")
+
+_CF_QUICK_URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com(?::\d+)?")
+_CF_CONN_REGISTERED_RE = re.compile(
+    r"Registered tunnel connection|Connection\s+[a-f0-9-]+\s+registered",
+    re.IGNORECASE,
+)
+_CF_CONN_UNREGISTERED_RE = re.compile(
+    r"Unregistered tunnel connection|Connection\s+[a-f0-9-]+\s+(?:terminated|closed|disconnected)",
+    re.IGNORECASE,
+)
+_CF_LOCATION_RE = re.compile(r"\blocation=([a-zA-Z0-9._-]+)")
+_CF_PROTOCOL_RE = re.compile(r"\b(?:protocol=|Initial protocol\s+)(quic|http2)\b", re.IGNORECASE)
+_CF_TOKEN_ARG_RE = re.compile(r"((?:--token|TUNNEL_TOKEN)[=\s]+)([^\s\"']+)")
+_CF_FATAL_ERR_RE = re.compile(
+    r"Provided Tunnel token is not valid|not a valid token|failed to parse token|invalid tunnel token|unauthorized",
+    re.IGNORECASE,
+)
+
+
+def normalize_cf_tunnel_mode(raw_mode: str = "", token: str = "", config_path: str = "") -> str:
+    """Normalize Cloudflare Tunnel mode ('off', 'quick', 'token', or 'config')."""
+    val = (raw_mode or "").strip().lower()
+    if not val:
+        if (token or "").strip():
+            return "token"
+        if (config_path or "").strip():
+            return "config"
+        return "off"
+    if val in ("off", "none", "disabled", "disable", "0", "false", "no"):
+        return "off"
+    if val in ("quick", "try", "trycloudflare", "ephemeral", "temp"):
+        return "quick"
+    if val in ("token", "named", "managed", "run"):
+        return "token"
+    if val in ("config", "local", "file", "yaml", "yml", "oauth", "login"):
+        return "config"
+    raise ValueError(f"unsupported Cloudflare Tunnel mode '{raw_mode}' (expected: off, quick, token, config)")
+
+
+def normalize_cf_tunnel_protocol(raw: str = "") -> str:
+    """Normalize cloudflared transport protocol ('auto', 'http2', or 'quic')."""
+    val = (raw or "").strip().lower()
+    if not val or val == "auto":
+        return "auto"
+    if val in ("http2", "quic"):
+        return val
+    raise ValueError(f"unsupported Cloudflare Tunnel protocol '{raw}' (expected: auto, http2, quic)")
+
+
+def normalize_cf_tunnel_edge_ip(raw: str = "") -> str:
+    """Normalize cloudflared edge IP version ('auto', '4', or '6')."""
+    val = (raw or "").strip().lower()
+    if not val or val == "auto":
+        return "auto"
+    if val in ("4", "ipv4"):
+        return "4"
+    if val in ("6", "ipv6"):
+        return "6"
+    raise ValueError(f"unsupported Cloudflare Tunnel edge IP version '{raw}' (expected: auto, 4, 6)")
+
+
+def extract_cf_tunnel_id(token: str) -> str:
+    """Safely extract non-secret tunnel UUID ('t') from a Cloudflare Tunnel token if present."""
+    raw = (token or "").strip()
+    if not raw:
+        return ""
+    try:
+        padded = raw + "=" * ((4 - len(raw) % 4) % 4)
+        decoded = base64.b64decode(padded.encode("ascii"), validate=False)
+        obj = json.loads(decoded.decode("utf-8", errors="strict"))
+        if isinstance(obj, dict):
+            tid = str(obj.get("t") or "").strip()
+            if tid and len(tid) <= 64 and re.match(r"^[a-zA-Z0-9-]+$", tid):
+                return tid
+    except Exception:
+        pass
+    return ""
+
+
+def extract_cf_config_info(config_path: str) -> tuple[str, str]:
+    """Extract (tunnel_id, first_public_https_url) from a local cloudflared config.yml."""
+    p = Path(config_path)
+    if not config_path or not p.is_file():
+        return "", ""
+    tid = ""
+    public_url = ""
+    try:
+        for raw_line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            m_tid = re.match(r"^tunnel\s*:\s*['\"]?([a-zA-Z0-9._-]+)['\"]?$", line)
+            if m_tid and not tid:
+                tid = m_tid.group(1).strip()
+                continue
+            m_host = re.match(r"^-?\s*hostname\s*:\s*['\"]?([a-zA-Z0-9.-]+)['\"]?$", line)
+            if m_host and not public_url:
+                host = m_host.group(1).strip().rstrip(".")
+                if host and "*" not in host:
+                    public_url = f"https://{host}"
+    except Exception:
+        pass
+    return tid, public_url
+
+
+def extract_ingress_hostname(line: str, origin_url: str = "") -> str:
+    """Extract public https://<hostname> from cloudflared 'Updated to new configuration' log lines."""
+    if not line or "ingress" not in line:
+        return ""
+    cfg_obj: dict[str, Any] | None = None
+
+    stripped = line.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            outer = json.loads(stripped)
+            if isinstance(outer, dict):
+                raw_cfg = outer.get("config")
+                if isinstance(raw_cfg, str):
+                    parsed = json.loads(raw_cfg)
+                    if isinstance(parsed, dict):
+                        cfg_obj = parsed
+                elif isinstance(raw_cfg, dict):
+                    cfg_obj = raw_cfg
+        except Exception:
+            cfg_obj = None
+
+    if cfg_obj is None:
+        m_quoted = re.search(r'\bconfig="((?:\\.|[^"\\])*)"', line)
+        if m_quoted:
+            try:
+                unescaped = json.loads(f'"{m_quoted.group(1)}"')
+                parsed = json.loads(unescaped)
+                if isinstance(parsed, dict):
+                    cfg_obj = parsed
+            except Exception:
+                cfg_obj = None
+
+    if cfg_obj is None:
+        idx = line.find("config={")
+        if idx != -1:
+            candidate = line[idx + len("config="):]
+            try:
+                parsed, _ = json.JSONDecoder().raw_decode(candidate)
+                if isinstance(parsed, dict):
+                    cfg_obj = parsed
+            except Exception:
+                cfg_obj = None
+
+    if not isinstance(cfg_obj, dict):
+        return ""
+    ingress = cfg_obj.get("ingress")
+    if not isinstance(ingress, list):
+        return ""
+
+    origin_port = ""
+    if origin_url:
+        try:
+            u = urlparse(origin_url if "://" in origin_url else f"http://{origin_url}")
+            if u.port:
+                origin_port = str(u.port)
+        except Exception:
+            pass
+
+    fallback_host = ""
+    for rule in ingress:
+        if not isinstance(rule, dict):
+            continue
+        host = str(rule.get("hostname") or "").strip().rstrip(".")
+        if not host or "*" in host or "://" in host or "/" in host:
+            continue
+        service = str(rule.get("service") or "").strip().lower()
+        if not fallback_host:
+            fallback_host = host
+        if origin_url and service.rstrip("/") == origin_url.strip().rstrip("/").lower():
+            return f"https://{host}"
+        if origin_port and service.endswith(f":{origin_port}"):
+            return f"https://{host}"
+    return f"https://{fallback_host}" if fallback_host else ""
+
+
+def find_cloudflared_bin(explicit_bin: str = "", base_dir: Path | None = None) -> str | None:
+    """Locate cloudflared executable from explicit path, PATH, local .bin, or standard locations."""
+    explicit = (explicit_bin or "").strip()
+    if explicit:
+        p = Path(explicit)
+        if p.is_file():
+            return str(p.resolve())
+        found = shutil.which(explicit)
+        return found
+
+    found = shutil.which("cloudflared")
+    if found:
+        return found
+
+    root = (base_dir or BASE_DIR).resolve()
+    bin_name = "cloudflared.exe" if os.name == "nt" else "cloudflared"
+    local_candidate = root / ".bin" / bin_name
+    if local_candidate.is_file():
+        return str(local_candidate)
+
+    if os.name == "nt":
+        candidates = (
+            r"C:\Program Files\cloudflared\cloudflared.exe",
+            r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
+        )
+    else:
+        candidates = (
+            "/usr/local/bin/cloudflared",
+            "/usr/bin/cloudflared",
+            "/opt/homebrew/bin/cloudflared",
+        )
+    for cand in candidates:
+        if Path(cand).is_file():
+            return cand
+    return None
+
+
+def build_cloudflared_command(
+    bin_path: str,
+    mode: str,
+    origin_url: str = "",
+    token: str = "",
+    config_path: str = "",
+    protocol: str = "auto",
+    edge_ip_version: str = "auto",
+    no_tls_verify: bool = False,
+) -> tuple[list[str], dict[str, str]]:
+    """Build cloudflared argv and extra env (passes token via TUNNEL_TOKEN env, never argv)."""
+    norm_mode = normalize_cf_tunnel_mode(mode, token if not mode else "", config_path if not mode else "")
+    norm_proto = normalize_cf_tunnel_protocol(protocol)
+    norm_ip = normalize_cf_tunnel_edge_ip(edge_ip_version)
+    if norm_mode == "off":
+        raise ValueError("Cloudflare Tunnel mode is 'off'")
+    if not (bin_path or "").strip():
+        raise ValueError("cloudflared binary path is required")
+
+    cmd: list[str] = [bin_path, "--no-autoupdate", "tunnel"]
+    if norm_mode == "config":
+        cfg = (config_path or "").strip()
+        if not cfg:
+            raise ValueError("--cf-tunnel-config (or MCP_HUB_CF_TUNNEL_CONFIG) is required for config mode")
+        cmd.extend(["--config", cfg])
+    if norm_proto in ("http2", "quic"):
+        cmd.extend(["--protocol", norm_proto])
+    if norm_ip in ("4", "6"):
+        cmd.extend(["--edge-ip-version", norm_ip])
+
+    extra_env: dict[str, str] = {}
+    if norm_mode == "quick":
+        target_origin = (origin_url or "").strip()
+        if not target_origin:
+            raise ValueError("origin_url is required for Cloudflare Quick Tunnel")
+        if no_tls_verify or target_origin.lower().startswith("https://"):
+            cmd.append("--no-tls-verify")
+        cmd.extend(["--url", target_origin])
+    elif norm_mode == "token":
+        tok = (token or "").strip()
+        if not tok:
+            raise ValueError("--cf-tunnel-token (or MCP_HUB_CF_TUNNEL_TOKEN) is required for token mode")
+        cmd.append("run")
+        extra_env["TUNNEL_TOKEN"] = tok
+    elif norm_mode == "config":
+        cmd.append("run")
+
+    return cmd, extra_env
+
+
+class CloudflareTunnelManager:
+    """Supervises an embedded cloudflared subprocess for NAT / no-public-IP deployments."""
+
+    def __init__(
+        self,
+        mode: str,
+        origin_url: str,
+        token: str = "",
+        config_path: str = "",
+        public_url: str = "",
+        bin_path: str = "",
+        protocol: str = "auto",
+        edge_ip_version: str = "auto",
+        no_tls_verify: bool = False,
+        on_public_url: Callable[[str], None] | None = None,
+        max_log_lines: int = 80,
+        base_backoff: float = 2.0,
+        max_backoff: float = 30.0,
+    ) -> None:
+        self.mode = normalize_cf_tunnel_mode(mode, token if not mode else "", config_path if not mode else "")
+        if self.mode == "off":
+            raise ValueError("CloudflareTunnelManager requires mode 'quick', 'token', or 'config'")
+        self.origin_url = origin_url.strip().rstrip("/")
+        self.token = (token or "").strip()
+        self.config_path = (config_path or "").strip()
+        self.configured_public_url = (public_url or "").strip().rstrip("/")
+        self.protocol = normalize_cf_tunnel_protocol(protocol)
+        self.edge_ip_version = normalize_cf_tunnel_edge_ip(edge_ip_version)
+        self.no_tls_verify = bool(no_tls_verify)
+        self.on_public_url = on_public_url
+        self.base_backoff = max(0.05, float(base_backoff))
+        self.max_backoff = max(self.base_backoff, float(max_backoff))
+
+        if self.mode == "config":
+            if not self.config_path:
+                raise ValueError("--cf-tunnel-config (or MCP_HUB_CF_TUNNEL_CONFIG) is required for config mode")
+            if not Path(self.config_path).is_file():
+                raise FileNotFoundError(f"Cloudflare Tunnel config file not found: {self.config_path}")
+
+        resolved_bin = find_cloudflared_bin(bin_path)
+        if not resolved_bin:
+            raise FileNotFoundError(
+                "cloudflared binary not found in PATH or local .bin/. "
+                "Install cloudflared or run 'bash deploy/setup_cf_tunnel.sh' (or pass --cf-tunnel-bin)."
+            )
+        self.bin_path = resolved_bin
+        # Validate command & token/config up front so misconfigurations fail fast.
+        self._cmd, self._extra_env = build_cloudflared_command(
+            bin_path=self.bin_path,
+            mode=self.mode,
+            origin_url=self.origin_url,
+            token=self.token,
+            config_path=self.config_path,
+            protocol=self.protocol,
+            edge_ip_version=self.edge_ip_version,
+            no_tls_verify=self.no_tls_verify,
+        )
+        cfg_public_url = ""
+        if self.mode == "token":
+            self._tunnel_id = extract_cf_tunnel_id(self.token)
+        elif self.mode == "config":
+            self._tunnel_id, cfg_public_url = extract_cf_config_info(self.config_path)
+        else:
+            self._tunnel_id = ""
+
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._wakeup_event = threading.Event()
+        self._ready_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._proc: subprocess.Popen[str] | None = None
+        self._reconnect_requested = False
+
+        self._status = "stopped"
+        self._public_url = self.configured_public_url or cfg_public_url
+        self._pid: int | None = None
+        self._started_at: float | None = None
+        self._connected_at: float | None = None
+        self._restart_count = 0
+        self._active_connections = 0
+        self._edge_locations: list[str] = []
+        self._active_protocol = ""
+        self._last_error = ""
+        self._last_exit_code: int | None = None
+        self._logs: deque[str] = deque(maxlen=max(10, int(max_log_lines)))
+
+    def _scrub_text(self, text: str) -> str:
+        out = text
+        if self.token and self.token in out:
+            out = out.replace(self.token, "[REDACTED]")
+        out = _CF_TOKEN_ARG_RE.sub(r"\1[REDACTED]", out)
+        return out
+
+    def _append_log_locked(self, line: str) -> None:
+        cleaned = self._scrub_text(line).strip()
+        if cleaned:
+            self._logs.append(cleaned)
+
+    def _terminate_proc(self, proc: subprocess.Popen[str] | None) -> None:
+        if proc is None or proc.poll() is not None:
+            return
+        if os.name == "nt" and self.bin_path.lower().endswith((".cmd", ".bat")):
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+                return
+            except Exception:
+                pass
+        try:
+            proc.terminate()
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=3.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            else:
+                proc.kill()
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def _wait_backoff(self, seconds: float) -> bool:
+        """Wait for backoff duration; return True if stop requested, False to continue."""
+        deadline = time.time() + seconds
+        while not self._stop_event.is_set():
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return False
+            if self._wakeup_event.wait(timeout=min(remaining, 0.25)):
+                self._wakeup_event.clear()
+                return self._stop_event.is_set()
+        return True
+
+    def _process_log_line(self, line: str) -> bool:
+        """Parse a cloudflared output line and update state; returns True if healthy."""
+        url_callback_arg: str | None = None
+        became_healthy = False
+
+        with self._lock:
+            self._append_log_locked(line)
+
+            proto_m = _CF_PROTOCOL_RE.search(line)
+            if proto_m:
+                self._active_protocol = proto_m.group(1).lower()
+
+            if self.mode == "quick":
+                url_m = _CF_QUICK_URL_RE.search(line)
+                if url_m:
+                    discovered = url_m.group(0).rstrip("/")
+                    prev_url = self._public_url
+                    self._public_url = self.configured_public_url or discovered
+                    self._status = "running"
+                    self._last_error = ""
+                    if self._connected_at is None:
+                        self._connected_at = time.time()
+                    self._ready_event.set()
+                    became_healthy = True
+                    if discovered != prev_url and not self.configured_public_url:
+                        url_callback_arg = discovered
+            elif not self.configured_public_url and "ingress" in line:
+                inferred = extract_ingress_hostname(line, self.origin_url)
+                if inferred and inferred != self._public_url:
+                    self._public_url = inferred
+                    url_callback_arg = inferred
+
+            if _CF_CONN_REGISTERED_RE.search(line):
+                self._active_connections += 1
+                loc_m = _CF_LOCATION_RE.search(line)
+                if loc_m:
+                    loc = loc_m.group(1)
+                    if loc not in self._edge_locations:
+                        self._edge_locations.append(loc)
+                        if len(self._edge_locations) > 8:
+                            self._edge_locations = self._edge_locations[-8:]
+                self._status = "running"
+                self._last_error = ""
+                if self._connected_at is None:
+                    self._connected_at = time.time()
+                if self.mode in ("token", "config") or self._public_url:
+                    self._ready_event.set()
+                became_healthy = True
+            elif _CF_CONN_UNREGISTERED_RE.search(line):
+                self._active_connections = max(0, self._active_connections - 1)
+            elif (
+                " ERR " in line
+                or line.startswith("ERR ")
+                or "Provided Tunnel token is not valid" in line
+                or "failed to" in line.lower()
+                or "unauthorized" in line.lower()
+            ):
+                self._last_error = line[:300]
+
+        if url_callback_arg and self.on_public_url is not None:
+            try:
+                self.on_public_url(url_callback_arg)
+            except Exception:
+                pass
+        return became_healthy
+
+    def _supervisor_loop(self) -> None:
+        backoff = self.base_backoff
+        first_attempt = True
+        while not self._stop_event.is_set():
+            if not first_attempt:
+                with self._lock:
+                    self._restart_count += 1
+            first_attempt = False
+
+            with self._lock:
+                self._reconnect_requested = False
+                self._status = "starting"
+                self._active_connections = 0
+                self._edge_locations = []
+                self._pid = None
+                self._connected_at = None
+                if self.mode == "quick":
+                    self._public_url = self.configured_public_url
+                self._ready_event.clear()
+
+            env = os.environ.copy()
+            env.update(self._extra_env)
+
+            try:
+                proc = subprocess.Popen(
+                    self._cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+            except Exception as exc:
+                with self._lock:
+                    self._status = "error"
+                    self._last_error = f"failed to spawn cloudflared: {exc}"
+                    self._append_log_locked(f"[hub-tunnel] {self._last_error}")
+                if self._wait_backoff(backoff):
+                    break
+                backoff = min(self.max_backoff, backoff * 2.0)
+                continue
+
+            with self._lock:
+                self._proc = proc
+                self._pid = proc.pid
+                self._started_at = time.time()
+                self._append_log_locked(
+                    f"[hub-tunnel] started cloudflared pid={proc.pid} mode={self.mode} protocol={self.protocol}"
+                )
+
+            became_healthy = False
+            if proc.stdout is not None:
+                try:
+                    for raw_line in proc.stdout:
+                        line = self._scrub_text(raw_line.rstrip("\r\n"))
+                        if not line:
+                            continue
+                        if self._process_log_line(line):
+                            became_healthy = True
+                            backoff = self.base_backoff
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+
+            exit_code = proc.wait()
+            with self._lock:
+                self._proc = None
+                self._pid = None
+                self._last_exit_code = exit_code
+                self._active_connections = 0
+                self._connected_at = None
+                reconnect_now = self._reconnect_requested
+                self._reconnect_requested = False
+
+            if self._stop_event.is_set():
+                with self._lock:
+                    self._status = "stopped"
+                    self._append_log_locked(f"[hub-tunnel] cloudflared stopped (exit_code={exit_code})")
+                break
+
+            if reconnect_now:
+                with self._lock:
+                    self._status = "reconnecting"
+                    self._append_log_locked(
+                        f"[hub-tunnel] reconnecting cloudflared on request (prev exit_code={exit_code})"
+                    )
+                backoff = self.base_backoff
+                continue
+
+            with self._lock:
+                if not self._last_error:
+                    self._last_error = f"cloudflared exited unexpectedly (code={exit_code})"
+                is_fatal = bool(_CF_FATAL_ERR_RE.search(self._last_error))
+                self._status = "error" if is_fatal else "reconnecting"
+                self._append_log_locked(
+                    f"[hub-tunnel] cloudflared exited (code={exit_code}), retrying in {backoff:.1f}s"
+                )
+
+            if self._wait_backoff(backoff):
+                break
+            if not became_healthy:
+                backoff = min(self.max_backoff, backoff * 2.0)
+
+        with self._lock:
+            self._status = "stopped"
+            self._proc = None
+            self._pid = None
+            self._active_connections = 0
+
+    def start(self, wait_ready_seconds: float = 0.0) -> bool:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                already_ready = self._ready_event.is_set()
+                return already_ready
+            self._stop_event.clear()
+            self._wakeup_event.clear()
+            self._ready_event.clear()
+            self._status = "starting"
+            self._thread = threading.Thread(
+                target=self._supervisor_loop,
+                name="cf-tunnel-supervisor",
+                daemon=True,
+            )
+            self._thread.start()
+        if wait_ready_seconds > 0:
+            return self._ready_event.wait(timeout=wait_ready_seconds)
+        return True
+
+    def reconnect(self) -> dict[str, Any]:
+        with self._lock:
+            if self._stop_event.is_set() or self._thread is None or not self._thread.is_alive():
+                return self.get_status(include_logs=False)
+            self._reconnect_requested = True
+            self._status = "reconnecting"
+            self._last_error = ""
+            proc = self._proc
+            self._wakeup_event.set()
+        self._terminate_proc(proc)
+        return self.get_status(include_logs=False)
+
+    def stop(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            self._stop_event.set()
+            self._wakeup_event.set()
+            proc = self._proc
+            thread = self._thread
+        self._terminate_proc(proc)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        with self._lock:
+            self._status = "stopped"
+            self._proc = None
+            self._pid = None
+            self._active_connections = 0
+            self._connected_at = None
+
+    def get_status(self, include_logs: bool = False) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            ref_ts = self._connected_at or self._started_at
+            uptime = int(max(0, now - ref_ts)) if (ref_ts is not None and self._status == "running") else 0
+            data: dict[str, Any] = {
+                "enabled": True,
+                "mode": self.mode,
+                "status": self._status,
+                "public_url": self._public_url,
+                "origin_url": self.origin_url,
+                "protocol": self.protocol,
+                "active_protocol": self._active_protocol or self.protocol,
+                "edge_ip_version": self.edge_ip_version,
+                "tunnel_id": self._tunnel_id,
+                "binary": self.bin_path,
+                "pid": self._pid,
+                "active_connections": self._active_connections,
+                "edge_locations": list(self._edge_locations),
+                "restart_count": self._restart_count,
+                "uptime_seconds": uptime,
+                "connected_at": self._connected_at,
+                "last_error": self._last_error,
+                "last_exit_code": self._last_exit_code,
+            }
+            if include_logs:
+                data["logs"] = list(self._logs)
+            return data
+
+
 def _b64_encode(text: str) -> str:
     return base64.b64encode(text.encode("utf-8", errors="replace")).decode("ascii")
 
@@ -1229,9 +1916,12 @@ class HubState:
         github_api_base: str = "",
         install_dir: Path | None = None,
         tls_enabled: bool = False,
+        tunnel_manager: CloudflareTunnelManager | None = None,
     ) -> None:
         self.token = token
         self.public_url = public_url.rstrip("/")
+        self.tunnel_public_url = ""
+        self.tunnel_manager = tunnel_manager
         self.lock = threading.RLock()
         self.update_lock = threading.Lock()
         self._readonly = bool(readonly)
@@ -1249,6 +1939,60 @@ class HubState:
         self.agents: dict[str, AgentRecord] = {}
         self.mcp_sessions: dict[str, dict[str, Any]] = {}
         self.sse_sessions: dict[str, queue.Queue[tuple[str, str]]] = {}
+
+    def set_tunnel_public_url(self, url: str) -> None:
+        with self.lock:
+            self.tunnel_public_url = (url or "").strip().rstrip("/")
+
+    def get_effective_public_url(self) -> str:
+        with self.lock:
+            if self.public_url:
+                return self.public_url
+            if self.tunnel_public_url:
+                return self.tunnel_public_url
+            if self.tunnel_manager is not None:
+                st = self.tunnel_manager.get_status(include_logs=False)
+                if st.get("public_url"):
+                    return str(st["public_url"]).rstrip("/")
+            return ""
+
+    def get_tunnel_status(self, include_logs: bool = False) -> dict[str, Any]:
+        mgr = self.tunnel_manager
+        if mgr is None:
+            res: dict[str, Any] = {
+                "enabled": False,
+                "mode": "off",
+                "status": "disabled",
+                "public_url": self.public_url,
+                "origin_url": "",
+                "protocol": "auto",
+                "active_protocol": "",
+                "edge_ip_version": "auto",
+                "tunnel_id": "",
+                "binary": "",
+                "pid": None,
+                "active_connections": 0,
+                "edge_locations": [],
+                "restart_count": 0,
+                "uptime_seconds": 0,
+                "connected_at": None,
+                "last_error": "",
+                "last_exit_code": None,
+            }
+            if include_logs:
+                res["logs"] = []
+            return res
+        st = mgr.get_status(include_logs=include_logs)
+        if not st.get("public_url") and self.public_url:
+            st["public_url"] = self.public_url
+        return st
+
+    def reconnect_tunnel(self) -> dict[str, Any]:
+        mgr = self.tunnel_manager
+        if mgr is None:
+            return {"ok": False, "error": "Cloudflare Tunnel is not enabled"}
+        st = mgr.reconnect()
+        return {"ok": True, "tunnel": st}
 
     def _sync_mode_locked(self, now: float | None = None) -> None:
         ts = time.time() if now is None else now
@@ -1719,10 +2463,12 @@ class HubState:
                 if st in code_counts:
                     code_counts[st] += 1
             mode_info = self.get_mode_status()
+            tunnel_info = self.get_tunnel_status(include_logs=False)
             return {
                 "server": SERVER_NAME,
                 "version": SERVER_VERSION,
                 "tls": self.tls_enabled,
+                "tunnel": tunnel_info,
                 "readonly": mode_info["readonly"],
                 "mode": mode_info["mode"],
                 "readwrite_expires_at": mode_info["readwrite_expires_at"],
@@ -2309,10 +3055,21 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         return hmac.compare_digest(tok, self.state.token)
 
     def _public_hub_url(self) -> str:
-        if self.state.public_url:
-            return self.state.public_url
+        eff_url = self.state.get_effective_public_url()
+        if eff_url:
+            return eff_url
         default_proto = "https" if getattr(self.server, "tls_enabled", False) else "http"
-        proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip() or default_proto
+        proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip()
+        if not proto:
+            cf_visitor = self.headers.get("CF-Visitor", "").strip()
+            if cf_visitor:
+                try:
+                    vis = json.loads(cf_visitor)
+                    if isinstance(vis, dict) and vis.get("scheme") in ("http", "https"):
+                        proto = str(vis["scheme"])
+                except Exception:
+                    pass
+        proto = proto or default_proto
         host = (
             self.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
             or self.headers.get("Host", "").strip()
@@ -2442,14 +3199,31 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(200 if res.get("ok") else 502, res)
             return
 
+        if path == "/api/admin/tunnel":
+            if not self._is_admin_authorized(qs):
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            self._send_json(200, {
+                "ok": True,
+                "public_url": self._public_hub_url(),
+                "tunnel": self.state.get_tunnel_status(include_logs=True),
+            })
+            return
+
         if path == "/health":
             online = len(self.state.list_targets(include_offline=False))
             mode_info = self.state.get_mode_status()
+            tunnel_info = self.state.get_tunnel_status(include_logs=False)
             self._send_json(200, {
                 "status": "ok",
                 "server": SERVER_NAME,
                 "version": SERVER_VERSION,
                 "tls": bool(getattr(self.server, "tls_enabled", False)),
+                "tunnel": {
+                    "enabled": bool(tunnel_info.get("enabled", False)),
+                    "mode": tunnel_info.get("mode", "off"),
+                    "status": tunnel_info.get("status", "disabled"),
+                },
                 "readonly": mode_info["readonly"],
                 "mode": mode_info["mode"],
                 "online_targets": online,
@@ -2553,6 +3327,10 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
 
         if path == "/api/admin/mode":
             self._handle_admin_set_mode()
+            return
+
+        if path == "/api/admin/tunnel/reconnect":
+            self._handle_admin_reconnect_tunnel()
             return
 
         if path == "/api/admin/targets/disconnect":
@@ -2728,6 +3506,13 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         if data is None:
             return
         res = self.state.disconnect_target(str(data.get("target") or ""))
+        self._send_json(200 if res.get("ok") else 400, res)
+
+    def _handle_admin_reconnect_tunnel(self) -> None:
+        if not self._is_admin_authorized():
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        res = self.state.reconnect_tunnel()
         self._send_json(200 if res.get("ok") else 400, res)
 
     def _handle_admin_tool(self, tool_name: str) -> None:
@@ -3089,6 +3874,12 @@ class OpsHubServer(ThreadingHTTPServer):
 
     def shutdown(self) -> None:
         self._stop_sse = True
+        mgr = self.hub_state.tunnel_manager
+        if mgr is not None:
+            try:
+                mgr.stop()
+            except Exception:
+                pass
         super().shutdown()
 
     def trigger_restart(self) -> None:
@@ -3137,6 +3928,47 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--tls-dir",
         default=os.environ.get("MCP_HUB_TLS_DIR", ""),
         help="Directory to store auto-generated self-signed TLS files (default: <hub_dir>/.tls).",
+    )
+    parser.add_argument(
+        "--cf-tunnel",
+        default=os.environ.get("MCP_HUB_CF_TUNNEL", ""),
+        help="Enable built-in Cloudflare Tunnel ('off', 'quick', 'token', or 'config').",
+    )
+    parser.add_argument(
+        "--cf-tunnel-token",
+        default=os.environ.get("MCP_HUB_CF_TUNNEL_TOKEN", ""),
+        help="Cloudflare Zero Trust Tunnel Token (passed securely to cloudflared via TUNNEL_TOKEN env).",
+    )
+    parser.add_argument(
+        "--cf-tunnel-config",
+        default=os.environ.get("MCP_HUB_CF_TUNNEL_CONFIG", ""),
+        help="Path to locally-managed cloudflared config.yml (for browser-authorized 'config' mode).",
+    )
+    parser.add_argument(
+        "--cf-tunnel-bin",
+        default=os.environ.get("MCP_HUB_CF_TUNNEL_BIN", ""),
+        help="Optional explicit path to cloudflared executable.",
+    )
+    parser.add_argument(
+        "--cf-tunnel-protocol",
+        default=os.environ.get("MCP_HUB_CF_TUNNEL_PROTOCOL", "auto"),
+        help="Cloudflare Tunnel transport protocol: auto (default), http2 (recommended when UDP/QUIC is blocked), or quic.",
+    )
+    parser.add_argument(
+        "--cf-tunnel-edge-ip-version",
+        default=os.environ.get("MCP_HUB_CF_TUNNEL_EDGE_IP_VERSION", "auto"),
+        help="Cloudflare Tunnel edge IP version: auto (default), 4, or 6.",
+    )
+    parser.add_argument(
+        "--cf-tunnel-url",
+        default=os.environ.get("MCP_HUB_CF_TUNNEL_URL", ""),
+        help="Optional local origin URL override for Quick Tunnel (default: auto-detected local Hub URL).",
+    )
+    parser.add_argument(
+        "--cf-tunnel-no-tls-verify",
+        action="store_true",
+        default=False,
+        help="Pass --no-tls-verify to cloudflared Quick Tunnel (auto-enabled when local Hub uses native TLS).",
     )
     parser.add_argument(
         "--readonly",
@@ -3288,6 +4120,17 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"[{SERVER_NAME}] TLS configuration error: {exc}\n")
         return 1
 
+    try:
+        cf_token = args.cf_tunnel_token.strip()
+        cf_config = args.cf_tunnel_config.strip()
+        cf_mode = normalize_cf_tunnel_mode(args.cf_tunnel, cf_token, cf_config)
+        cf_protocol = normalize_cf_tunnel_protocol(args.cf_tunnel_protocol)
+        cf_edge_ip = normalize_cf_tunnel_edge_ip(args.cf_tunnel_edge_ip_version)
+        cf_no_tls_verify = bool(args.cf_tunnel_no_tls_verify or _env_bool("MCP_HUB_CF_TUNNEL_NO_TLS_VERIFY", False))
+    except Exception as exc:
+        sys.stderr.write(f"[{SERVER_NAME}] Cloudflare Tunnel configuration error: {exc}\n")
+        return 1
+
     state = HubState(
         token=token,
         public_url=args.public_url,
@@ -3301,7 +4144,48 @@ def main(argv: list[str] | None = None) -> int:
     server = OpsHubServer((args.host, args.port), state, ssl_context=ssl_ctx)
     actual_port = server.server_address[1]
     scheme = "https" if ssl_ctx is not None else "http"
-    display_url = state.public_url or f"{scheme}://{args.host if args.host != '0.0.0.0' else '<SERVER_IP>'}:{actual_port}"
+
+    tunnel_manager: CloudflareTunnelManager | None = None
+    if cf_mode != "off":
+        local_connect_host = args.host if args.host not in ("0.0.0.0", "::", "*", "") else "127.0.0.1"
+        if ":" in local_connect_host and not local_connect_host.startswith("["):
+            local_connect_host = f"[{local_connect_host}]"
+        origin_url = args.cf_tunnel_url.strip() or f"{scheme}://{local_connect_host}:{actual_port}"
+        banner_printed = threading.Event()
+
+        def _on_tunnel_url(discovered_url: str) -> None:
+            state.set_tunnel_public_url(discovered_url)
+            if banner_printed.is_set():
+                print(f"[{SERVER_NAME}] Cloudflare Tunnel URL updated: {discovered_url}", flush=True)
+
+        try:
+            tunnel_manager = CloudflareTunnelManager(
+                mode=cf_mode,
+                origin_url=origin_url,
+                token=cf_token,
+                config_path=cf_config,
+                public_url=state.public_url,
+                bin_path=args.cf_tunnel_bin.strip(),
+                protocol=cf_protocol,
+                edge_ip_version=cf_edge_ip,
+                no_tls_verify=cf_no_tls_verify or (ssl_ctx is not None),
+                on_public_url=_on_tunnel_url,
+            )
+        except Exception as exc:
+            server.server_close()
+            sys.stderr.write(f"[{SERVER_NAME}] Cloudflare Tunnel initialization error: {exc}\n")
+            return 1
+
+        state.tunnel_manager = tunnel_manager
+        print(f"[{SERVER_NAME}] Starting Cloudflare Tunnel (mode={cf_mode}, protocol={cf_protocol})...", flush=True)
+        tunnel_manager.start(wait_ready_seconds=8.0 if cf_mode == "quick" else 5.0)
+        tunnel_status = tunnel_manager.get_status(include_logs=False)
+        if tunnel_status.get("public_url") and not state.public_url:
+            state.set_tunnel_public_url(str(tunnel_status["public_url"]))
+        banner_printed.set()
+
+    eff_public_url = state.get_effective_public_url()
+    display_url = eff_public_url or f"{scheme}://{args.host if args.host != '0.0.0.0' else '<SERVER_IP>'}:{actual_port}"
 
     print(f"[{SERVER_NAME}] Listening on {scheme}://{args.host}:{actual_port}")
     print(f"[{SERVER_NAME}] Public URL: {display_url}")
@@ -3309,12 +4193,29 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[{SERVER_NAME}] MCP Streamable HTTP: {display_url}/mcp")
     print(f"[{SERVER_NAME}] MCP Legacy SSE:      {display_url}/sse")
     print(f"[{SERVER_NAME}] Native TLS:          {tls_mode_desc}")
+    if tunnel_manager is not None:
+        tst = tunnel_manager.get_status(include_logs=False)
+        print(
+            f"[{SERVER_NAME}] Cloudflare Tunnel:   ON (mode={tst['mode']}, status={tst['status']}, "
+            f"protocol={tst['active_protocol'] or tst['protocol']})"
+        )
+    else:
+        print(f"[{SERVER_NAME}] Cloudflare Tunnel:   OFF")
     print(f"[{SERVER_NAME}] Readonly mode:       {'ON' if state.readonly else 'OFF'}")
     if generated:
         print(f"[{SERVER_NAME}] Generated Bearer Token (set MCP_HUB_TOKEN to persist): {token}")
     else:
         print(f"[{SERVER_NAME}] Using configured Bearer Token (length={len(token)})")
     sys.stdout.flush()
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    if hasattr(signal, "SIGTERM"):
+        try:
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+        except Exception:
+            pass
 
     try:
         server.serve_forever()

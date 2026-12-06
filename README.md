@@ -14,14 +14,17 @@ D:\tools\mcp_hub\
 │   ├── agent.mjs              # Node.js 14+ 远程 Agent（内置模块）
 │   └── agent.sh               # POSIX /bin/sh + curl/wget 兜底 Agent
 ├── deploy/
-│   ├── deploy_server.sh       # Linux 一键安装/注册 systemd 服务脚本
-│   ├── setup_tls.sh           # 原生 TLS 傻瓜式交互配置向导（自签 / Cloudflare 源证书）
-│   ├── update_server.sh       # 基于 GitHub Release 的命令行一键更新脚本
-│   ├── Caddyfile.example      # Caddy 自动 HTTPS 反代模板
-│   ├── nginx.conf.example     # Nginx HTTPS 反代模板（已关闭缓冲）
-│   └── Dockerfile             # 可选容器化部署模板
+│   ├── install.sh                  # 无参数交互式一键安装脚本（支持 curl | bash 与 CF 隧道全流程）
+│   ├── deploy_server.sh            # Linux 一键安装/注册 systemd 服务脚本
+│   ├── setup_tls.sh                # 原生 TLS 傻瓜式交互配置向导（自签 / Cloudflare 源证书）
+│   ├── setup_cf_tunnel.sh          # Cloudflare Tunnel 傻瓜式配置向导（Token / 浏览器授权 / Quick）
+│   ├── update_server.sh            # 基于 GitHub Release 的命令行一键更新脚本
+│   ├── Caddyfile.example           # Caddy 自动 HTTPS 反代模板
+│   ├── nginx.conf.example          # Nginx HTTPS 反代模板（已关闭缓冲）
+│   ├── Dockerfile                  # 可选容器化部署模板
+│   └── docker-compose.cf-tunnel.yml # 无公网 IP Docker + cloudflared 组合部署模板
 ├── web/
-│   └── index.html             # 内置 Web 运维控制台（接入码续期 / 一键更新）
+│   └── index.html                  # 内置 Web 运维控制台（接入码续期 / CF 隧道状态 / 一键更新）
 ├── configs/
 │   ├── antigravity_mcp.json   # Antigravity MCP 配置模板
 │   └── workbuddy_mcp.json     # WorkBuddy MCP 配置模板
@@ -31,9 +34,27 @@ D:\tools\mcp_hub\
 
 ---
 
-## 第一步：在阿里云韩国服务器部署 Hub
+## 第一步：部署 Hub 服务端
 
-> **安全组提醒**：如果直接走 HTTP 测试，请在阿里云安全组放行 `8787/TCP`；如果走域名 HTTPS（推荐），只需放行 `80/TCP` 与 `443/TCP`，`8787` 仅监听本机。
+### 方式 0：无参数交互式一键安装（最省事，推荐首选）
+
+无论是**没有公网 IP 的内网机器**（Cloudflare 隧道），还是**有公网 IP 的云服务器**，直接贴这一行回车，按屏幕数字选择即可自动完成安装、配置隧道并打印控制台地址与 Token：
+
+```bash
+# 远程一键安装（无需提前 git clone）
+curl -fsSL https://raw.githubusercontent.com/Jeanbin/mcp_hub/main/deploy/install.sh | bash
+
+# 或在已下载的仓库目录里直接运行
+bash deploy/install.sh
+```
+
+交互菜单支持 4 种模式：
+1. **固定域名 Cloudflare 隧道（粘贴 Token，最推荐）** — 只需粘贴 Token，自动从 Cloudflare 后台路由识别固定域名，无需手填域名；
+2. **固定域名 Cloudflare 隧道（浏览器点一下授权，免进后台）** — 只需输入域名，在手机/电脑浏览器点一下授权，脚本自动建隧道、配 DNS 解析并启动；
+3. **临时免费 Cloudflare 隧道** — 免账号免域名，0 配置生成 `https://*.trycloudflare.com`；
+4. **普通部署** — 直接监听端口（适合已有公网 IP 的机器）。
+
+> **安全组提醒**：如果走 Cloudflare 隧道，**无需公网 IP，也无需开放任何入站端口**（本地仅监听 `127.0.0.1`）；如果直接走 HTTP 测试，请在安全组放行 `8787/TCP`；如果走域名 HTTPS 反代，放行 `80/TCP` 与 `443/TCP`。
 
 ### 方式 1：1 分钟快速启动（开发测试）
 
@@ -95,6 +116,85 @@ python3 hub.py --port 2096 --tls-self-signed --public-url https://ops.example.co
 运行 `bash /opt/ops-mcp-hub/deploy/setup_tls.sh`，选择 **`2) 粘贴 Cloudflare 源服务器证书`**，按提示粘贴证书和私钥，脚本会自动校验匹配、写入权限与 `/etc/ops-mcp-hub.env` 并重启服务。
 
 > 若需手动配置 `/etc/ops-mcp-hub.env`，可设置 `MCP_HUB_TLS_CERT`、`MCP_HUB_TLS_KEY`（单 PEM 合并文件时可省略）以及可选的 `MCP_HUB_TLS_CLIENT_CA`（Cloudflare Authenticated Origin Pulls mTLS）。原生 TLS 强制最低版本 TLS 1.2，握手在工作线程内异步执行并带 15 秒超时，不会阻塞主监听线程。
+
+### 方式 4：Cloudflare Tunnel 内网穿透（无需公网 IP / 无需开放任何入站端口）
+
+如果 Hub 部署在**内网机器、家庭服务器、NAT VPS 或公司办公机**等没有公网 IP 的环境，可直接通过内置的 **Cloudflare Tunnel（`cloudflared`）** 主动出站打通公网 HTTPS，本地仅监听 `127.0.0.1` 即可安全对外提供控制台、MCP 与远程 Agent 接入服务。
+
+> 最省事的做法是直接运行 `curl -fsSL https://raw.githubusercontent.com/Jeanbin/mcp_hub/main/deploy/install.sh | bash`（或已安装后运行 `bash /opt/ops-mcp-hub/deploy/setup_cf_tunnel.sh`），按菜单选 1/2/3 即可。如需命令行非交互参数，可使用下方方式：
+
+#### 方式 A：固定域名 Named Tunnel（Cloudflare Zero Trust Token，生产推荐）
+
+1. 登录 [Cloudflare Zero Trust](https://one.dash.cloudflare.com/) → **Networks → Tunnels → Create a tunnel（Cloudflared）**。
+2. 复制安装页提供的 **Tunnel Token**（以 `eyJ...` 开头；直接粘贴整段 `cloudflared service install eyJ...` 也可自动提取）。
+3. 在 **Public Hostname** 添加你的域名（例如 `ops.example.com`），回源 Service 填 **`HTTP` → `127.0.0.1:8787`**。
+4. 在服务器上运行向导或一行命令（**连 `--domain` 都可省略**，`hub.py` 会自动从 `cloudflared` 拉回的路由配置识别固定域名）：
+
+```bash
+# 方式 1：无参数交互式向导（自动安装 cloudflared 并引导配置）
+bash /opt/ops-mcp-hub/deploy/setup_cf_tunnel.sh
+
+# 方式 2：单参数一行配置并重启 systemd 服务
+bash /opt/ops-mcp-hub/deploy/setup_cf_tunnel.sh --token "<你的Tunnel_Token>" --protocol http2
+
+# 方式 3：全新机器一行安装 + 配置
+curl -fsSL https://raw.githubusercontent.com/Jeanbin/mcp_hub/main/deploy/install.sh | bash -s -- --cf-token "<你的Tunnel_Token>"
+
+# 方式 4：前台手动运行（Token 通过 TUNNEL_TOKEN 环境变量注入，不暴露在 ps 命令行）
+MCP_HUB_HOST=127.0.0.1 MCP_HUB_CF_TUNNEL=token MCP_HUB_CF_TUNNEL_PROTOCOL=http2 \
+  MCP_HUB_CF_TUNNEL_TOKEN="<你的Tunnel_Token>" python3 hub.py
+```
+
+#### 方式 B：浏览器一键授权固定域名（免进 Zero Trust 后台，自动建隧道 + 自动配 DNS）
+
+只需输入你的域名（已托管在 Cloudflare），终端弹出官方链接后在电脑或手机浏览器点一下 **Authorize**，脚本自动完成创建隧道、写入 DNS CNAME、生成本地 `config.yml` 并启动服务：
+
+```bash
+# 交互式安装向导里选 2，或直接一行执行：
+bash /opt/ops-mcp-hub/deploy/setup_cf_tunnel.sh --auto-login ops.example.com --protocol http2
+
+# 或全新机器一键安装：
+curl -fsSL https://raw.githubusercontent.com/Jeanbin/mcp_hub/main/deploy/install.sh | bash -s -- --cf-domain ops.example.com
+```
+
+#### 方式 C：临时免费 Quick 隧道（零账号零域名，即开即用）
+
+无需注册 Cloudflare 账号或准备域名，`hub.py` 启动后会自动托管 `cloudflared` 并捕获分配的 `https://*.trycloudflare.com` 公网地址，自动注入到 `/join.sh`、接入命令及 Web 控制台 MCP 配置模板中：
+
+```bash
+# 方式 1：全新机器一行安装并直接输出公网地址与 Token
+curl -fsSL https://raw.githubusercontent.com/Jeanbin/mcp_hub/main/deploy/install.sh | bash -s -- --cf-quick
+
+# 方式 2：命令行前台一行启动（需已安装 cloudflared）
+python3 hub.py --host 127.0.0.1 --cf-tunnel quick --cf-tunnel-protocol http2
+
+# 方式 3：已安装 Hub 后通过向导启用
+bash /opt/ops-mcp-hub/deploy/setup_cf_tunnel.sh --quick --protocol http2
+```
+
+> **提示**：Quick 隧道每次重启会分配新的随机 `*.trycloudflare.com` 域名，适合临时排障或快速体验；长期部署请使用方式 A 或方式 B。
+
+#### 方式 D：Docker Compose 零端口部署
+
+直接参考 [docker-compose.cf-tunnel.yml](deploy/docker-compose.cf-tunnel.yml)（Cloudflare Public Hostname 回源填 `http://ops-mcp-hub:8787`，宿主机无需映射任何端口）：
+
+```bash
+# 固定域名 Token 模式
+MCP_HUB_TOKEN=$(openssl rand -hex 16) \
+MCP_HUB_PUBLIC_URL=https://ops.example.com \
+CF_TUNNEL_TOKEN="<你的Tunnel_Token>" \
+CF_TUNNEL_PROTOCOL=http2 \
+docker compose -f deploy/docker-compose.cf-tunnel.yml up -d
+
+# 或临时 Quick 隧道模式（查看 cloudflared-quick 日志获取公网 URL）
+MCP_HUB_TOKEN=$(openssl rand -hex 16) \
+CF_TUNNEL_PROTOCOL=http2 \
+docker compose -f deploy/docker-compose.cf-tunnel.yml --profile quick up -d ops-mcp-hub cloudflared-quick
+```
+
+> **网络与控制台提示**：
+> - 中国大陆或企业内网若限制 UDP/7844（QUIC），请务必设置 `--cf-tunnel-protocol http2`（或 `MCP_HUB_CF_TUNNEL_PROTOCOL=http2`），改走纯 TCP/443 出站；如遇双栈问题可同时设置 `MCP_HUB_CF_TUNNEL_EDGE_IP_VERSION=4`。
+> - 启用后，Web 控制台顶部会显示 `CF Tunnel` 实时状态徽章，进入「**Cloudflare 隧道**」标签页可查看公网地址、协议/边缘节点、自动脱敏后的 `cloudflared` 运行日志，并支持一键重连（Token 与核心参数仅在服务端向导或 `.env` 中维护，不经 HTTP 暴露）。
 
 ---
 

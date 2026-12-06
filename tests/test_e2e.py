@@ -2145,6 +2145,735 @@ with socket.create_connection((host, port), timeout=timeout_s) as sock:
             mock_srv.server_close()
             mock_thread.join(timeout=3)
 
+    def _create_fake_cloudflared(self, out_dir: Path, py_body: str) -> Path:
+        py_script = out_dir / "fake_cloudflared_impl.py"
+        py_script.write_text(py_body, encoding="utf-8")
+        if os.name == "nt":
+            wrapper = out_dir / "fake_cloudflared.cmd"
+            wrapper.write_text(
+                f'@echo off\r\n"{sys.executable}" "{py_script}" %*\r\n',
+                encoding="utf-8",
+            )
+            return wrapper
+        wrapper = out_dir / "fake_cloudflared.sh"
+        wrapper.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{py_script}" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(wrapper, 0o755)
+        return wrapper
+
+    def test_cf_tunnel_arg_parsing_token_id_and_command_builder(self) -> None:
+        # Mode normalization & token auto-inference
+        self.assertEqual(hub.normalize_cf_tunnel_mode("", ""), "off")
+        self.assertEqual(hub.normalize_cf_tunnel_mode("", "eyJtok"), "token")
+        self.assertEqual(hub.normalize_cf_tunnel_mode("off", "eyJtok"), "off")
+        self.assertEqual(hub.normalize_cf_tunnel_mode("disabled", "eyJtok"), "off")
+        self.assertEqual(hub.normalize_cf_tunnel_mode("try", ""), "quick")
+        self.assertEqual(hub.normalize_cf_tunnel_mode("named", ""), "token")
+        with self.assertRaises(ValueError):
+            hub.normalize_cf_tunnel_mode("invalid-mode")
+
+        # Protocol & edge IP normalization
+        self.assertEqual(hub.normalize_cf_tunnel_protocol(""), "auto")
+        self.assertEqual(hub.normalize_cf_tunnel_protocol("HTTP2"), "http2")
+        self.assertEqual(hub.normalize_cf_tunnel_protocol("quic"), "quic")
+        with self.assertRaises(ValueError):
+            hub.normalize_cf_tunnel_protocol("tcp")
+
+        self.assertEqual(hub.normalize_cf_tunnel_edge_ip(""), "auto")
+        self.assertEqual(hub.normalize_cf_tunnel_edge_ip("ipv4"), "4")
+        self.assertEqual(hub.normalize_cf_tunnel_edge_ip("6"), "6")
+        with self.assertRaises(ValueError):
+            hub.normalize_cf_tunnel_edge_ip("5")
+
+        # Non-secret tunnel ID extraction
+        raw_tok_obj = {"a": "acct1", "t": "11111111-2222-3333-4444-555555555555", "s": "TOP_SECRET_VALUE"}
+        sample_tok = base64.b64encode(json.dumps(raw_tok_obj).encode("utf-8")).decode("ascii").rstrip("=")
+        self.assertEqual(hub.extract_cf_tunnel_id(sample_tok), "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(hub.extract_cf_tunnel_id("not-a-valid-token"), "")
+
+        # Command builder: quick HTTP vs quick HTTPS
+        q_cmd, q_env = hub.build_cloudflared_command(
+            bin_path="/usr/local/bin/cloudflared",
+            mode="quick",
+            origin_url="http://127.0.0.1:8787",
+            protocol="http2",
+            edge_ip_version="4",
+        )
+        self.assertEqual(
+            q_cmd,
+            [
+                "/usr/local/bin/cloudflared",
+                "--no-autoupdate",
+                "tunnel",
+                "--protocol",
+                "http2",
+                "--edge-ip-version",
+                "4",
+                "--url",
+                "http://127.0.0.1:8787",
+            ],
+        )
+        self.assertEqual(q_env, {})
+
+        q_tls_cmd, _ = hub.build_cloudflared_command(
+            bin_path="/usr/local/bin/cloudflared",
+            mode="quick",
+            origin_url="https://127.0.0.1:2096",
+        )
+        self.assertIn("--no-tls-verify", q_tls_cmd)
+        self.assertIn("https://127.0.0.1:2096", q_tls_cmd)
+
+        # Command builder: token passed exclusively via TUNNEL_TOKEN env (never CLI argv)
+        t_cmd, t_env = hub.build_cloudflared_command(
+            bin_path="/usr/local/bin/cloudflared",
+            mode="token",
+            token=sample_tok,
+            protocol="http2",
+        )
+        self.assertEqual(
+            t_cmd,
+            ["/usr/local/bin/cloudflared", "--no-autoupdate", "tunnel", "--protocol", "http2", "run"],
+        )
+        self.assertNotIn(sample_tok, " ".join(t_cmd))
+        self.assertEqual(t_env, {"TUNNEL_TOKEN": sample_tok})
+
+        with self.assertRaises(ValueError):
+            hub.build_cloudflared_command("/usr/local/bin/cloudflared", mode="token", token="")
+
+        # CLI args & release update manifest
+        parsed = hub.parse_args([
+            "--cf-tunnel", "token",
+            "--cf-tunnel-token", sample_tok,
+            "--cf-tunnel-protocol", "http2",
+            "--cf-tunnel-edge-ip-version", "4",
+            "--cf-tunnel-bin", "/opt/bin/cloudflared",
+            "--cf-tunnel-no-tls-verify",
+        ])
+        self.assertEqual(parsed.cf_tunnel, "token")
+        self.assertEqual(parsed.cf_tunnel_token, sample_tok)
+        self.assertEqual(parsed.cf_tunnel_protocol, "http2")
+        self.assertEqual(parsed.cf_tunnel_edge_ip_version, "4")
+        self.assertEqual(parsed.cf_tunnel_bin, "/opt/bin/cloudflared")
+        self.assertTrue(parsed.cf_tunnel_no_tls_verify)
+        self.assertIn("deploy/install.sh", hub.UPDATE_FILES)
+        self.assertIn("deploy/setup_cf_tunnel.sh", hub.UPDATE_FILES)
+        self.assertIn("deploy/docker-compose.cf-tunnel.yml", hub.UPDATE_FILES)
+        self.assertIn("deploy/install.sh", hub.EXECUTABLE_FILES)
+        self.assertIn("deploy/setup_cf_tunnel.sh", hub.EXECUTABLE_FILES)
+
+        # Config mode normalization, command builder, and ingress log hostname extraction
+        self.assertEqual(hub.normalize_cf_tunnel_mode("", "", "/etc/ops-mcp-hub/cloudflared/config.yml"), "config")
+        self.assertEqual(hub.normalize_cf_tunnel_mode("oauth"), "config")
+        c_cmd, c_env = hub.build_cloudflared_command(
+            bin_path="/usr/local/bin/cloudflared",
+            mode="config",
+            config_path="/etc/ops-mcp-hub/cloudflared/config.yml",
+            protocol="http2",
+            edge_ip_version="4",
+        )
+        self.assertEqual(
+            c_cmd,
+            [
+                "/usr/local/bin/cloudflared",
+                "--no-autoupdate",
+                "tunnel",
+                "--config",
+                "/etc/ops-mcp-hub/cloudflared/config.yml",
+                "--protocol",
+                "http2",
+                "--edge-ip-version",
+                "4",
+                "run",
+            ],
+        )
+        self.assertEqual(c_env, {})
+        with self.assertRaises(ValueError):
+            hub.build_cloudflared_command("/usr/local/bin/cloudflared", mode="config", config_path="")
+
+        # Ingress hostname parser covers escaped quoted JSON, unquoted JSON, and JSON logs
+        escaped_line = (
+            '2026-12-06T13:40:00Z INF Updated to new configuration '
+            'config="{\\"ingress\\":[{\\"hostname\\":\\"other.example.com\\",\\"service\\":\\"http://127.0.0.1:9000\\"},'
+            '{\\"hostname\\":\\"ops.example.com\\",\\"service\\":\\"http://127.0.0.1:8787\\"},'
+            '{\\"service\\":\\"http_status:404\\"}]}" version=1'
+        )
+        self.assertEqual(
+            hub.extract_ingress_hostname(escaped_line, "http://127.0.0.1:8787"),
+            "https://ops.example.com",
+        )
+        unquoted_line = (
+            'INF Updated to new configuration '
+            'config={"ingress":[{"hostname":"*.wild.example.com","service":"http://127.0.0.1:8787"},'
+            '{"hostname":"hub.example.com","service":"http://localhost:8787"},{"service":"http_status:404"}]} version=2'
+        )
+        self.assertEqual(
+            hub.extract_ingress_hostname(unquoted_line, "http://127.0.0.1:8787"),
+            "https://hub.example.com",
+        )
+        json_log_line = json.dumps({
+            "level": "info",
+            "message": "Updated to new configuration",
+            "config": json.dumps({
+                "ingress": [
+                    {"hostname": "json-hub.example.com", "service": "http://127.0.0.1:8787"},
+                    {"service": "http_status:404"},
+                ]
+            }),
+        })
+        self.assertEqual(
+            hub.extract_ingress_hostname(json_log_line, "http://127.0.0.1:8787"),
+            "https://json-hub.example.com",
+        )
+
+    def test_cf_tunnel_disabled_endpoints_and_web_ui_presence(self) -> None:
+        st_h, _, raw_h = self._http("/health")
+        self.assertEqual(st_h, 200)
+        health = json.loads(raw_h.decode("utf-8"))
+        self.assertEqual(health["tunnel"], {"enabled": False, "mode": "off", "status": "disabled"})
+
+        # Unauthorized access blocked
+        st_u, _, _ = self._http("/api/admin/tunnel")
+        self.assertEqual(st_u, 401)
+        st_ur, _, _ = self._http("/api/admin/tunnel/reconnect", method="POST", body=b"{}")
+        self.assertEqual(st_ur, 401)
+
+        admin_hdrs = {"Authorization": f"Bearer {self.admin_token}"}
+        st_t, _, raw_t = self._http("/api/admin/tunnel", headers=admin_hdrs)
+        self.assertEqual(st_t, 200)
+        td = json.loads(raw_t.decode("utf-8"))
+        self.assertTrue(td["ok"])
+        self.assertFalse(td["tunnel"]["enabled"])
+        self.assertEqual(td["tunnel"]["status"], "disabled")
+        self.assertEqual(td["tunnel"]["logs"], [])
+
+        st_r, _, raw_r = self._http(
+            "/api/admin/tunnel/reconnect",
+            method="POST",
+            body=b"{}",
+            headers=admin_hdrs,
+        )
+        self.assertEqual(st_r, 400)
+        self.assertFalse(json.loads(raw_r.decode("utf-8"))["ok"])
+
+        st_ui, _, raw_ui = self._http("/")
+        self.assertEqual(st_ui, 200)
+        html = raw_ui.decode("utf-8")
+        self.assertIn("tab-tunnel", html)
+        self.assertIn("tunnelBadge", html)
+        self.assertIn("/api/admin/tunnel/reconnect", html)
+
+    def test_cf_tunnel_quick_mode_lifecycle_public_url_and_reconnect(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-cf-quick-"))
+        self.temp_dirs.append(tmp_dir)
+        counter_file = tmp_dir / "run_count.txt"
+        fake_py = f"""
+import pathlib, signal, sys, time
+counter = pathlib.Path({str(counter_file)!r})
+n = int(counter.read_text().strip()) + 1 if counter.exists() else 1
+counter.write_text(str(n))
+stop = False
+def _stop(*_a):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, _stop)
+print("INF Initial protocol http2", flush=True)
+print(f"|  https://quick-demo-run{{n}}.trycloudflare.com  |", flush=True)
+loc = "hkg01" if n == 1 else "nrt05"
+print(f"INF Registered tunnel connection connIndex=0 location={{loc}} protocol=http2", flush=True)
+deadline = time.time() + 25
+while not stop and time.time() < deadline:
+    time.sleep(0.05)
+"""
+        fake_bin = self._create_fake_cloudflared(tmp_dir, fake_py)
+
+        q_state = hub.HubState(token=self.admin_token, offline_after=45, readonly=True)
+        q_server = hub.OpsHubServer(("127.0.0.1", 0), q_state)
+        q_port = q_server.server_address[1]
+        q_base = f"http://127.0.0.1:{q_port}"
+        mgr = hub.CloudflareTunnelManager(
+            mode="quick",
+            origin_url=q_base,
+            bin_path=str(fake_bin),
+            protocol="http2",
+            on_public_url=q_state.set_tunnel_public_url,
+            base_backoff=0.1,
+            max_backoff=0.5,
+        )
+        q_state.tunnel_manager = mgr
+        q_thread = threading.Thread(target=q_server.serve_forever, daemon=True)
+        q_thread.start()
+
+        def _req(path: str, method: str = "GET", body: bytes | None = None, headers: dict[str, str] | None = None):
+            req = urllib.request.Request(f"{q_base}{path}", data=body, headers=headers or {}, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return resp.status, resp.read()
+            except urllib.error.HTTPError as exc:
+                return exc.code, exc.read()
+
+        admin_hdrs = {"Authorization": f"Bearer {self.admin_token}"}
+        try:
+            self.assertTrue(mgr.start(wait_ready_seconds=8.0))
+
+            # /health shows quick tunnel running
+            st_h, raw_h = _req("/health")
+            self.assertEqual(st_h, 200)
+            self.assertEqual(
+                json.loads(raw_h.decode("utf-8"))["tunnel"],
+                {"enabled": True, "mode": "quick", "status": "running"},
+            )
+
+            # /api/admin/overview & /join.sh & join commands automatically use trycloudflare URL
+            st_ov, raw_ov = _req("/api/admin/overview", headers=admin_hdrs)
+            self.assertEqual(st_ov, 200)
+            ov = json.loads(raw_ov.decode("utf-8"))
+            self.assertEqual(ov["public_url"], "https://quick-demo-run1.trycloudflare.com")
+            self.assertEqual(ov["tunnel"]["edge_locations"], ["hkg01"])
+            self.assertEqual(ov["tunnel"]["active_protocol"], "http2")
+            self.assertEqual(ov["tunnel"]["active_connections"], 1)
+
+            st_j, raw_j = _req("/join.sh")
+            self.assertEqual(st_j, 200)
+            self.assertIn('DEFAULT_HUB_URL="https://quick-demo-run1.trycloudflare.com"', raw_j.decode("utf-8"))
+
+            st_code, raw_code = _req(
+                "/api/admin/code",
+                method="POST",
+                body=b"{}",
+                headers={**admin_hdrs, "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_code, 200)
+            code_res = json.loads(raw_code.decode("utf-8"))
+            self.assertIn("https://quick-demo-run1.trycloudflare.com/join.sh", code_res["commands"]["wget"])
+
+            # /api/admin/tunnel includes logs
+            st_t, raw_t = _req("/api/admin/tunnel", headers=admin_hdrs)
+            self.assertEqual(st_t, 200)
+            td = json.loads(raw_t.decode("utf-8"))
+            self.assertTrue(any("quick-demo-run1.trycloudflare.com" in line for line in td["tunnel"]["logs"]))
+
+            # Trigger one-click reconnect and confirm updated URL + edge location + restart_count
+            st_rec, raw_rec = _req("/api/admin/tunnel/reconnect", method="POST", body=b"{}", headers=admin_hdrs)
+            self.assertEqual(st_rec, 200)
+            self.assertTrue(json.loads(raw_rec.decode("utf-8"))["ok"])
+
+            deadline = time.time() + 10.0
+            updated_ok = False
+            while time.time() < deadline:
+                _, raw_t2 = _req("/api/admin/tunnel", headers=admin_hdrs)
+                t2 = json.loads(raw_t2.decode("utf-8"))["tunnel"]
+                if (
+                    t2["status"] == "running"
+                    and t2["public_url"] == "https://quick-demo-run2.trycloudflare.com"
+                    and t2["restart_count"] >= 1
+                ):
+                    self.assertEqual(t2["edge_locations"], ["nrt05"])
+                    updated_ok = True
+                    break
+                time.sleep(0.15)
+            self.assertTrue(updated_ok, "Tunnel did not reconnect with new Quick Tunnel URL in time")
+
+            st_j2, raw_j2 = _req("/join.sh")
+            self.assertEqual(st_j2, 200)
+            self.assertIn('DEFAULT_HUB_URL="https://quick-demo-run2.trycloudflare.com"', raw_j2.decode("utf-8"))
+        finally:
+            q_server.shutdown()
+            q_server.server_close()
+            q_thread.join(timeout=5)
+            self.assertEqual(mgr.get_status()["status"], "stopped")
+
+    def test_cf_tunnel_token_mode_security_auto_restart_and_cf_visitor(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-cf-token-"))
+        self.temp_dirs.append(tmp_dir)
+        counter_file = tmp_dir / "tok_runs.txt"
+        tok_payload = {
+            "a": "acct_demo",
+            "t": "abcd1234-5678-90ef-abcd-1234567890ef",
+            "s": "SUPER_SECRET_TUNNEL_KEY_999",
+        }
+        secret_token = base64.b64encode(json.dumps(tok_payload).encode("utf-8")).decode("ascii")
+        fake_py = f"""
+import os, pathlib, signal, sys, time
+tok = os.environ.get("TUNNEL_TOKEN", "")
+if not tok or tok in " ".join(sys.argv):
+    print("ERR token missing from env or leaked in argv", flush=True)
+    sys.exit(99)
+counter = pathlib.Path({str(counter_file)!r})
+n = int(counter.read_text().strip()) + 1 if counter.exists() else 1
+counter.write_text(str(n))
+stop = False
+def _stop(*_a):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, _stop)
+print(f"INF debug echo should be scrubbed: {{tok}}", flush=True)
+if n == 1:
+    print("ERR transient dial timeout to edge", flush=True)
+    sys.exit(1)
+print("INF Registered tunnel connection connIndex=0 location=sin02 protocol=http2", flush=True)
+deadline = time.time() + 25
+while not stop and time.time() < deadline:
+    time.sleep(0.05)
+"""
+        fake_bin = self._create_fake_cloudflared(tmp_dir, fake_py)
+
+        t_state = hub.HubState(token=self.admin_token, offline_after=45, readonly=True)
+        t_server = hub.OpsHubServer(("127.0.0.1", 0), t_state)
+        t_port = t_server.server_address[1]
+        t_base = f"http://127.0.0.1:{t_port}"
+        mgr = hub.CloudflareTunnelManager(
+            mode="token",
+            origin_url=t_base,
+            token=secret_token,
+            bin_path=str(fake_bin),
+            protocol="http2",
+            base_backoff=0.15,
+            max_backoff=0.5,
+        )
+        t_state.tunnel_manager = mgr
+        t_thread = threading.Thread(target=t_server.serve_forever, daemon=True)
+        t_thread.start()
+
+        def _req(path: str, headers: dict[str, str] | None = None):
+            req = urllib.request.Request(f"{t_base}{path}", headers=headers or {}, method="GET")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, resp.read()
+
+        admin_hdrs = {"Authorization": f"Bearer {self.admin_token}"}
+        try:
+            mgr.start(wait_ready_seconds=0.0)
+            deadline = time.time() + 10.0
+            connected = False
+            tunnel_payload: dict = {}
+            while time.time() < deadline:
+                _, raw = _req("/api/admin/tunnel", headers=admin_hdrs)
+                tunnel_payload = json.loads(raw.decode("utf-8"))
+                t_info = tunnel_payload["tunnel"]
+                if t_info["status"] == "running" and t_info["restart_count"] >= 1:
+                    connected = True
+                    break
+                time.sleep(0.15)
+            self.assertTrue(connected, f"Token tunnel failed to auto-recover: {tunnel_payload}")
+
+            t_info = tunnel_payload["tunnel"]
+            self.assertEqual(t_info["mode"], "token")
+            self.assertEqual(t_info["tunnel_id"], "abcd1234-5678-90ef-abcd-1234567890ef")
+            self.assertEqual(t_info["edge_locations"], ["sin02"])
+            self.assertEqual(t_info["active_protocol"], "http2")
+            self.assertEqual(t_info["last_error"], "")
+
+            # Ensure raw token and secret are NEVER exposed in status or logs
+            serialized = json.dumps(tunnel_payload)
+            self.assertNotIn(secret_token, serialized)
+            self.assertNotIn("SUPER_SECRET_TUNNEL_KEY_999", serialized)
+            self.assertIn("[REDACTED]", serialized)
+
+            # Verify CF-Visitor header infers https:// when X-Forwarded-Proto & public_url are absent
+            st_cf, raw_cf = _req(
+                "/api/admin/overview",
+                headers={
+                    **admin_hdrs,
+                    "Host": "ops-tunnel.example.com",
+                    "CF-Visitor": '{"scheme":"https"}',
+                },
+            )
+            self.assertEqual(st_cf, 200)
+            ov_cf = json.loads(raw_cf.decode("utf-8"))
+            self.assertEqual(ov_cf["public_url"], "https://ops-tunnel.example.com")
+        finally:
+            t_server.shutdown()
+            t_server.server_close()
+            t_thread.join(timeout=5)
+            self.assertEqual(mgr.get_status()["status"], "stopped")
+
+    def test_cf_tunnel_token_auto_domain_and_config_mode_e2e(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-cf-auto-"))
+        self.temp_dirs.append(tmp_dir)
+
+        # 1) Token mode WITHOUT --public-url auto-discovers fixed hostname from cloudflared ingress log
+        tok_payload = {
+            "a": "acct_auto",
+            "t": "22222222-3333-4444-5555-666666666666",
+            "s": "SECRET_AUTO_999",
+        }
+        tok = base64.b64encode(json.dumps(tok_payload).encode("utf-8")).decode("ascii")
+        token_py = """
+import signal, time
+stop = False
+def _stop(*_a):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, _stop)
+print('INF Updated to new configuration config="{\\\\"ingress\\\\":[{\\\\"hostname\\\\":\\\\"auto-ops.example.com\\\\",\\\\"service\\\\":\\\\"http://127.0.0.1:8787\\\\"},{\\\\"service\\\\":\\\\"http_status:404\\\\"}]}" version=1', flush=True)
+print('INF Registered tunnel connection connIndex=0 location=hkg02 protocol=http2', flush=True)
+deadline = time.time() + 20
+while not stop and time.time() < deadline:
+    time.sleep(0.05)
+"""
+        tok_bin = self._create_fake_cloudflared(tmp_dir / "tok_bin" if False else tmp_dir, token_py)
+        st1 = hub.HubState(token=self.admin_token, offline_after=45, readonly=True)
+        srv1 = hub.OpsHubServer(("127.0.0.1", 0), st1)
+        p1 = srv1.server_address[1]
+        mgr1 = hub.CloudflareTunnelManager(
+            mode="token",
+            origin_url=f"http://127.0.0.1:{p1}",
+            token=tok,
+            bin_path=str(tok_bin),
+            protocol="http2",
+            on_public_url=st1.set_tunnel_public_url,
+            base_backoff=0.1,
+            max_backoff=0.5,
+        )
+        st1.tunnel_manager = mgr1
+        th1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+        th1.start()
+        try:
+            self.assertTrue(mgr1.start(wait_ready_seconds=8.0))
+            deadline = time.time() + 5.0
+            while time.time() < deadline and not st1.get_effective_public_url():
+                time.sleep(0.05)
+            self.assertEqual(st1.get_effective_public_url(), "https://auto-ops.example.com")
+            with urllib.request.urlopen(f"http://127.0.0.1:{p1}/join.sh", timeout=5) as resp:
+                self.assertIn('DEFAULT_HUB_URL="https://auto-ops.example.com"', resp.read().decode("utf-8"))
+        finally:
+            srv1.shutdown()
+            srv1.server_close()
+            th1.join(timeout=5)
+
+        # 2) Config mode (browser OAuth local config.yml)
+        cfg_dir = tmp_dir / "cfg_mode"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        cfg_yml = cfg_dir / "config.yml"
+        cfg_yml.write_text(
+            "tunnel: 99999999-8888-7777-6666-555555555555\n"
+            f"credentials-file: {cfg_dir / 'cred.json'}\n\n"
+            "ingress:\n"
+            "  - hostname: oauth-ops.example.com\n"
+            "    service: http://127.0.0.1:8787\n"
+            "  - service: http_status:404\n",
+            encoding="utf-8",
+        )
+        tid_parsed, url_parsed = hub.extract_cf_config_info(str(cfg_yml))
+        self.assertEqual(tid_parsed, "99999999-8888-7777-6666-555555555555")
+        self.assertEqual(url_parsed, "https://oauth-ops.example.com")
+
+        cfg_py = """
+import signal, sys, time
+if "--config" not in sys.argv or "run" not in sys.argv:
+    sys.exit(88)
+stop = False
+def _stop(*_a):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, _stop)
+print("INF Registered tunnel connection connIndex=0 location=nrt01 protocol=http2", flush=True)
+deadline = time.time() + 20
+while not stop and time.time() < deadline:
+    time.sleep(0.05)
+"""
+        cfg_bin = self._create_fake_cloudflared(cfg_dir, cfg_py)
+        st2 = hub.HubState(token=self.admin_token, offline_after=45, readonly=True)
+        srv2 = hub.OpsHubServer(("127.0.0.1", 0), st2)
+        p2 = srv2.server_address[1]
+        mgr2 = hub.CloudflareTunnelManager(
+            mode="config",
+            origin_url=f"http://127.0.0.1:{p2}",
+            config_path=str(cfg_yml),
+            bin_path=str(cfg_bin),
+            protocol="http2",
+            on_public_url=st2.set_tunnel_public_url,
+            base_backoff=0.1,
+            max_backoff=0.5,
+        )
+        st2.tunnel_manager = mgr2
+        th2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        th2.start()
+        try:
+            self.assertTrue(mgr2.start(wait_ready_seconds=8.0))
+            info = mgr2.get_status(include_logs=True)
+            self.assertEqual(info["mode"], "config")
+            self.assertEqual(info["status"], "running")
+            self.assertEqual(info["tunnel_id"], "99999999-8888-7777-6666-555555555555")
+            self.assertEqual(info["public_url"], "https://oauth-ops.example.com")
+            self.assertEqual(info["edge_locations"], ["nrt01"])
+            self.assertEqual(st2.get_effective_public_url(), "https://oauth-ops.example.com")
+            with urllib.request.urlopen(f"http://127.0.0.1:{p2}/health", timeout=5) as resp:
+                h = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(h["tunnel"], {"enabled": True, "mode": "config", "status": "running"})
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+            th2.join(timeout=5)
+            self.assertEqual(mgr2.get_status()["status"], "stopped")
+
+    def test_interactive_install_sh_all_four_modes(self) -> None:
+        sh_bin = self._find_posix_sh()
+        if not sh_bin:
+            self.skipTest("POSIX bash unavailable")
+        bash_bin = str(Path(sh_bin).parent / ("bash.exe" if os.name == "nt" else "bash"))
+        if not Path(bash_bin).is_file():
+            bash_bin = shutil.which("bash") or ""
+        if not bash_bin:
+            self.skipTest("bash executable unavailable")
+
+        tmp_root = Path(tempfile.mkdtemp(prefix="ops-install-sh-"))
+        self.temp_dirs.append(tmp_root)
+        fake_home = tmp_root / "home"
+        fake_home.mkdir()
+
+        fake_cf_py = tmp_root / "fake_cf_cli.py"
+        fake_cf_py.write_text(
+            """
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if "--version" in args:
+    print("cloudflared version 2026.2.0")
+    sys.exit(0)
+if "login" in args:
+    cert_dir = pathlib.Path(os.environ["HOME"]) / ".cloudflared"
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    (cert_dir / "cert.pem").write_text("-----BEGIN ARGO TUNNEL TOKEN-----\\nFAKE\\n-----END ARGO TUNNEL TOKEN-----\\n")
+    print("You have successfully logged in.")
+    sys.exit(0)
+if "create" in args:
+    cred_path = pathlib.Path(args[args.index("--credentials-file") + 1])
+    uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    cred_path.write_text(json.dumps({"TunnelID": uuid, "AccountTag": "acc", "TunnelSecret": "sec"}))
+    print(f"Created tunnel {args[-1]} with id {uuid}")
+    sys.exit(0)
+if "route" in args and "dns" in args:
+    print(f"Added CNAME {args[-1]}")
+    sys.exit(0)
+if "validate" in args:
+    print("OK")
+    sys.exit(0)
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        fake_cf = tmp_root / "cloudflared"
+        fake_cf.write_bytes(
+            f'#!/bin/sh\nexec "{self._to_posix_path(sys.executable)}" "{self._to_posix_path(fake_cf_py)}" "$@"\n'.encode("utf-8")
+        )
+        os.chmod(fake_cf, 0o755)
+
+        install_sh = self._to_posix_path(ROOT_DIR / "deploy" / "install.sh")
+        base_env = os.environ.copy()
+        base_env["OPS_HUB_USE_STDIN"] = "1"
+        base_env["HOME"] = self._to_posix_path(fake_home)
+        if os.name == "nt":
+            # Ensure Git Bash can resolve coreutils (cp/mkdir/sed/tr) and python3
+            py_shim_dir = tmp_root / "pybin"
+            py_shim_dir.mkdir()
+            py3_shim = py_shim_dir / "python3"
+            py3_shim.write_bytes(
+                f'#!/bin/sh\nexec "{self._to_posix_path(sys.executable)}" "$@"\n'.encode("utf-8")
+            )
+            os.chmod(py3_shim, 0o755)
+            git_usr_bin = str(Path(sh_bin).parent)
+            base_env["PATH"] = f"{py_shim_dir}{os.pathsep}{git_usr_bin}{os.pathsep}{base_env.get('PATH', '')}"
+
+        # Option 1: Interactive Token mode (only pick 1 + paste full cloudflared command)
+        inst1, env1 = tmp_root / "inst1", tmp_root / "env1.env"
+        tok1 = base64.b64encode(
+            json.dumps({"a": "acc", "t": "12345678-1234-1234-1234-1234567890ab", "s": "sec"}).encode("utf-8")
+        ).decode("ascii")
+        r1 = subprocess.run(
+            [
+                bash_bin, install_sh,
+                "--install-dir", self._to_posix_path(inst1),
+                "--env-file", self._to_posix_path(env1),
+                "--bin", self._to_posix_path(fake_cf),
+                "--skip-install", "--no-restart",
+            ],
+            input=f"1\nsudo cloudflared service install {tok1}\n",
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=base_env,
+            timeout=30,
+        )
+        self.assertEqual(r1.returncode, 0, f"Option 1 failed:\n{r1.stdout}\n{r1.stderr}")
+        t1 = env1.read_text(encoding="utf-8")
+        self.assertIn("MCP_HUB_HOST=127.0.0.1\n", t1)
+        self.assertIn("MCP_HUB_CF_TUNNEL=token\n", t1)
+        self.assertIn(f"MCP_HUB_CF_TUNNEL_TOKEN={tok1}\n", t1)
+        self.assertIn("MCP_HUB_CF_TUNNEL_PROTOCOL=http2\n", t1)
+        self.assertTrue((inst1 / "deploy" / "install.sh").is_file())
+
+        # Option 2: Interactive Browser OAuth auto-login (only pick 2 + enter domain)
+        inst2, env2, cfg2 = tmp_root / "inst2", tmp_root / "env2.env", tmp_root / "cf_cfg2"
+        r2 = subprocess.run(
+            [
+                bash_bin, install_sh,
+                "--install-dir", self._to_posix_path(inst2),
+                "--env-file", self._to_posix_path(env2),
+                "--config-dir", self._to_posix_path(cfg2),
+                "--bin", self._to_posix_path(fake_cf),
+                "--skip-install", "--no-restart",
+            ],
+            input="2\noauth.example.com\n",
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=base_env,
+            timeout=30,
+        )
+        self.assertEqual(r2.returncode, 0, f"Option 2 failed:\n{r2.stdout}\n{r2.stderr}")
+        t2 = env2.read_text(encoding="utf-8")
+        self.assertIn("MCP_HUB_CF_TUNNEL=config\n", t2)
+        self.assertIn("MCP_HUB_PUBLIC_URL=https://oauth.example.com\n", t2)
+        self.assertTrue((cfg2 / "config.yml").is_file())
+        yml2 = (cfg2 / "config.yml").read_text(encoding="utf-8")
+        self.assertIn("tunnel: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", yml2)
+        self.assertIn("hostname: oauth.example.com", yml2)
+        self.assertIn("service: http://127.0.0.1:8787", yml2)
+
+        # Option 3: Interactive Quick mode (only pick 3!)
+        inst3, env3 = tmp_root / "inst3", tmp_root / "env3.env"
+        r3 = subprocess.run(
+            [
+                bash_bin, install_sh,
+                "--install-dir", self._to_posix_path(inst3),
+                "--env-file", self._to_posix_path(env3),
+                "--bin", self._to_posix_path(fake_cf),
+                "--skip-install", "--no-restart",
+            ],
+            input="3\n",
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=base_env,
+            timeout=30,
+        )
+        self.assertEqual(r3.returncode, 0, f"Option 3 failed:\n{r3.stdout}\n{r3.stderr}")
+        t3 = env3.read_text(encoding="utf-8")
+        self.assertIn("MCP_HUB_CF_TUNNEL=quick\n", t3)
+        self.assertIn("MCP_HUB_HOST=127.0.0.1\n", t3)
+
+        # Option 4: Interactive Direct mode (pick 4 + Enter for default port 8787)
+        inst4, env4 = tmp_root / "inst4", tmp_root / "env4.env"
+        r4 = subprocess.run(
+            [
+                bash_bin, install_sh,
+                "--install-dir", self._to_posix_path(inst4),
+                "--env-file", self._to_posix_path(env4),
+                "--no-restart",
+            ],
+            input="4\n\n",
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=base_env,
+            timeout=30,
+        )
+        self.assertEqual(r4.returncode, 0, f"Option 4 failed:\n{r4.stdout}\n{r4.stderr}")
+        t4 = env4.read_text(encoding="utf-8")
+        self.assertIn("MCP_HUB_CF_TUNNEL=off\n", t4)
+        self.assertIn("MCP_HUB_PORT=8787\n", t4)
+
 
 if __name__ == "__main__":
     unittest.main()

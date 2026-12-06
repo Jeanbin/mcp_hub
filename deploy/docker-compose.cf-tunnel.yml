@@ -1,0 +1,77 @@
+# Docker Compose deployment for Ops MCP Hub behind Cloudflare Tunnel (no public IP or inbound ports needed).
+#
+# === Mode 1 (Recommended): Named Tunnel with fixed custom domain ===
+# 1. Create a tunnel in Cloudflare Zero Trust -> Networks -> Tunnels -> Cloudflared.
+# 2. Add a Public Hostname (e.g. ops.example.com) pointing to Service: HTTP -> ops-mcp-hub:8787
+# 3. Copy the Tunnel Token (eyJ...) and start:
+#      MCP_HUB_TOKEN=$(openssl rand -hex 16) \
+#      MCP_HUB_PUBLIC_URL=https://ops.example.com \
+#      CF_TUNNEL_TOKEN=<your_tunnel_token> \
+#      CF_TUNNEL_PROTOCOL=http2 \
+#      docker compose -f deploy/docker-compose.cf-tunnel.yml up -d
+#
+# === Mode 2: Free ephemeral Quick Tunnel (no Cloudflare account/domain required) ===
+#      MCP_HUB_TOKEN=$(openssl rand -hex 16) \
+#      CF_TUNNEL_PROTOCOL=http2 \
+#      docker compose -f deploy/docker-compose.cf-tunnel.yml --profile quick up -d ops-mcp-hub cloudflared-quick
+#      docker compose -f deploy/docker-compose.cf-tunnel.yml logs -f cloudflared-quick
+#    Copy the generated https://*.trycloudflare.com URL from the logs.
+
+services:
+  ops-mcp-hub:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: ops-mcp-hub
+    restart: unless-stopped
+    environment:
+      MCP_HUB_HOST: "0.0.0.0"
+      MCP_HUB_PORT: "8787"
+      MCP_HUB_TOKEN: "${MCP_HUB_TOKEN:?Please set MCP_HUB_TOKEN}"
+      MCP_HUB_PUBLIC_URL: "${MCP_HUB_PUBLIC_URL:-}"
+      MCP_HUB_READONLY: "${MCP_HUB_READONLY:-1}"
+      MCP_HUB_GITHUB_REPO: "${MCP_HUB_GITHUB_REPO:-Jeanbin/mcp_hub}"
+    # Uncomment below only if you also want local host access on 127.0.0.1:8787
+    # ports:
+    #   - "127.0.0.1:8787:8787"
+    networks:
+      - ops-hub-net
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: ops-mcp-hub-cloudflared
+    restart: unless-stopped
+    depends_on:
+      - ops-mcp-hub
+    command:
+      - "--no-autoupdate"
+      - "tunnel"
+      - "--protocol"
+      - "${CF_TUNNEL_PROTOCOL:-auto}"
+      - "run"
+    environment:
+      TUNNEL_TOKEN: "${CF_TUNNEL_TOKEN:-}"
+    networks:
+      - ops-hub-net
+
+  cloudflared-quick:
+    image: cloudflare/cloudflared:latest
+    container_name: ops-mcp-hub-cloudflared-quick
+    profiles:
+      - quick
+    restart: unless-stopped
+    depends_on:
+      - ops-mcp-hub
+    command:
+      - "--no-autoupdate"
+      - "tunnel"
+      - "--protocol"
+      - "${CF_TUNNEL_PROTOCOL:-auto}"
+      - "--url"
+      - "http://ops-mcp-hub:8787"
+    networks:
+      - ops-hub-net
+
+networks:
+  ops-hub-net:
+    driver: bridge
