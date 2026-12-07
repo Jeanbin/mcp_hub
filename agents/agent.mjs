@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawnSync } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import fs from "fs";
 import http from "http";
 import https from "https";
@@ -8,8 +8,17 @@ import path from "path";
 
 const USER_AGENT = "ops-agent/1.0";
 let stopRequested = false;
+let logFilePath = "";
 process.on("SIGINT", () => { stopRequested = true; });
 process.on("SIGTERM", () => { stopRequested = true; });
+
+function logLine(msg, isErr = false) {
+  if (isErr) console.error(msg);
+  else console.log(msg);
+  if (logFilePath) {
+    try { fs.appendFileSync(logFilePath, `${msg}\n`, "utf8"); } catch (_) {}
+  }
+}
 
 function extractErrorMessage(data, raw) {
   if (data && typeof data === "object") {
@@ -24,7 +33,7 @@ function extractErrorMessage(data, raw) {
 }
 
 function parseArgs(argv) {
-  const args = { hub: "", code: "", name: "", idle: null, workdir: "", insecure: false };
+  const args = { hub: "", code: "", name: "", idle: null, workdir: "", logFile: "", insecure: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--hub" && i + 1 < argv.length) { args.hub = argv[++i]; }
@@ -35,6 +44,7 @@ function parseArgs(argv) {
       if (!Number.isNaN(parsed)) args.idle = parsed;
     }
     else if (a === "--workdir" && i + 1 < argv.length) { args.workdir = argv[++i]; }
+    else if (a === "--log-file" && i + 1 < argv.length) { args.logFile = argv[++i]; }
     else if (a === "--insecure") { args.insecure = true; }
   }
   return args;
@@ -95,63 +105,201 @@ function httpJson(urlStr, { method = "GET", payload = null, token = "", timeoutM
   });
 }
 
+function decodeSmartBytes(buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf || ""), "utf8");
+  if (b.length === 0) return "";
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(b);
+  } catch (_) {
+    if (process.platform === "win32") {
+      for (const enc of ["gb18030", "gbk"]) {
+        try {
+          return new TextDecoder(enc, { fatal: false }).decode(b);
+        } catch (_) {}
+      }
+    }
+    return b.toString("utf8");
+  }
+}
+
 function truncateBuf(buf, maxBytes) {
   const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf || ""), "utf8");
   if (b.length <= maxBytes) {
-    return { text: b.toString("utf8"), truncated: false };
+    return { text: decodeSmartBytes(b), truncated: false };
   }
-  return { text: b.subarray(0, maxBytes).toString("utf8"), truncated: true };
+  const slice = b.subarray(0, maxBytes);
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(b);
+    return { text: slice.toString("utf8"), truncated: true };
+  } catch (_) {
+    return { text: decodeSmartBytes(slice), truncated: true };
+  }
+}
+
+function findPowershellBin() {
+  const pathEnv = process.env.PATH || "";
+  for (const name of ["pwsh.exe", "powershell.exe"]) {
+    for (const dir of pathEnv.split(path.delimiter)) {
+      if (!dir) continue;
+      const cand = path.join(dir, name);
+      if (fs.existsSync(cand)) return cand;
+    }
+  }
+  const sysRoot = process.env.SystemRoot || "C:\\Windows";
+  const fallback = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  if (fs.existsSync(fallback)) return fallback;
+  return "powershell.exe";
+}
+
+function buildWindowsShellArgs(cmd) {
+  const wrapped = [
+    "try { [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}",
+    "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}",
+    "$OutputEncoding = New-Object System.Text.UTF8Encoding($false)",
+    "$global:LASTEXITCODE = 0",
+    cmd,
+    "$__ops_ok = $?",
+    "if ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { exit $global:LASTEXITCODE }",
+    "if (-not $__ops_ok) { exit 1 }",
+    "exit 0",
+  ].join("\n");
+  const encoded = Buffer.from(wrapped, "utf16le").toString("base64");
+  return ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded];
+}
+
+function killProcessTree(pid) {
+  if (!pid) return;
+  if (process.platform === "win32") {
+    try {
+      spawnSync("taskkill.exe", ["/F", "/T", "/PID", String(pid)], {
+        stdio: "ignore",
+        timeout: 5000,
+        windowsHide: true,
+      });
+    } catch (_) {}
+  }
 }
 
 function execCmd(task) {
-  const cmd = String(task.cmd || "");
-  const timeoutSec = Math.max(1, Math.min(120, parseInt(task.timeout_seconds || 30, 10)));
-  const maxBytes = Math.max(512, Math.min(262144, parseInt(task.max_bytes || 32768, 10)));
-  const cwd = String(task.cwd || "").trim() || undefined;
+  return new Promise((resolve) => {
+    const cmd = String(task.cmd || "");
+    const timeoutSec = Math.max(1, Math.min(120, parseInt(task.timeout_seconds || 30, 10)));
+    const maxBytes = Math.max(512, Math.min(262144, parseInt(task.max_bytes || 32768, 10)));
+    const cwd = String(task.cwd || "").trim() || undefined;
 
-  if (cwd && !fs.existsSync(cwd)) {
-    return { ok: false, exit_code: 1, error: `cwd does not exist: ${cwd}` };
-  }
+    if (cwd && !fs.existsSync(cwd)) {
+      resolve({ ok: false, exit_code: 1, error: `cwd does not exist: ${cwd}` });
+      return;
+    }
 
-  const isWin = process.platform === "win32";
-  const bin = isWin ? "cmd" : "/bin/sh";
-  const binArgs = isWin ? ["/c", cmd] : ["-c", cmd];
+    const isWin = process.platform === "win32";
+    const bin = isWin ? findPowershellBin() : "/bin/sh";
+    const binArgs = isWin ? buildWindowsShellArgs(cmd) : ["-c", cmd];
+    const maxCap = Math.max(maxBytes * 2, 1024 * 1024);
 
-  const res = spawnSync(bin, binArgs, {
-    cwd,
-    timeout: timeoutSec * 1000,
-    maxBuffer: Math.max(maxBytes * 2, 1024 * 1024),
-  });
+    let child;
+    try {
+      child = spawn(bin, binArgs, {
+        cwd,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (err) {
+      resolve({ ok: false, exit_code: 1, error: err.message });
+      return;
+    }
 
-  if (res.error && res.error.code === "ETIMEDOUT") {
-    const out = truncateBuf(res.stdout, Math.floor(maxBytes / 2));
-    const err = truncateBuf(res.stderr, Math.floor(maxBytes / 2));
-    return {
-      ok: false,
-      exit_code: 124,
-      stdout: out.text,
-      stderr: err.text,
-      truncated: true,
-      error: `command timed out after ${timeoutSec}s`,
+    const outChunks = [];
+    const errChunks = [];
+    let outTotal = 0;
+    let errTotal = 0;
+    let capTruncated = false;
+    let timedOut = false;
+    let settled = false;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
     };
-  }
-  if (res.error) {
-    return { ok: false, exit_code: 1, error: res.error.message };
-  }
 
-  const out = truncateBuf(res.stdout, maxBytes);
-  const outLen = Buffer.byteLength(out.text, "utf8");
-  const rem = Math.max(256, maxBytes - outLen);
-  const err = truncateBuf(res.stderr, out.truncated ? Math.min(Math.floor(maxBytes / 2), rem) : rem);
-  const code = typeof res.status === "number" ? res.status : 1;
+    child.stdout.on("data", (chunk) => {
+      if (outTotal < maxCap) {
+        const keep = chunk.subarray(0, maxCap - outTotal);
+        outChunks.push(keep);
+        outTotal += keep.length;
+        if (keep.length < chunk.length) capTruncated = true;
+      } else {
+        capTruncated = true;
+      }
+    });
 
-  return {
-    ok: code === 0,
-    exit_code: code,
-    stdout: out.text,
-    stderr: err.text,
-    truncated: out.truncated || err.truncated,
-  };
+    child.stderr.on("data", (chunk) => {
+      if (errTotal < maxCap) {
+        const keep = chunk.subarray(0, maxCap - errTotal);
+        errChunks.push(keep);
+        errTotal += keep.length;
+        if (keep.length < chunk.length) capTruncated = true;
+      } else {
+        capTruncated = true;
+      }
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (isWin) {
+        killProcessTree(child.pid);
+      }
+      try { child.kill("SIGKILL"); } catch (_) {}
+      setTimeout(() => {
+        const out = truncateBuf(Buffer.concat(outChunks), Math.floor(maxBytes / 2));
+        const err = truncateBuf(Buffer.concat(errChunks), Math.floor(maxBytes / 2));
+        finish({
+          ok: false,
+          exit_code: 124,
+          stdout: out.text,
+          stderr: err.text,
+          truncated: true,
+          error: `command timed out after ${timeoutSec}s`,
+        });
+      }, 1500);
+    }, timeoutSec * 1000);
+
+    child.on("error", (err) => {
+      finish({ ok: false, exit_code: 1, error: err.message });
+    });
+
+    child.on("close", (code) => {
+      const outBuf = Buffer.concat(outChunks);
+      const errBuf = Buffer.concat(errChunks);
+      if (timedOut) {
+        const out = truncateBuf(outBuf, Math.floor(maxBytes / 2));
+        const err = truncateBuf(errBuf, Math.floor(maxBytes / 2));
+        finish({
+          ok: false,
+          exit_code: 124,
+          stdout: out.text,
+          stderr: err.text,
+          truncated: true,
+          error: `command timed out after ${timeoutSec}s`,
+        });
+        return;
+      }
+      const out = truncateBuf(outBuf, maxBytes);
+      const outLen = Buffer.byteLength(out.text, "utf8");
+      const rem = Math.max(256, maxBytes - outLen);
+      const err = truncateBuf(errBuf, out.truncated ? Math.min(Math.floor(maxBytes / 2), rem) : rem);
+      const exitCode = typeof code === "number" ? code : 1;
+      finish({
+        ok: exitCode === 0,
+        exit_code: exitCode,
+        stdout: out.text,
+        stderr: err.text,
+        truncated: capTruncated || out.truncated || err.truncated,
+      });
+    });
+  });
 }
 
 function readFileTask(task) {
@@ -168,7 +316,7 @@ function readFileTask(task) {
   const maxBytes = Math.max(512, Math.min(262144, parseInt(task.max_bytes || 65536, 10)));
 
   try {
-    const raw = fs.readFileSync(filePath, "utf8");
+    const raw = decodeSmartBytes(fs.readFileSync(filePath));
     const lines = raw.split(/(?<=\n)/);
     const totalLines = lines.length;
     let selected;
@@ -226,6 +374,14 @@ function cleanupWorkdir(workdir) {
     const abs = path.resolve(workdir);
     if (path.basename(abs).startsWith("ops-agent-") && fs.existsSync(abs)) {
       fs.rmSync(abs, { recursive: true, force: true });
+      if (process.platform === "win32" && fs.existsSync(abs)) {
+        const child = spawn(
+          "cmd.exe",
+          ["/d", "/c", `ping -n 3 127.0.0.1 >nul & rmdir /s /q "${abs}"`],
+          { detached: true, stdio: "ignore", windowsHide: true }
+        );
+        child.unref();
+      }
     }
   } catch (_) {}
 }
@@ -236,6 +392,7 @@ function sleepMs(ms) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  logFilePath = (args.logFile || "").trim();
   if (!args.hub || !args.code) {
     console.error("Usage: agent.mjs --hub <url> --code <code> [--name <name>] [--idle <min>] [--workdir <dir>] [--insecure]");
     process.exit(1);
@@ -269,7 +426,7 @@ async function main() {
 
   if (reg.status !== 200 || !reg.data || !reg.data.ok) {
     const errMsg = extractErrorMessage(reg.data, reg.raw);
-    console.error(`REGISTER_FAILED status=${reg.status} error=${errMsg}`);
+    logLine(`REGISTER_FAILED status=${reg.status} error=${errMsg}`, true);
     process.exit(1);
   }
 
@@ -280,7 +437,7 @@ async function main() {
   const idleMin = Number.isFinite(rawIdle) ? rawIdle : 30;
   const idleMs = idleMin <= 0 ? 0 : Math.max(60, idleMin * 60) * 1000;
   const idleLabel = idleMs <= 0 ? "never" : `${idleMin}m`;
-  console.log(`REGISTERED target=${target_name} id=${agent_id} runtime=${regPayload.runtime} idle=${idleLabel}`);
+  logLine(`REGISTERED target=${target_name} id=${agent_id} runtime=${regPayload.runtime} idle=${idleLabel}`);
 
   let lastTaskAt = Date.now();
   let consecutiveErrors = 0;
@@ -288,7 +445,7 @@ async function main() {
   try {
     while (!stopRequested) {
       if (idleMs > 0 && Date.now() - lastTaskAt >= idleMs) {
-        console.log(`IDLE_TIMEOUT exiting after ${Math.floor(idleMs / 1000)}s`);
+        logLine(`IDLE_TIMEOUT exiting after ${Math.floor(idleMs / 1000)}s`);
         break;
       }
 
@@ -304,13 +461,13 @@ async function main() {
         continue;
       }
       if (poll.status === 401 || poll.status === 410) {
-        console.log(`DISCONNECTED status=${poll.status}`);
+        logLine(`DISCONNECTED status=${poll.status}`);
         break;
       }
       if (poll.status !== 200 || !poll.data || typeof poll.data !== "object") {
         consecutiveErrors += 1;
         if (idleMs > 0 && consecutiveErrors >= 12) {
-          console.error("TOO_MANY_POLL_ERRORS exiting");
+          logLine("TOO_MANY_POLL_ERRORS exiting", true);
           break;
         }
         const maxBackoff = idleMs <= 0 ? 30000 : 10000;
@@ -335,10 +492,10 @@ async function main() {
           timeoutMs: 10000,
           insecure: args.insecure,
         });
-        console.log("SHUTDOWN_BY_HUB exiting");
+        logLine("SHUTDOWN_BY_HUB exiting");
         break;
       } else if (action === "exec_cmd") {
-        result = execCmd(task);
+        result = await execCmd(task);
       } else if (action === "read_file") {
         result = readFileTask(task);
       } else if (action === "upload_file") {

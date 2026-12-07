@@ -7,6 +7,7 @@ import argparse
 import base64
 import getpass
 import json
+import locale
 import os
 import platform
 import shutil
@@ -22,6 +23,21 @@ import urllib.request
 
 USER_AGENT = "ops-agent/1.0"
 _STOP_REQUESTED = False
+_LOG_FILE = ""
+
+
+def _log_line(msg: str, is_err: bool = False) -> None:
+    stream = sys.stderr if is_err else sys.stdout
+    try:
+        print(msg, file=stream, flush=True)
+    except Exception:
+        pass
+    if _LOG_FILE:
+        try:
+            with open(_LOG_FILE, "a", encoding="utf-8", errors="replace") as fh:
+                fh.write(msg + "\n")
+        except Exception:
+            pass
 
 
 def _handle_signal(_signum, _frame):
@@ -82,10 +98,93 @@ def _http_json(
         return 0, None, str(exc)
 
 
+def _decode_bytes(data: bytes) -> str:
+    if not data:
+        return ""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        if os.name == "nt":
+            seen: set[str] = set()
+            for enc in ("mbcs", locale.getpreferredencoding(False), "gb18030"):
+                if not enc:
+                    continue
+                low = enc.lower()
+                if low in seen or low in ("utf-8", "utf8"):
+                    continue
+                seen.add(low)
+                try:
+                    return data.decode(enc)
+                except Exception:
+                    continue
+        return data.decode("utf-8", errors="replace")
+
+
 def _truncate_bytes(data: bytes, max_bytes: int) -> tuple[str, bool]:
     if len(data) <= max_bytes:
-        return data.decode("utf-8", errors="replace"), False
-    return data[:max_bytes].decode("utf-8", errors="replace"), True
+        return _decode_bytes(data), False
+    chunk = data[:max_bytes]
+    try:
+        data.decode("utf-8")
+        return chunk.decode("utf-8", errors="replace"), True
+    except UnicodeDecodeError:
+        return _decode_bytes(chunk), True
+
+
+def _find_powershell_bin() -> str:
+    for name in ("pwsh", "powershell"):
+        found = shutil.which(name)
+        if found:
+            return found
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    candidate = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    if os.path.isfile(candidate):
+        return candidate
+    return "powershell.exe"
+
+
+def _build_windows_shell_cmd(cmd: str) -> list[str]:
+    wrapped = "\n".join([
+        "try { [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}",
+        "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}",
+        "$OutputEncoding = New-Object System.Text.UTF8Encoding($false)",
+        "$global:LASTEXITCODE = 0",
+        cmd,
+        "$__ops_ok = $?",
+        "if ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { exit $global:LASTEXITCODE }",
+        "if (-not $__ops_ok) { exit 1 }",
+        "exit 0",
+    ])
+    encoded = base64.b64encode(wrapped.encode("utf-16le")).decode("ascii")
+    return [
+        _find_powershell_bin(),
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+        encoded,
+    ]
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def _exec_cmd(task: dict) -> dict:
@@ -97,19 +196,24 @@ def _exec_cmd(task: dict) -> dict:
     if cwd and not os.path.isdir(cwd):
         return {"ok": False, "exit_code": 1, "error": f"cwd does not exist: {cwd}"}
 
-    shell_cmd = ["cmd", "/c", cmd] if os.name == "nt" else ["/bin/sh", "-c", cmd]
+    shell_cmd = _build_windows_shell_cmd(cmd) if os.name == "nt" else ["/bin/sh", "-c", cmd]
+    popen_kwargs: dict = {
+        "cwd": cwd,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    proc: subprocess.Popen[bytes] | None = None
     try:
-        proc = subprocess.run(
-            shell_cmd,
-            cwd=cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout_s,
-        )
+        proc = subprocess.Popen(shell_cmd, **popen_kwargs)
+        stdout_bytes, stderr_bytes = proc.communicate(timeout=timeout_s)
         half = max(256, max_bytes // 2)
-        out_str, out_trunc = _truncate_bytes(proc.stdout or b"", max_bytes)
+        out_str, out_trunc = _truncate_bytes(stdout_bytes or b"", max_bytes)
         remaining = max(256, max_bytes - len(out_str.encode("utf-8", errors="replace")))
-        err_str, err_trunc = _truncate_bytes(proc.stderr or b"", min(half, remaining) if out_trunc else remaining)
+        err_str, err_trunc = _truncate_bytes(stderr_bytes or b"", min(half, remaining) if out_trunc else remaining)
         return {
             "ok": proc.returncode == 0,
             "exit_code": proc.returncode,
@@ -117,9 +221,17 @@ def _exec_cmd(task: dict) -> dict:
             "stderr": err_str,
             "truncated": out_trunc or err_trunc,
         }
-    except subprocess.TimeoutExpired as exc:
-        out_str, _ = _truncate_bytes(exc.stdout or b"", max_bytes // 2)
-        err_str, _ = _truncate_bytes(exc.stderr or b"", max_bytes // 2)
+    except subprocess.TimeoutExpired:
+        out_bytes = b""
+        err_bytes = b""
+        if proc is not None:
+            _kill_process_tree(proc)
+            try:
+                out_bytes, err_bytes = proc.communicate(timeout=3)
+            except Exception:
+                pass
+        out_str, _ = _truncate_bytes(out_bytes or b"", max_bytes // 2)
+        err_str, _ = _truncate_bytes(err_bytes or b"", max_bytes // 2)
         return {
             "ok": False,
             "exit_code": 124,
@@ -146,8 +258,9 @@ def _read_file(task: dict) -> dict:
     max_bytes = max(512, min(262144, int(task.get("max_bytes", 65536))))
 
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            lines = fh.readlines()
+        with open(path, "rb") as fh:
+            raw_text = _decode_bytes(fh.read())
+        lines = raw_text.splitlines(keepends=True)
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -217,19 +330,39 @@ def _cleanup_workdir(workdir: str) -> None:
         abs_dir = os.path.abspath(workdir)
         if os.path.isdir(abs_dir) and os.path.basename(abs_dir).startswith("ops-agent-"):
             shutil.rmtree(abs_dir, ignore_errors=True)
+            if os.name == "nt" and os.path.isdir(abs_dir):
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+                subprocess.Popen(
+                    ["cmd.exe", "/d", "/c", f'ping -n 3 127.0.0.1 >nul & rmdir /s /q "{abs_dir}"'],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    creationflags=flags,
+                )
     except Exception:
         pass
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description="Ops MCP Hub outbound Python agent")
     parser.add_argument("--hub", required=True)
     parser.add_argument("--code", required=True)
     parser.add_argument("--name", default="")
     parser.add_argument("--idle", type=int, default=None)
     parser.add_argument("--workdir", default="")
+    parser.add_argument("--log-file", default="")
     parser.add_argument("--insecure", action="store_true")
     args = parser.parse_args(argv)
+
+    global _LOG_FILE
+    _LOG_FILE = (args.log_file or "").strip()
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
@@ -268,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if status != 200 or not resp or not resp.get("ok"):
         err_msg = _extract_error_message(resp, raw_err)
-        print(f"REGISTER_FAILED status={status} error={err_msg}", file=sys.stderr, flush=True)
+        _log_line(f"REGISTER_FAILED status={status} error={err_msg}", is_err=True)
         return 1
 
     agent_id = resp["agent_id"]
@@ -281,9 +414,8 @@ def main(argv: list[str] | None = None) -> int:
     idle_seconds = 0 if idle_minutes <= 0 else max(60, idle_minutes * 60)
     idle_label = "never" if idle_seconds <= 0 else f"{idle_minutes}m"
 
-    print(
-        f"REGISTERED target={target_name} id={agent_id} runtime={reg_payload['runtime']} idle={idle_label}",
-        flush=True,
+    _log_line(
+        f"REGISTERED target={target_name} id={agent_id} runtime={reg_payload['runtime']} idle={idle_label}"
     )
 
     last_task_at = time.monotonic()
@@ -292,7 +424,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         while not _STOP_REQUESTED:
             if idle_seconds > 0 and (time.monotonic() - last_task_at) >= idle_seconds:
-                print(f"IDLE_TIMEOUT exiting after {idle_seconds}s", flush=True)
+                _log_line(f"IDLE_TIMEOUT exiting after {idle_seconds}s")
                 break
 
             poll_status, poll_data, _ = _http_json(
@@ -307,12 +439,12 @@ def main(argv: list[str] | None = None) -> int:
                 consecutive_errors = 0
                 continue
             if poll_status in (401, 410):
-                print(f"DISCONNECTED status={poll_status}", flush=True)
+                _log_line(f"DISCONNECTED status={poll_status}")
                 break
             if poll_status != 200 or not isinstance(poll_data, dict):
                 consecutive_errors += 1
                 if idle_seconds > 0 and consecutive_errors >= 12:
-                    print("TOO_MANY_POLL_ERRORS exiting", file=sys.stderr, flush=True)
+                    _log_line("TOO_MANY_POLL_ERRORS exiting", is_err=True)
                     break
                 time.sleep(min(30 if idle_seconds <= 0 else 10, consecutive_errors * 2))
                 continue
@@ -335,7 +467,7 @@ def main(argv: list[str] | None = None) -> int:
                     timeout=10,
                     ssl_ctx=ssl_ctx,
                 )
-                print("SHUTDOWN_BY_HUB exiting", flush=True)
+                _log_line("SHUTDOWN_BY_HUB exiting")
                 break
             elif action == "exec_cmd":
                 result = _exec_cmd(task)

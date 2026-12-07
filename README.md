@@ -1,6 +1,6 @@
 # Ops MCP Hub
 
-面向 **TKE 临时容器 + Linux 服务器** 的零依赖运维接入中枢：在服务器上启动 `hub.py`，本地 **Antigravity / WorkBuddy** 固定连一次 MCP 即可；每次 TKE 构建出新容器，只需贴一行 `wget` 命令，10 秒内自动完成注册并按服务名接管上线，排障结束自动退出并清理 `/tmp` 目录。
+面向 **TKE 临时容器 + Linux 服务器 + Windows 主机** 的零依赖运维接入中枢：在服务器上启动 `hub.py`，本地 **Antigravity / WorkBuddy** 固定连一次 MCP 即可；每次新容器、Linux 服务器或 Windows 主机需要排查时，只需贴一行命令，10 秒内自动完成注册上线，排障结束自动退出并清理临时工作目录。
 
 ## 目录结构
 
@@ -9,10 +9,12 @@ D:\tools\mcp_hub\
 ├── hub.py                     # 零依赖 MCP Hub 服务端（Python 3.10+ 标准库）
 ├── mcp_stdio_bridge.py        # 本地 Stdio -> Streamable HTTP 桥接脚本
 ├── agents/
-│   ├── join.sh                # 一键接入入口脚本（自动选 python3/node/sh）
-│   ├── agent.py               # Python 3.7+ 远程 Agent（标准库）
-│   ├── agent.mjs              # Node.js 14+ 远程 Agent（内置模块）
-│   └── agent.sh               # POSIX /bin/sh + curl/wget 兜底 Agent
+│   ├── join.sh                # Linux 一键接入入口脚本（自动选 python3/node/sh）
+│   ├── join.ps1               # Windows 一键接入入口脚本（自动选 python/node/powershell）
+│   ├── agent.py               # Python 3.7+ 远程 Agent（标准库，支持 Linux/Windows）
+│   ├── agent.mjs              # Node.js 14+ 远程 Agent（内置模块，支持 Linux/Windows）
+│   ├── agent.sh               # Linux POSIX /bin/sh + curl/wget 兜底 Agent
+│   └── agent.ps1              # Windows 纯 PowerShell 5.1/7 零依赖兜底 Agent
 ├── deploy/
 │   ├── install.sh                  # 无参数交互式一键安装脚本（支持 curl | bash 与 CF 隧道全流程）
 │   ├── deploy_server.sh            # Linux 一键安装/注册 systemd 服务脚本
@@ -210,28 +212,34 @@ docker compose -f deploy/docker-compose.cf-tunnel.yml --profile quick up -d ops-
 
 ---
 
-## 第三步：TKE 新容器日常接入流程
+## 第三步：Linux 容器 / 服务器 & Windows 主机日常接入流程
 
 1. 在 Antigravity 或 WorkBuddy 里直接对 Agent 说：
    > “帮我生成一个接入命令”
-   Agent 会调用 `create_join_command` 工具，返回一条有效期 10 分钟的一次性命令，例如：
-   ```sh
-   wget -qO- https://ops.example.com/join.sh | sh -s -- --code 482915
-   ```
-   （如果容器没有 `wget` 只有 `curl`，返回结果里也会同步给出 `curl -fsSL ...` 命令。）
+   Agent 会调用 `create_join_command` 工具，返回一条有效期 10 分钟的一次性接入命令（同时给出 Linux `wget`/`curl` 与 Windows PowerShell 命令）：
+   - **Linux / TKE 容器**：
+     ```sh
+     wget -qO- https://ops.example.com/join.sh | sh -s -- --code 482915
+     ```
+     （如果容器没有 `wget` 只有 `curl`，返回结果里也会同步给出 `curl -fsSL ...` 命令。）
+   - **Windows 服务器 / 主机**（CMD 或 PowerShell 终端均可直接粘贴，无需安装 Python/Node，自动按 `python -> node -> PowerShell` 选择运行时并后台隐藏运行）：
+     ```powershell
+     powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor 3072;& ([scriptblock]::Create((irm 'https://ops.example.com/join.ps1'))) -Code '482915'"
+     ```
 
-2. 登录进 TKE 新容器终端，粘贴执行。
+2. 在目标终端粘贴执行。
    - **自动匹配服务名**：若 Pod 名为 `order-api-7f8b9c6d4-xk2p9`，Hub 会自动剥离 K8s 随机后缀，注册为逻辑名 `order-api`；若旧容器已离线，新容器直接无缝顶替 `order-api`。
-   - **多副本并发**：若同时有两个活跃副本连上来，第二个会自动命名为 `order-api-2`（或手动加 `--name order-api-canary`）。
+   - **多副本并发**：若同时有两个活跃副本连上来，第二个会自动命名为 `order-api-2`（或手动加 `--name order-api-canary` / Windows 加 `-Name 'win-app-1'`）。
+   - **Windows 执行与只读保护**：Windows 目标通过 PowerShell 执行 `exec_cmd`（自动 UTF-8 / 中文编码适配、无黑框弹窗、超时清理进程树），只读模式下 Hub 自动根据目标 OS 启用 Windows PowerShell 只读诊断白名单（放行 `Get-Process`、`Get-Service`、`Get-Volume`、`ipconfig /all`、`systeminfo`、`sc.exe query` 等，拦截写操作与高危命令）。
 
 3. 直接让 Antigravity / WorkBuddy 开始排障或部署：
    - `list_targets`：查看当前在线目标
-   - `exec_cmd`：执行排查命令（默认 32KB 输出截断、30s 超时）
+   - `exec_cmd`：执行排查命令（Linux 使用 `/bin/sh`，Windows 使用 PowerShell；默认 32KB 输出截断、30s 超时）
    - `read_file`：按 `tail_lines` / 行号 / `grep` 查看日志
    - `upload_file`：上传临时诊断脚本或热修配置
    - `renew_join_code`：为未使用且未撤销的接入码续期（默认每次延长 30 分钟，支持已过期的闲置接入码复活）
    - `check_hub_update`：检查 GitHub Release 是否有新版本
-   - `disconnect_target`：排障结束，一键让容器内 Agent 退出并删除 `/tmp/ops-agent-*`
+   - `disconnect_target`：排障结束，一键让远端 Agent 退出并删除临时 `ops-agent-*` 目录
 
 ---
 

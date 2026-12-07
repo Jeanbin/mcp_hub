@@ -49,9 +49,11 @@ UPDATE_FILES = [
     "mcp_stdio_bridge.py",
     "web/index.html",
     "agents/join.sh",
+    "agents/join.ps1",
     "agents/agent.py",
     "agents/agent.mjs",
     "agents/agent.sh",
+    "agents/agent.ps1",
     "deploy/install.sh",
     "deploy/deploy_server.sh",
     "deploy/setup_tls.sh",
@@ -83,6 +85,7 @@ ALLOWED_DOWNLOADS = {
     "agent.py": "text/x-python; charset=utf-8",
     "agent.mjs": "application/javascript; charset=utf-8",
     "agent.sh": "text/x-shellscript; charset=utf-8",
+    "agent.ps1": "text/plain; charset=utf-8",
 }
 
 K8S_DEPLOY_RE = re.compile(r"^(.+)-(?:[a-f0-9]{7,10}|[a-z0-9]{8,10})-[a-z0-9]{5}$")
@@ -93,8 +96,13 @@ DANGEROUS_CMD_PATTERNS = [
     (re.compile(r"(?:^|\s|;|&&|\|\|)mkfs(?:\.[a-z0-9]+)?\s+"), "refusing filesystem format command (mkfs)"),
     (re.compile(r"(?:^|\s|;|&&|\|\|)dd\s+if="), "refusing raw disk/stream overwrite command (dd if=)"),
     (re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;?\s*:"), "refusing fork bomb pattern"),
-    (re.compile(r"(?:^|\s|;|&&|\|\|)(?:shutdown|reboot|halt|poweroff)(?:\s|$)"), "refusing host power/reboot command"),
+    (re.compile(r"(?:^|\s|;|&&|\|\|)(?:shutdown(?:\.exe)?|reboot|halt|poweroff|stop-computer|restart-computer)(?:\s|$)", re.IGNORECASE), "refusing host power/reboot command"),
     (re.compile(r"(?:^|\s|;|&&|\|\|)init\s+[06](?:\s|$)"), "refusing init 0/6 command"),
+    (re.compile(r"(?:^|\s|;|&&|\|\|)(?:format(?:\.com)?\s+[a-z]:|format-volume\b)", re.IGNORECASE), "refusing Windows drive/volume format command"),
+    (re.compile(r"(?:^|\s|;|&&|\|\|)(?:rd|rmdir)\s+(?:[^;&|\n]*\/s\b[^;&|\n]*[a-z]:\\+(?:\s|$|\"|'|\*)|[^;&|\n]*[a-z]:\\+(?:\s|\"|'|\*)[^;&|\n]*\/s(?:\s|$))", re.IGNORECASE), "refusing recursive drive root removal (rd/rmdir)"),
+    (re.compile(r"(?:^|\s|;|&&|\|\|)del\s+(?:[^;&|\n]*\/s\b[^;&|\n]*[a-z]:\\+(?:\s|$|\"|'|\*)|[^;&|\n]*[a-z]:\\+(?:\s|\"|'|\*)[^;&|\n]*\/s(?:\s|$))", re.IGNORECASE), "refusing recursive drive root deletion (del)"),
+    (re.compile(r"(?:^|\s|;|&&|\|\|)(?:remove-item|ri|rm)\s+(?:[^;&|\n]*-r(?:ecurse)?\b[^;&|\n]*[a-z]:\\+(?:\s|$|\"|'|\*)|[^;&|\n]*[a-z]:\\+(?:\s|\"|'|\*)[^;&|\n]*-r(?:ecurse)?\b)", re.IGNORECASE), "refusing recursive drive root removal (Remove-Item)"),
+    (re.compile(r"(?:^|\s|;|&&|\|\|)(?:diskpart|bcdedit|clear-disk)(?:\.exe)?(?:\s|$)", re.IGNORECASE), "refusing disk/boot modification command"),
 ]
 
 
@@ -638,10 +646,473 @@ def _validate_readonly_segment(seg: str) -> str | None:
     return f"command '{base}' is not allowed in readonly mode"
 
 
-def validate_readonly_command(cmd: str) -> str | None:
-    """Return an error reason if command is not strictly read-only."""
+def is_windows_os(os_info: str) -> bool:
+    """Return True if an agent's reported OS string represents Windows."""
+    s = (os_info or "").strip().lower()
+    return s.startswith("windows")
+
+
+WINDOWS_READONLY_ALLOWED_BIN_PREFIXES = (
+    "c:\\windows\\system32\\",
+    "c:\\windows\\syswow64\\",
+    "%systemroot%\\system32\\",
+    "$env:systemroot\\system32\\",
+)
+
+WINDOWS_READONLY_SIMPLE_COMMANDS = frozenset({
+    # PowerShell read-only cmdlets & safe aliases (never include sc=Set-Content, set=Set-Variable, etc.)
+    "echo", "write-output", "write-host", "pwd", "get-location", "gl",
+    "ls", "dir", "gci", "get-childitem",
+    "cat", "gc", "type", "get-content",
+    "ps", "gps", "get-process",
+    "get-service", "gsv",
+    "get-item", "gi", "get-itemproperty", "gp", "get-itempropertyvalue", "gpv",
+    "test-path", "select-string", "sls",
+    "select-object", "select", "sort-object",
+    "where-object", "where", "?",
+    "measure-object", "measure", "group-object", "group",
+    "format-table", "ft", "format-list", "fl", "format-wide", "fw", "out-string",
+    "get-date", "get-host", "get-culture", "get-timezone", "get-uptime",
+    "get-computerinfo", "get-ciminstance", "gcim", "get-wmiobject", "gwmi",
+    "get-volume", "get-disk", "get-partition", "get-psdrive", "gdr",
+    "get-nettcpconnection", "get-netudpendpoint", "get-netipaddress",
+    "get-netipconfiguration", "get-netadapter", "get-netroute",
+    "get-dnsclientserveraddress", "get-netfirewallrule", "get-netfirewallprofile",
+    "test-netconnection", "tnc", "resolve-dnsname",
+    "get-eventlog", "get-winevent",
+    "get-scheduledtask", "get-scheduledtaskinfo",
+    "get-hotfix", "get-localuser", "get-localgroup", "get-localgroupmember",
+    "get-acl", "get-filehash", "get-command", "gcm", "get-module", "gmo",
+    "get-executionpolicy", "get-counter", "get-variable", "gv",
+    "compare-object", "diff", "convertto-json", "convertto-csv",
+    # Native Windows diagnostic tools
+    "hostname", "whoami", "ver", "systeminfo", "tasklist", "netstat",
+    "ping", "tracert", "pathping", "nslookup", "findstr", "tree",
+    "quser", "qwinsta", "query", "driverquery", "fltmc", "chcp",
+    "getmac", "klist", "gpresult",
+    "jps", "jstat", "jstack", "jinfo",
+})
+
+_WIN_SAFE_REDIR_PATTERNS = (
+    "2>$null",
+    "2> $null",
+    "2>nul",
+    "2> nul",
+    "2>&1",
+    "1>&2",
+)
+
+
+def _split_windows_readonly_segments(cmd: str) -> tuple[list[str] | None, str | None]:
+    """Scan PowerShell command with quote awareness, forbid unsafe syntax, and split pipeline/chain segments."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    need_nonempty_next = False
+    n = len(cmd)
+    i = 0
+    cmd_low = cmd.lower()
+
+    def _flush_segment(from_nl: bool) -> str | None:
+        nonlocal need_nonempty_next
+        seg = "".join(buf).strip()
+        buf.clear()
+        if not seg:
+            if need_nonempty_next and not from_nl:
+                return "empty command segment around operator"
+            return None
+        need_nonempty_next = False
+        segments.append(seg)
+        return None
+
+    while i < n:
+        ch = cmd[i]
+
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and cmd[i + 1] == "'":
+                    buf.append(cmd[i + 1])
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+
+        if in_double:
+            if ch == "`":
+                return None, "backtick escape (`) is not allowed in readonly mode"
+            if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+                return None, "command substitution ($(...)) is not allowed in readonly mode"
+            buf.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        # Outside quotes
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == "`":
+            return None, "backtick escape (`) is not allowed in readonly mode"
+
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+            return None, "command substitution ($(...)) is not allowed in readonly mode"
+
+        if ch in ("(", ")", "{", "}"):
+            return None, f"subexpression or script block '{ch}' is not allowed in readonly mode"
+
+        if ch == ":" and i + 1 < n and cmd[i + 1] == ":":
+            return None, "static .NET method invocation ('::') is not allowed in readonly mode"
+
+        # Allow exact safe stderr/stdout redirections: 2>$null, 2>nul, 2>&1, 1>&2
+        if ch in ("1", "2") and (i == 0 or cmd[i - 1].isspace() or cmd[i - 1] in (";", "|", "&")):
+            matched_safe = None
+            for pat in _WIN_SAFE_REDIR_PATTERNS:
+                if cmd_low.startswith(pat, i):
+                    end_idx = i + len(pat)
+                    if end_idx == n or cmd[end_idx].isspace() or cmd[end_idx] in (";", "|", "&", "\n", "\r"):
+                        matched_safe = pat
+                        break
+            if matched_safe is not None:
+                buf.append(" ")
+                i += len(matched_safe)
+                continue
+
+        if ch in (">", "<"):
+            return None, f"I/O redirection ('{ch}') is not allowed in readonly mode"
+
+        if ch == "&":
+            if i + 1 < n and cmd[i + 1] == "&":
+                err = _flush_segment(from_nl=False)
+                if err:
+                    return None, err
+                if not segments:
+                    return None, "empty command segment before '&&'"
+                need_nonempty_next = True
+                i += 2
+                continue
+            return None, "call/background operator ('&') is not allowed in readonly mode"
+
+        if ch == "|":
+            op_len = 2 if (i + 1 < n and cmd[i + 1] == "|") else 1
+            op_str = "||" if op_len == 2 else "|"
+            err = _flush_segment(from_nl=False)
+            if err:
+                return None, err
+            if not segments:
+                return None, f"empty command segment before '{op_str}'"
+            need_nonempty_next = True
+            i += op_len
+            continue
+
+        if ch == ";":
+            err = _flush_segment(from_nl=False)
+            if err:
+                return None, err
+            if not segments:
+                return None, "empty command segment before ';'"
+            need_nonempty_next = True
+            i += 1
+            continue
+
+        if ch in ("\n", "\r"):
+            err = _flush_segment(from_nl=True)
+            if err:
+                return None, err
+            i += 1
+            continue
+
+        buf.append(ch)
+        i += 1
+
+    if in_single or in_double:
+        return None, "unclosed quote in readonly mode"
+
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    elif need_nonempty_next:
+        return None, "trailing operator without following command"
+
+    if not segments:
+        return None, "command must not be empty"
+    return segments, None
+
+
+def _tokenize_windows_segment(seg: str) -> tuple[list[str] | None, str | None]:
+    """Tokenize a PowerShell command segment without POSIX backslash stripping."""
+    tokens: list[str] = []
+    cur: list[str] = []
+    in_single = False
+    in_double = False
+    has_token = False
+    i = 0
+    n = len(seg)
+
+    while i < n:
+        ch = seg[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and seg[i + 1] == "'":
+                    cur.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            else:
+                cur.append(ch)
+            i += 1
+            continue
+
+        if in_double:
+            if ch == '"':
+                in_double = False
+            else:
+                cur.append(ch)
+            i += 1
+            continue
+
+        if ch.isspace():
+            if has_token:
+                tokens.append("".join(cur))
+                cur.clear()
+                has_token = False
+            i += 1
+            continue
+
+        if ch == "'":
+            in_single = True
+            has_token = True
+            i += 1
+            continue
+
+        if ch == '"':
+            in_double = True
+            has_token = True
+            i += 1
+            continue
+
+        cur.append(ch)
+        has_token = True
+        i += 1
+
+    if in_single or in_double:
+        return None, "unclosed quote in readonly mode"
+    if has_token:
+        tokens.append("".join(cur))
+    return tokens, None
+
+
+def _validate_windows_readonly_segment(seg: str) -> str | None:
+    tokens, tok_err = _tokenize_windows_segment(seg)
+    if tok_err or not tokens:
+        return tok_err or "empty command segment"
+
+    cmd_tok = tokens[0]
+    args = tokens[1:]
+
+    if cmd_tok == ".":
+        return "dot-sourcing ('.') is not allowed in readonly mode"
+    if cmd_tok.startswith("$"):
+        return "variable assignment or expression is not allowed in readonly mode"
+    if args and args[0] in ("=", "+=", "-=", "*=", "/="):
+        return "assignment expression is not allowed in readonly mode"
+
+    if "/" in cmd_tok or "\\" in cmd_tok:
+        norm = cmd_tok.replace("/", "\\").lower()
+        if ".." in norm or not norm.startswith(WINDOWS_READONLY_ALLOWED_BIN_PREFIXES):
+            return f"command path '{cmd_tok}' is not allowed in readonly mode"
+        base_raw = norm.rsplit("\\", 1)[-1]
+    else:
+        base_raw = cmd_tok.lower()
+
+    # Bare 'sc' in Windows PowerShell is an alias for Set-Content (file write)!
+    if base_raw == "sc":
+        return "bare 'sc' (PowerShell Set-Content alias) is not allowed in readonly mode; use 'sc.exe query' or 'Get-Service'"
+
+    if base_raw == "sc.exe":
+        allowed_sc = {
+            "query", "queryex", "qc", "qdescription", "qfailure",
+            "qsidtype", "qprivs", "sdshow", "getdisplayname", "getkeyname", "enumdepend",
+        }
+        if not args or args[0].lower() not in allowed_sc:
+            return "sc.exe is restricted to read-only query subcommands in readonly mode"
+        return None
+
+    base = base_raw[:-4] if base_raw.endswith(".exe") else base_raw
+
+    if base in WINDOWS_READONLY_SIMPLE_COMMANDS:
+        return None
+
+    if base == "sort":
+        if any(a.lower() in ("-o", "/o", "/output") or a.lower().startswith(("/o:", "/output:")) for a in args):
+            return "sort output file option is not allowed in readonly mode"
+        return None
+
+    if base == "ipconfig":
+        forbidden_ipcfg = {
+            "/release", "/release6", "/renew", "/renew6", "/flushdns",
+            "/registerdns", "/setclassid", "/setclassid6",
+            "-release", "-release6", "-renew", "-renew6", "-flushdns",
+            "-registerdns", "-setclassid", "-setclassid6",
+        }
+        for a in args:
+            al = a.lower()
+            if al in forbidden_ipcfg or al.startswith(("/setclassid", "-setclassid")):
+                return f"ipconfig mutating option '{a}' is not allowed in readonly mode"
+        return None
+
+    if base == "route":
+        pos = [a.lower() for a in args if not a.startswith(("-", "/"))]
+        if not pos or pos[0] != "print":
+            return "route is restricted to 'route print' in readonly mode"
+        return None
+
+    if base == "arp":
+        for a in args:
+            if a.lower() in ("-d", "/d", "-s", "/s"):
+                return f"arp mutating option '{a}' is not allowed in readonly mode"
+        return None
+
+    if base in ("net", "net1"):
+        if not args:
+            return "net requires a read-only subcommand in readonly mode"
+        sub = args[0].lower()
+        rest = args[1:]
+        rest_low = [a.lower() for a in rest]
+        if sub in ("view", "statistics", "stats", "config", "accounts", "session", "sessions"):
+            if any(a.startswith("/") for a in rest_low):
+                return f"net {sub} option is not allowed in readonly mode"
+            return None
+        if sub in ("start", "use"):
+            if rest:
+                return f"net {sub} with arguments is not allowed in readonly mode"
+            return None
+        if sub in ("user", "localgroup", "group"):
+            if len(rest) > 1 or any(a.startswith("/") for a in rest_low):
+                return f"net {sub} modification is not allowed in readonly mode"
+            return None
+        if sub == "share":
+            if len(rest) > 1 or any("=" in a or a.startswith("/") for a in rest_low):
+                return "net share modification is not allowed in readonly mode"
+            return None
+        return f"net subcommand '{sub}' is not allowed in readonly mode"
+
+    if base == "wmic":
+        args_low = [a.lower() for a in args]
+        for a in args_low:
+            if a in ("call", "delete", "create", "set") or a.startswith(("/output", "/append", "/record")):
+                return f"wmic mutating verb/option '{a}' is not allowed in readonly mode"
+        if not any(a in ("get", "list", "assoc") for a in args_low):
+            return "wmic is restricted to get/list/assoc queries in readonly mode"
+        return None
+
+    if base == "reg":
+        if not args or args[0].lower() != "query":
+            return "reg is restricted to 'reg query' in readonly mode"
+        return None
+
+    if base == "schtasks":
+        args_low = [a.lower() for a in args]
+        if any(a in ("/create", "/delete", "/change", "/run", "/end", "-create", "-delete", "-change", "-run", "-end") for a in args_low):
+            return "schtasks mutating option is not allowed in readonly mode"
+        if "/query" not in args_low and "-query" not in args_low:
+            return "schtasks is restricted to /query in readonly mode"
+        return None
+
+    if base == "fsutil":
+        if args and args[0].lower() == "fsinfo":
+            return None
+        if len(args) >= 2 and args[0].lower() == "volume" and args[1].lower() == "diskfree":
+            return None
+        return "fsutil is restricted to fsinfo or 'volume diskfree' in readonly mode"
+
+    if base == "attrib":
+        if any(a.startswith(("+", "-")) for a in args):
+            return "attrib modification is not allowed in readonly mode"
+        return None
+
+    if base == "icacls":
+        forbidden_icacls = (
+            "/grant", "/deny", "/remove", "/setowner", "/reset",
+            "/inheritance", "/restore", "/save", "/substitute", "/setintegritylevel",
+        )
+        for a in args:
+            al = a.lower()
+            if any(al == f or al.startswith(f + ":") for f in forbidden_icacls):
+                return f"icacls mutating option '{a}' is not allowed in readonly mode"
+        return None
+
+    if base == "curl":
+        return _validate_curl_args(args)
+
+    if base == "java":
+        if args not in (["-version"], ["--version"]):
+            return "java is restricted to -version in readonly mode"
+        return None
+
+    if base == "jcmd":
+        if not args or args == ["-l"]:
+            return None
+        allowed_jcmd = {
+            "VM.version", "VM.flags", "VM.command_line", "VM.system_properties",
+            "VM.uptime", "VM.info", "VM.native_memory", "GC.heap_info",
+            "GC.class_histogram", "Thread.print", "PerfCounter.print", "help",
+        }
+        if len(args) == 2 and args[1] in allowed_jcmd:
+            return None
+        return "jcmd is restricted to read-only diagnostic subcommands in readonly mode"
+
+    if base == "jmap":
+        allowed_jmap = {"-heap", "-histo", "-histo:live", "-clstats", "-finalizerinfo"}
+        if any(a.startswith("-dump") for a in args):
+            return "jmap -dump is not allowed in readonly mode"
+        if not any(a in allowed_jmap for a in args):
+            return "jmap is restricted to -heap/-histo/-clstats/-finalizerinfo in readonly mode"
+        return None
+
+    if base in ("docker", "crictl"):
+        allowed_ctr = {"ps", "logs", "inspect", "stats", "top", "images", "version", "info"}
+        pos = [a.lower() for a in args if not a.startswith("-")]
+        if not pos or pos[0] not in allowed_ctr:
+            return f"{base} is restricted to read-only subcommands in readonly mode"
+        return None
+
+    if base == "kubectl":
+        allowed_kube = {"get", "describe", "logs", "top", "version", "cluster-info"}
+        pos = [a.lower() for a in args if not a.startswith("-")]
+        if not pos or pos[0] not in allowed_kube:
+            return "kubectl is restricted to get/describe/logs/top/version/cluster-info in readonly mode"
+        return None
+
+    return f"command '{cmd_tok}' is not allowed in readonly mode"
+
+
+def validate_readonly_command(cmd: str, target_os: str = "") -> str | None:
+    """Return an error reason if command is not strictly read-only for the target OS."""
     if not cmd or not cmd.strip():
         return "command must not be empty"
+    if is_windows_os(target_os):
+        segments, err = _split_windows_readonly_segments(cmd)
+        if err or not segments:
+            return err or "invalid command"
+        for seg in segments:
+            seg_err = _validate_windows_readonly_segment(seg)
+            if seg_err:
+                return seg_err
+        return None
+
     segments, err = _split_readonly_segments(cmd)
     if err or not segments:
         return err or "invalid command"
@@ -2720,8 +3191,9 @@ MCP_TOOLS = [
     {
         "name": "create_join_command",
         "description": (
-            "Generate a short-lived or long-lived (permanent) join code and one-line wget/curl commands "
-            "to run inside a TKE container or Linux server so it connects to this Hub."
+            "Generate a short-lived or long-lived (permanent) join code and one-line wget/curl (Linux) "
+            "and PowerShell (Windows) commands to run on a TKE container, Linux server, or Windows machine "
+            "so it connects to this Hub."
         ),
         "inputSchema": {
             "type": "object",
@@ -2759,7 +3231,7 @@ MCP_TOOLS = [
     },
     {
         "name": "list_targets",
-        "description": "List connected TKE containers and Linux servers currently registered with the Hub.",
+        "description": "List connected TKE containers, Linux servers, and Windows machines currently registered with the Hub.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2774,7 +3246,7 @@ MCP_TOOLS = [
     },
     {
         "name": "exec_cmd",
-        "description": "Execute a shell command on a connected target container or server.",
+        "description": "Execute a shell command on a connected target (POSIX /bin/sh on Linux, PowerShell on Windows).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2847,7 +3319,7 @@ MCP_TOOLS = [
     },
     {
         "name": "disconnect_target",
-        "description": "Gracefully stop the remote agent on a target and clean up its temporary /tmp directory.",
+        "description": "Gracefully stop the remote agent on a target and clean up its temporary ops-agent-* directory.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2943,13 +3415,24 @@ def _tool_result(data: Any, is_error: bool = False) -> dict[str, Any]:
 
 def _build_join_commands(hub_url: str, code: str, name_override: str, idle_minutes: int) -> dict[str, str]:
     extra = ""
+    ps_extra = ""
     if name_override:
         extra += f" --name {name_override}"
+        safe_ps_name = name_override.replace('"', "").replace("\r", "").replace("\n", "").replace("'", "''")
+        ps_extra += f" -Name '{safe_ps_name}'"
     if idle_minutes != 30:
         extra += f" --idle {idle_minutes}"
+        ps_extra += f" -Idle {idle_minutes}"
     wget_cmd = f"wget -qO- {hub_url}/join.sh | sh -s -- --code {code}{extra}"
     curl_cmd = f"curl -fsSL {hub_url}/join.sh | sh -s -- --code {code}{extra}"
-    return {"wget": wget_cmd, "curl": curl_cmd}
+    safe_ps_url = hub_url.replace("'", "''")
+    safe_ps_code = code.replace("'", "''")
+    ps_inner = (
+        f"[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor 3072;"
+        f"& ([scriptblock]::Create((irm '{safe_ps_url}/join.ps1'))) -Code '{safe_ps_code}'{ps_extra}"
+    )
+    ps_cmd = f'powershell -NoProfile -ExecutionPolicy Bypass -Command "{ps_inner}"'
+    return {"wget": wget_cmd, "curl": curl_cmd, "powershell": ps_cmd}
 
 
 def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str) -> dict[str, Any]:
@@ -2997,8 +3480,9 @@ def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str
         if deny_reason:
             return _tool_result({"ok": False, "error": deny_reason}, is_error=True)
 
+        ag, err = state.resolve_target(target)
         if state.readonly:
-            ro_reason = validate_readonly_command(cmd)
+            ro_reason = validate_readonly_command(cmd, target_os=ag.os_info if ag is not None else "")
             if ro_reason:
                 return _tool_result(
                     {
@@ -3009,7 +3493,6 @@ def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str
                     is_error=True,
                 )
 
-        ag, err = state.resolve_target(target)
         if err or ag is None:
             return _tool_result({"ok": False, "error": err}, is_error=True)
 
@@ -3169,9 +3652,10 @@ def handle_jsonrpc(
                     "version": SERVER_VERSION,
                 },
                 "instructions": (
-                    "Ops MCP Hub manages remote TKE containers and Linux servers via outbound agents. "
-                    "Use create_join_command to generate a one-line wget command, list_join_codes/renew_join_code/revoke_join_code "
-                    "to inspect, extend (+30m), or revoke join codes, list_targets to inspect online targets, "
+                    "Ops MCP Hub manages remote TKE containers, Linux servers, and Windows machines via outbound agents. "
+                    "Use create_join_command to generate one-line Linux (wget/curl) and Windows (PowerShell) join commands, "
+                    "list_join_codes/renew_join_code/revoke_join_code to inspect, extend (+30m), or revoke join codes, "
+                    "list_targets to inspect online targets (check the 'os' field to know whether a target runs Linux /bin/sh or Windows PowerShell), "
                     "exec_cmd/read_file/upload_file to troubleshoot or deploy, check_hub_update to check GitHub Releases, "
                     "and disconnect_target when finished."
                     + (
@@ -3454,6 +3938,16 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             script = join_file.read_text(encoding="utf-8").replace("\r\n", "\n")
             script = script.replace("__HUB_URL__", self._public_hub_url())
             self._send_text(200, script, "text/x-shellscript; charset=utf-8")
+            return
+
+        if path == "/join.ps1":
+            join_file = AGENTS_DIR / "join.ps1"
+            if not join_file.is_file():
+                self._send_text(404, "join.ps1 not found\n")
+                return
+            script = join_file.read_text(encoding="utf-8").replace("\r\n", "\n")
+            script = script.replace("__HUB_URL__", self._public_hub_url())
+            self._send_text(200, script, "text/plain; charset=utf-8")
             return
 
         if path.startswith("/dl/"):

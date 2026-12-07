@@ -161,10 +161,18 @@ class OpsMcpHubE2ETest(unittest.TestCase):
         self.assertNotIn(b"\r\n", join_bytes)
         self.assertIn(f"http://127.0.0.1:{self.port}".encode("utf-8"), join_bytes)
 
-        for fname in ("agent.py", "agent.mjs", "agent.sh"):
+        st_join_ps, _, join_ps_bytes = self._http("/join.ps1", headers={"Host": f"127.0.0.1:{self.port}"})
+        self.assertEqual(st_join_ps, 200)
+        self.assertNotIn(b"\r\n", join_ps_bytes)
+        self.assertIn(f"http://127.0.0.1:{self.port}".encode("utf-8"), join_ps_bytes)
+        self.assertTrue(all(b <= 127 for b in join_ps_bytes), "join.ps1 must be pure ASCII for PS 5.1 compatibility")
+
+        for fname in ("agent.py", "agent.mjs", "agent.sh", "agent.ps1"):
             st_dl, _, dl_bytes = self._http(f"/dl/{fname}")
             self.assertEqual(st_dl, 200)
             self.assertNotIn(b"\r\n", dl_bytes)
+            if fname.endswith(".ps1"):
+                self.assertTrue(all(b <= 127 for b in dl_bytes), f"{fname} must be pure ASCII for PS 5.1 compatibility")
 
     def test_streamable_http_and_python_agent_e2e(self) -> None:
         # Initialize & notifications/initialized & ping & tools/list
@@ -3232,6 +3240,432 @@ sys.exit(0)
         self.assertIn("生成长效码", ui_html)
         self.assertIn("无空闲退出", ui_html)
         self.assertIn("disconnect_targets", ui_html)
+
+    def test_windows_join_commands_readonly_and_denylist(self) -> None:
+        # 1. Join commands include Windows PowerShell command across create, list, and renew
+        created = self._tool_call(
+            "create_join_command",
+            {"name": "win-srv-01", "ttl_minutes": 10, "idle_minutes": 60},
+        )["data"]
+        code = created["code"]
+        ps_cmd = created["commands"]["powershell"]
+        self.assertIn("/join.ps1", ps_cmd)
+        self.assertIn(f"-Code '{code}'", ps_cmd)
+        self.assertIn("-Name 'win-srv-01'", ps_cmd)
+        self.assertIn("-Idle 60", ps_cmd)
+        self.assertIn("-ExecutionPolicy Bypass", ps_cmd)
+
+        listed = self._tool_call("list_join_codes", {})["data"]
+        item = next(c for c in listed["codes"] if c["code"] == code)
+        self.assertEqual(item["commands"]["powershell"], ps_cmd)
+
+        renewed = self._tool_call("renew_join_code", {"code": code, "extend_minutes": 30})["data"]
+        self.assertEqual(renewed["commands"]["powershell"], ps_cmd)
+
+        # 2. Windows destructive denylist checks
+        win_dangerous = [
+            "format C:",
+            "Format-Volume -DriveLetter C",
+            r"rd /s /q C:\\",
+            r'rmdir /s /q "C:\"',
+            r"del /f /s /q C:\*",
+            r"Remove-Item -Recurse -Force C:\\",
+            r"Remove-Item C:\ -Recurse -Force",
+            "Stop-Computer -Force",
+            "Restart-Computer -Force",
+            "shutdown /s /t 0",
+            "diskpart",
+            "bcdedit /enum",
+            "Clear-Disk -Number 0",
+        ]
+        for bad_cmd in win_dangerous:
+            self.assertIsNotNone(hub.validate_command(bad_cmd), msg=f"Expected denylist block for: {bad_cmd}")
+        self.assertIsNone(hub.validate_command(r"Remove-Item C:\Temp\cache -Recurse"))
+
+        # 3. Windows PowerShell readonly validator allow/deny matrix
+        win_ro_allowed = [
+            "echo hi",
+            "Write-Output 'hello world'",
+            "Get-Process | Sort-Object CPU -Descending | Select-Object -First 10",
+            "Get-Service | Where-Object Status -eq Running | Select-Object -First 20",
+            r"Get-Content 'C:\logs\app.log' -Tail 50 | Select-String ERROR",
+            r"Get-ChildItem C:\Windows\System32 2>$null | Select-Object -First 5",
+            "Get-Volume; ipconfig /all",
+            "Get-NetTCPConnection -State Listen | Format-Table -AutoSize",
+            "sc.exe query Spooler",
+            "net start",
+            "net user",
+            "net localgroup Administrators",
+            "route print",
+            "arp -a",
+            "wmic os get Caption,Version",
+            r"reg query HKLM\SOFTWARE\Microsoft\Windows",
+            "schtasks /query /fo LIST",
+            "fsutil volume diskfree C:",
+            "curl.exe -sS http://127.0.0.1/health",
+            r"C:\Windows\System32\ipconfig.exe /all",
+            "docker ps",
+            "kubectl get pods",
+        ]
+        for cmd in win_ro_allowed:
+            self.assertIsNone(
+                hub.validate_readonly_command(cmd, target_os="Windows 11"),
+                msg=f"Expected Windows readonly allow for: {cmd}",
+            )
+
+        win_ro_blocked = [
+            r"Remove-Item C:\temp\a.txt",
+            r"Set-Content C:\temp\a.txt hello",
+            r"sc C:\temp\a.txt hello",
+            "sc.exe stop Spooler",
+            r"echo a > C:\temp\a.txt",
+            "echo $(whoami)",
+            "Get-Process | Where-Object { $_.CPU -gt 10 }",
+            "[System.IO.File]::WriteAllText('a','b')",
+            "& whoami",
+            r". C:\script.ps1",
+            "iex 'echo hi'",
+            "Invoke-Expression 'echo hi'",
+            "python -c 'print(1)'",
+            "cmd /c dir",
+            "powershell -c dir",
+            "ipconfig /flushdns",
+            "ipconfig /release",
+            "route add 0.0.0.0 mask 0.0.0.0 1.2.3.4",
+            "arp -d *",
+            "net stop Spooler",
+            "net user evil pass /add",
+            "wmic process call create calc.exe",
+            r"reg delete HKCU\Software\Test",
+            "schtasks /create /tn test /tr calc",
+            "curl.exe -X POST http://127.0.0.1/",
+            r"C:\Temp\evil.exe",
+            "g`et-process",
+            "$x = 1",
+        ]
+        for cmd in win_ro_blocked:
+            self.assertIsNotNone(
+                hub.validate_readonly_command(cmd, target_os="Windows 10"),
+                msg=f"Expected Windows readonly block for: {cmd}",
+            )
+
+        # 4. OS-aware readonly routing on HubState (Windows vs Linux targets side by side)
+        ro_state = hub.HubState(token="ro_os_tok", readonly=True)
+        win_c = ro_state.create_join_code(name_override="win-ro")["code"]
+        lin_c = ro_state.create_join_code(name_override="lin-ro")["code"]
+        win_rec, win_err = ro_state.register_agent(
+            code=win_c, hostname="WIN-HOST", explicit_name="", os_info="Windows 10.0.26100",
+            arch="AMD64", runtime="powershell-5.1", cwd=r"C:\Users\ops", user="ops", remote_ip="127.0.0.1",
+        )
+        lin_rec, lin_err = ro_state.register_agent(
+            code=lin_c, hostname="lin-host", explicit_name="", os_info="Linux 6.1",
+            arch="x86_64", runtime="python-3.12", cwd="/app", user="root", remote_ip="127.0.0.1",
+        )
+        self.assertIsNone(win_err)
+        self.assertIsNone(lin_err)
+        assert win_rec is not None and lin_rec is not None
+
+        # Linux target rejects Get-Process in readonly mode
+        res_lin_ps = hub.call_mcp_tool(ro_state, "exec_cmd", {"target": "lin-ro", "cmd": "Get-Process"}, "http://127.0.0.1")
+        self.assertTrue(res_lin_ps["isError"])
+        self.assertTrue(json.loads(res_lin_ps["content"][0]["text"]).get("readonly_blocked"))
+
+        # Windows target rejects uname -a in readonly mode
+        res_win_uname = hub.call_mcp_tool(ro_state, "exec_cmd", {"target": "win-ro", "cmd": "uname -a"}, "http://127.0.0.1")
+        self.assertTrue(res_win_uname["isError"])
+        self.assertTrue(json.loads(res_win_uname["content"][0]["text"]).get("readonly_blocked"))
+
+        # Windows target allows Get-Process in readonly mode (dispatches task to agent queue)
+        win_box: dict = {}
+
+        def _dispatch_win_ro() -> None:
+            win_box["res"] = hub.call_mcp_tool(
+                ro_state,
+                "exec_cmd",
+                {"target": "win-ro", "cmd": "Get-Process | Select-Object -First 3"},
+                "http://127.0.0.1",
+            )
+
+        t_win = threading.Thread(target=_dispatch_win_ro, daemon=True)
+        t_win.start()
+        queued_task = win_rec.task_queue.get(timeout=3.0)
+        self.assertEqual(queued_task["action"], "exec_cmd")
+        ro_state.submit_task_result(win_rec, queued_task["task_id"], {"ok": True, "exit_code": 0, "stdout": "ok\n", "stderr": ""})
+        t_win.join(timeout=3.0)
+        self.assertFalse(win_box["res"]["isError"])
+
+        # 5. Web Console UI contains Windows join command and OS-aware presets
+        st_ui, _, raw_ui = self._http("/")
+        self.assertEqual(st_ui, 200)
+        ui_html = raw_ui.decode("utf-8")
+        self.assertIn("createdPsCmd", ui_html)
+        self.assertIn("copyCreatedPsBtn", ui_html)
+        self.assertIn("data-copy-ps", ui_html)
+        self.assertIn("execPresetChips", ui_html)
+        self.assertIn("isWindowsTarget", ui_html)
+
+    def test_windows_powershell_agent_and_join_ps1_e2e(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only PowerShell agent and join.ps1 E2E test")
+        ps_bin = shutil.which("powershell") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        if not Path(ps_bin).is_file():
+            self.skipTest("powershell.exe not available")
+
+        tmp_parent = Path(tempfile.mkdtemp(prefix="mcp_test_winps_"))
+        self.temp_dirs.append(tmp_parent)
+
+        # 1. agent.ps1 register failure preserves ops-agent-* workdir
+        fail_workdir = tmp_parent / "ops-agent-psfail"
+        fail_workdir.mkdir(parents=True)
+        fail_proc = subprocess.run(
+            [
+                ps_bin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(ROOT_DIR / "agents" / "agent.ps1"),
+                "-Hub", self.base_url,
+                "-Code", "000000",
+                "-Workdir", str(fail_workdir),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertNotEqual(fail_proc.returncode, 0)
+        self.assertIn("REGISTER_FAILED", fail_proc.stderr)
+        self.assertTrue(fail_workdir.exists(), "agent.ps1 should preserve workdir on register failure")
+
+        # 2. agent.ps1 full lifecycle: register, PowerShell exec (UTF-8 Chinese, exit code, timeout), upload/read, disconnect
+        c1 = self._tool_call("create_join_command", {"name": "win-ps-svc"})["data"]["code"]
+        ok_workdir = tmp_parent / "ops-agent-psok"
+        ok_workdir.mkdir(parents=True)
+        ps_proc = subprocess.Popen(
+            [
+                ps_bin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(ROOT_DIR / "agents" / "agent.ps1"),
+                "-Hub", self.base_url,
+                "-Code", c1,
+                "-Idle", "5",
+                "-Workdir", str(ok_workdir),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.spawned_procs.append(ps_proc)
+
+        info = self._wait_for_target("win-ps-svc", timeout_s=12.0)
+        self.assertTrue(info["runtime"].startswith("powershell-"))
+        self.assertTrue(info["os"].startswith("Windows"))
+
+        # PowerShell cmdlet + Chinese UTF-8 output
+        exec_cn = self._tool_call("exec_cmd", {"target": "win-ps-svc", "cmd": "Write-Output '你好Windows_PS_Agent'"})
+        self.assertFalse(exec_cn["isError"], msg=exec_cn)
+        self.assertIn("你好Windows_PS_Agent", exec_cn["data"]["stdout"])
+
+        # Non-zero exit code preserved
+        exec_rc = self._tool_call("exec_cmd", {"target": "win-ps-svc", "cmd": "exit 7"})
+        self.assertTrue(exec_rc["isError"])
+        self.assertEqual(exec_rc["data"]["exit_code"], 7)
+
+        # Timeout returns 124 and kills process tree
+        exec_tmo = self._tool_call(
+            "exec_cmd",
+            {"target": "win-ps-svc", "cmd": "Start-Sleep -Seconds 15", "timeout_seconds": 1},
+        )
+        self.assertTrue(exec_tmo["isError"])
+        self.assertEqual(exec_tmo["data"]["exit_code"], 124)
+        self.assertIn("timed out", exec_tmo["data"].get("error", ""))
+
+        # upload_file + read_file with Chinese content & grep
+        win_log = str(tmp_parent / "nested" / "win_app.log")
+        up_res = self._tool_call(
+            "upload_file",
+            {
+                "target": "win-ps-svc",
+                "remote_path": win_log,
+                "content": "INFO 启动成功\nERROR 数据库连接超时\nINFO 重试\nERROR 缓存失效\n",
+            },
+        )
+        self.assertFalse(up_res["isError"], msg=up_res)
+        rd_res = self._tool_call(
+            "read_file",
+            {"target": "win-ps-svc", "path": win_log, "grep": "ERROR", "tail_lines": 1},
+        )
+        self.assertFalse(rd_res["isError"], msg=rd_res)
+        self.assertEqual(rd_res["data"]["returned_lines"], 1)
+        self.assertIn("缓存失效", rd_res["data"]["content"])
+
+        # disconnect cleans workdir
+        disc_res = self._tool_call("disconnect_target", {"target": "win-ps-svc"})
+        self.assertFalse(disc_res["isError"])
+        ps_proc.wait(timeout=10)
+        self.assertEqual(ps_proc.returncode, 0)
+        self.assertFalse(ok_workdir.exists(), "agent.ps1 should clean workdir on shutdown")
+
+        # 3. join.ps1 failure surfaces REGISTER_FAILED log
+        st_j, _, join_ps_bytes = self._http("/join.ps1", headers={"Host": f"127.0.0.1:{self.port}"})
+        self.assertEqual(st_j, 200)
+        bad_join = subprocess.run(
+            [
+                ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                f"& ([scriptblock]::Create((irm '{self.base_url}/join.ps1'))) -Code '000000' -Runtime powershell",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        self.assertNotEqual(bad_join.returncode, 0)
+        self.assertIn("Failed to register with Hub", bad_join.stderr)
+        self.assertIn("REGISTER_FAILED", bad_join.stderr)
+
+        # 4. Exact generated one-liner works when pasted directly into CMD (shell=True -> cmd.exe /c)
+        c_cmd = self._tool_call("create_join_command", {"name": "win-cmd-join", "idle_minutes": 5})["data"]
+        exact_ps_cmd = c_cmd["commands"]["powershell"]
+        join_env = dict(os.environ)
+        isolated_temp = tmp_parent / "join_tmp"
+        isolated_temp.mkdir(parents=True)
+        join_env["TEMP"] = str(isolated_temp)
+        join_env["TMP"] = str(isolated_temp)
+
+        cmd_join = subprocess.run(
+            exact_ps_cmd,
+            shell=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=join_env,
+            timeout=30,
+        )
+        self.assertEqual(cmd_join.returncode, 0, msg=f"stdout={cmd_join.stdout}\nstderr={cmd_join.stderr}")
+        self.assertIn("[ops-agent] Connected!", cmd_join.stdout)
+        self.assertIn("target=win-cmd-join", cmd_join.stdout)
+
+        joined_info = self._wait_for_target("win-cmd-join", timeout_s=10.0)
+        self.assertTrue(joined_info["os"].startswith("Windows"))
+
+        # Run PowerShell command through the background-joined Windows agent
+        exec_bg = self._tool_call(
+            "exec_cmd",
+            {"target": "win-cmd-join", "cmd": "Write-Output '来自CMD一键接入的PowerShell'"},
+        )
+        self.assertFalse(exec_bg["isError"], msg=exec_bg)
+        self.assertIn("来自CMD一键接入的PowerShell", exec_bg["data"]["stdout"])
+
+        # Disconnect and verify delayed Windows cleanup removes ops-agent-* directory
+        disc_bg = self._tool_call("disconnect_target", {"target": "win-cmd-join"})
+        self.assertFalse(disc_bg["isError"])
+        cleanup_deadline = time.time() + 8.0
+        while time.time() < cleanup_deadline:
+            leftovers = list(isolated_temp.glob("ops-agent-*"))
+            if not leftovers:
+                break
+            time.sleep(0.25)
+        self.assertEqual(
+            list(isolated_temp.glob("ops-agent-*")),
+            [],
+            "Background Windows agent should clean up redirected ops-agent-* workdir after disconnect",
+        )
+
+        # 4b. Exact generated one-liner also works when pasted directly into PowerShell
+        c_ps_paste = self._tool_call("create_join_command", {"name": "win-ps-paste", "idle_minutes": 5})["data"]
+        ps_paste_join = subprocess.run(
+            [ps_bin, "-NoProfile", "-Command", "-"],
+            input=c_ps_paste["commands"]["powershell"] + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=join_env,
+            timeout=30,
+        )
+        self.assertEqual(ps_paste_join.returncode, 0, msg=f"stdout={ps_paste_join.stdout}\nstderr={ps_paste_join.stderr}")
+        self.assertIn("[ops-agent] Connected!", ps_paste_join.stdout)
+        self.assertIn("target=win-ps-paste", ps_paste_join.stdout)
+        self._wait_for_target("win-ps-paste", timeout_s=10.0)
+        self._tool_call("disconnect_target", {"target": "win-ps-paste"})
+        cleanup_deadline_p = time.time() + 8.0
+        while time.time() < cleanup_deadline_p:
+            if not list(isolated_temp.glob("ops-agent-*")):
+                break
+            time.sleep(0.25)
+        self.assertEqual(list(isolated_temp.glob("ops-agent-*")), [])
+
+        # 5. join.ps1 forced pure-PowerShell fallback (-Runtime powershell)
+        c_ps_fb = self._tool_call("create_join_command", {"name": "win-ps-fallback", "idle_minutes": 5})["data"]["code"]
+        fb_join = subprocess.run(
+            [
+                ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                f"& ([scriptblock]::Create((irm '{self.base_url}/join.ps1'))) -Code '{c_ps_fb}' -Runtime powershell",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=join_env,
+            timeout=30,
+        )
+        self.assertEqual(fb_join.returncode, 0, msg=f"stdout={fb_join.stdout}\nstderr={fb_join.stderr}")
+        self.assertIn("runner=powershell", fb_join.stdout)
+        fb_info = self._wait_for_target("win-ps-fallback", timeout_s=10.0)
+        self.assertTrue(fb_info["runtime"].startswith("powershell-"))
+        self._tool_call("disconnect_target", {"target": "win-ps-fallback"})
+        cleanup_deadline2 = time.time() + 8.0
+        while time.time() < cleanup_deadline2:
+            if not list(isolated_temp.glob("ops-agent-*")):
+                break
+            time.sleep(0.25)
+        self.assertEqual(list(isolated_temp.glob("ops-agent-*")), [])
+
+        # 6. Native TLS HTTPS with -Insecure on agent.ps1
+        cert_dir = tmp_parent / "tls"
+        cert_dir.mkdir(parents=True)
+        cert_pair = self._generate_self_signed_pem(cert_dir, cn="127.0.0.1")
+        if cert_pair is not None:
+            cert_path, key_path = cert_pair
+            tls_ctx = hub.build_ssl_context(str(cert_path), str(key_path))
+            tls_state = hub.HubState(token="win_tls_tok", readonly=False)
+            tls_srv = hub.OpsHubServer(("127.0.0.1", 0), tls_state, ssl_context=tls_ctx)
+            tls_port = tls_srv.server_address[1]
+            tls_url = f"https://127.0.0.1:{tls_port}"
+            tls_thread = threading.Thread(target=tls_srv.serve_forever, daemon=True)
+            tls_thread.start()
+            tls_proc = None
+            try:
+                tls_code = tls_state.create_join_code(name_override="win-tls-ps")["code"]
+                tls_wd = tmp_parent / "ops-agent-pstls"
+                tls_wd.mkdir(parents=True)
+                tls_proc = subprocess.Popen(
+                    [
+                        ps_bin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(ROOT_DIR / "agents" / "agent.ps1"),
+                        "-Hub", tls_url,
+                        "-Code", tls_code,
+                        "-Idle", "5",
+                        "-Workdir", str(tls_wd),
+                        "-Insecure",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                self.spawned_procs.append(tls_proc)
+                deadline = time.time() + 12.0
+                online = False
+                while time.time() < deadline:
+                    if any(t["name"] == "win-tls-ps" and t["status"] == "online" for t in tls_state.list_targets()):
+                        online = True
+                        break
+                    time.sleep(0.15)
+                self.assertTrue(online, "agent.ps1 -Insecure failed to register over self-signed HTTPS")
+                tls_state.disconnect_target("win-tls-ps")
+                tls_proc.wait(timeout=10)
+                self.assertEqual(tls_proc.returncode, 0)
+            finally:
+                tls_srv.shutdown()
+                tls_srv.server_close()
+                tls_thread.join(timeout=3)
 
 
 if __name__ == "__main__":

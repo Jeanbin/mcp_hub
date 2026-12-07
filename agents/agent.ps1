@@ -1,0 +1,653 @@
+param(
+    [Parameter(Mandatory = $true)][string]$Hub,
+    [Parameter(Mandatory = $true)][string]$Code,
+    [string]$Name = "",
+    [string]$Idle = "",
+    [string]$Workdir = "",
+    [string]$LogFile = "",
+    [switch]$Insecure
+)
+
+$ErrorActionPreference = "Stop"
+
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 12288
+} catch {}
+
+$script:InsecureCallback = $null
+if ($Insecure) {
+    try {
+        if (-not ("OpsAgentTrustAllCerts" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System.Net.Security;
+public static class OpsAgentTrustAllCerts {
+    public static readonly RemoteCertificateValidationCallback Callback = (sender, cert, chain, errors) => true;
+}
+"@
+        }
+        $script:InsecureCallback = [OpsAgentTrustAllCerts]::Callback
+        [Net.ServicePointManager]::ServerCertificateValidationCallback = $script:InsecureCallback
+    } catch {}
+}
+
+$USER_AGENT = "ops-agent/1.0"
+$UTF8_NO_BOM = New-Object System.Text.UTF8Encoding($false)
+$UTF8_STRICT = New-Object System.Text.UTF8Encoding($false, $true)
+$script:StopRequested = $false
+
+function Write-AgentLog {
+    param([string]$Message, [switch]$IsErr)
+    try {
+        if ($IsErr) {
+            [Console]::Error.WriteLine($Message)
+            [Console]::Error.Flush()
+        } else {
+            [Console]::Out.WriteLine($Message)
+            [Console]::Out.Flush()
+        }
+    } catch {}
+    if ($LogFile) {
+        try {
+            [System.IO.File]::AppendAllText($LogFile, ($Message + "`n"), $UTF8_NO_BOM)
+        } catch {}
+    }
+}
+
+try {
+    [Console]::OutputEncoding = $UTF8_NO_BOM
+} catch {}
+
+try {
+    [Console]::add_CancelKeyPress({
+        param($sender, $eventArgs)
+        $eventArgs.Cancel = $true
+        $script:StopRequested = $true
+    })
+} catch {}
+
+function Get-PowerShellBin {
+    $pwsh = Get-Command "pwsh.exe" -ErrorAction SilentlyContinue
+    if ($pwsh -and $pwsh.Source -and (Test-Path -LiteralPath $pwsh.Source)) {
+        return $pwsh.Source
+    }
+    $ps = Get-Command "powershell.exe" -ErrorAction SilentlyContinue
+    if ($ps -and $ps.Source -and (Test-Path -LiteralPath $ps.Source)) {
+        return $ps.Source
+    }
+    $fallback = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    if (Test-Path -LiteralPath $fallback) {
+        return $fallback
+    }
+    return "powershell.exe"
+}
+
+function Extract-ErrorMessage {
+    param($RespObj, [string]$RawErr)
+    if ($null -ne $RespObj) {
+        if ($RespObj.PSObject.Properties["error"] -and $RespObj.error) {
+            return [string]$RespObj.error
+        }
+        $parts = @()
+        foreach ($k in @("title", "detail", "message")) {
+            if ($RespObj.PSObject.Properties[$k] -and $RespObj.$k) {
+                $val = ([string]$RespObj.$k).Trim()
+                if ($val) { $parts += $val }
+            }
+        }
+        if ($parts.Count -gt 0) {
+            return ($parts -join " - ")
+        }
+    }
+    $clean = if ($null -eq $RawErr) { "" } else { $RawErr.Trim() }
+    if ($clean) { return $clean }
+    return "unknown error"
+}
+
+function Invoke-HubJson {
+    param(
+        [string]$Url,
+        [string]$Method = "GET",
+        $Payload = $null,
+        [string]$Token = "",
+        [int]$TimeoutSec = 35
+    )
+
+    $req = $null
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Method = $Method
+        $req.Accept = "application/json"
+        $req.UserAgent = $USER_AGENT
+        $req.Timeout = $TimeoutSec * 1000
+        $req.ReadWriteTimeout = $TimeoutSec * 1000
+        $req.KeepAlive = $false
+        if ($Insecure -and $null -ne $script:InsecureCallback) {
+            try {
+                $req.ServerCertificateValidationCallback = $script:InsecureCallback
+            } catch {}
+        }
+        if ($Token) {
+            $req.Headers["Authorization"] = "Bearer $Token"
+        }
+        if ($null -ne $Payload) {
+            $jsonStr = $Payload | ConvertTo-Json -Depth 10 -Compress
+            $bodyBytes = $UTF8_NO_BOM.GetBytes($jsonStr)
+            $req.ContentType = "application/json; charset=utf-8"
+            $req.ContentLength = $bodyBytes.Length
+            $reqStream = $req.GetRequestStream()
+            try {
+                $reqStream.Write($bodyBytes, 0, $bodyBytes.Length)
+            } finally {
+                $reqStream.Dispose()
+            }
+        }
+
+        $resp = $req.GetResponse()
+        try {
+            $status = [int]$resp.StatusCode
+            $raw = ""
+            $stream = $resp.GetResponseStream()
+            if ($null -ne $stream) {
+                $reader = New-Object System.IO.StreamReader($stream, $UTF8_NO_BOM)
+                try {
+                    $raw = $reader.ReadToEnd()
+                } finally {
+                    $reader.Dispose()
+                }
+            }
+            $parsed = $null
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                try {
+                    $parsed = $raw | ConvertFrom-Json
+                } catch {
+                    $parsed = $null
+                }
+            }
+            return @{ Status = $status; Data = $parsed; Raw = $raw }
+        } finally {
+            $resp.Dispose()
+        }
+    } catch [System.Net.WebException] {
+        $webResp = $_.Exception.Response
+        if ($null -ne $webResp) {
+            try {
+                $status = [int]$webResp.StatusCode
+                $raw = ""
+                $stream = $webResp.GetResponseStream()
+                if ($null -ne $stream) {
+                    $reader = New-Object System.IO.StreamReader($stream, $UTF8_NO_BOM)
+                    try {
+                        $raw = $reader.ReadToEnd()
+                    } finally {
+                        $reader.Dispose()
+                    }
+                }
+                $parsed = $null
+                if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                    try {
+                        $parsed = $raw | ConvertFrom-Json
+                    } catch {
+                        $parsed = $null
+                    }
+                }
+                return @{ Status = $status; Data = $parsed; Raw = $raw }
+            } finally {
+                $webResp.Dispose()
+            }
+        }
+        return @{ Status = 0; Data = $null; Raw = $_.Exception.Message }
+    } catch {
+        return @{ Status = 0; Data = $null; Raw = $_.Exception.Message }
+    }
+}
+
+function Decode-SmartBytes {
+    param([byte[]]$Data)
+    if ($null -eq $Data -or $Data.Length -eq 0) {
+        return ""
+    }
+    try {
+        return $UTF8_STRICT.GetString($Data)
+    } catch {
+        try {
+            return [System.Text.Encoding]::Default.GetString($Data)
+        } catch {
+            return $UTF8_NO_BOM.GetString($Data)
+        }
+    }
+}
+
+function Truncate-Bytes {
+    param([byte[]]$Data, [int]$MaxBytes)
+    if ($null -eq $Data -or $Data.Length -eq 0) {
+        return @{ Text = ""; Truncated = $false }
+    }
+    if ($Data.Length -le $MaxBytes) {
+        return @{ Text = (Decode-SmartBytes $Data); Truncated = $false }
+    }
+    $slice = New-Object byte[] $MaxBytes
+    [Array]::Copy($Data, 0, $slice, 0, $MaxBytes)
+    $isUtf8 = $false
+    try {
+        $null = $UTF8_STRICT.GetString($Data)
+        $isUtf8 = $true
+    } catch {
+        $isUtf8 = $false
+    }
+    if ($isUtf8) {
+        return @{ Text = $UTF8_NO_BOM.GetString($slice); Truncated = $true }
+    }
+    return @{ Text = (Decode-SmartBytes $slice); Truncated = $true }
+}
+
+function Stop-ProcessTree {
+    param([int]$TargetPid)
+    if ($TargetPid -le 0) { return }
+    try {
+        $tk = New-Object System.Diagnostics.ProcessStartInfo
+        $tk.FileName = "taskkill.exe"
+        $tk.Arguments = "/F /T /PID $TargetPid"
+        $tk.UseShellExecute = $false
+        $tk.CreateNoWindow = $true
+        $tk.RedirectStandardOutput = $true
+        $tk.RedirectStandardError = $true
+        $p = [System.Diagnostics.Process]::Start($tk)
+        if ($null -ne $p) {
+            $null = $p.WaitForExit(5000)
+            $p.Dispose()
+        }
+    } catch {}
+}
+
+function Invoke-ExecCmdTask {
+    param($Task)
+    $cmd = if ($null -ne $Task.cmd) { [string]$Task.cmd } else { "" }
+    $timeoutSec = 30
+    if ($Task.PSObject.Properties["timeout_seconds"] -and $null -ne $Task.timeout_seconds) {
+        try { $timeoutSec = [int]$Task.timeout_seconds } catch {}
+    }
+    $timeoutSec = [Math]::Max(1, [Math]::Min(120, $timeoutSec))
+
+    $maxBytes = 32768
+    if ($Task.PSObject.Properties["max_bytes"] -and $null -ne $Task.max_bytes) {
+        try { $maxBytes = [int]$Task.max_bytes } catch {}
+    }
+    $maxBytes = [Math]::Max(512, [Math]::Min(262144, $maxBytes))
+
+    $cwd = ""
+    if ($Task.PSObject.Properties["cwd"] -and $null -ne $Task.cwd) {
+        $cwd = ([string]$Task.cwd).Trim()
+    }
+    if ($cwd -and -not (Test-Path -LiteralPath $cwd -PathType Container)) {
+        return @{ ok = $false; exit_code = 1; error = "cwd does not exist: $cwd" }
+    }
+
+    $wrapped = @(
+        'try { [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}',
+        'try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}',
+        '$OutputEncoding = New-Object System.Text.UTF8Encoding($false)',
+        '$global:LASTEXITCODE = 0',
+        $cmd,
+        '$__ops_ok = $?',
+        'if ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { exit $global:LASTEXITCODE }',
+        'if (-not $__ops_ok) { exit 1 }',
+        'exit 0'
+    ) -join "`n"
+    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($wrapped))
+    $psBin = Get-PowerShellBin
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $psBin
+    $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded"
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    if ($cwd) {
+        $psi.WorkingDirectory = $cwd
+    }
+
+    $proc = $null
+    $outMs = New-Object System.IO.MemoryStream
+    $errMs = New-Object System.IO.MemoryStream
+    try {
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        $null = $proc.Start()
+        try { $proc.StandardInput.Close() } catch {}
+
+        $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($outMs)
+        $errTask = $proc.StandardError.BaseStream.CopyToAsync($errMs)
+
+        $finished = $proc.WaitForExit($timeoutSec * 1000)
+        if (-not $finished) {
+            Stop-ProcessTree -TargetPid $proc.Id
+            try { $proc.Kill() } catch {}
+            try { $null = $outTask.Wait(1500) } catch {}
+            try { $null = $errTask.Wait(1500) } catch {}
+            $half = [Math]::Max(256, [int][Math]::Floor($maxBytes / 2))
+            $outRes = Truncate-Bytes -Data $outMs.ToArray() -MaxBytes $half
+            $errRes = Truncate-Bytes -Data $errMs.ToArray() -MaxBytes $half
+            return @{
+                ok        = $false
+                exit_code = 124
+                stdout    = $outRes.Text
+                stderr    = $errRes.Text
+                truncated = $true
+                error     = "command timed out after ${timeoutSec}s"
+            }
+        }
+
+        try { $null = $outTask.Wait(3000) } catch {}
+        try { $null = $errTask.Wait(3000) } catch {}
+
+        $half = [Math]::Max(256, [int][Math]::Floor($maxBytes / 2))
+        $outRes = Truncate-Bytes -Data $outMs.ToArray() -MaxBytes $maxBytes
+        $outLen = $UTF8_NO_BOM.GetByteCount($outRes.Text)
+        $rem = [Math]::Max(256, $maxBytes - $outLen)
+        $errLimit = if ($outRes.Truncated) { [Math]::Min($half, $rem) } else { $rem }
+        $errRes = Truncate-Bytes -Data $errMs.ToArray() -MaxBytes $errLimit
+        $exitCode = [int]$proc.ExitCode
+        return @{
+            ok        = ($exitCode -eq 0)
+            exit_code = $exitCode
+            stdout    = $outRes.Text
+            stderr    = $errRes.Text
+            truncated = ($outRes.Truncated -or $errRes.Truncated)
+        }
+    } catch {
+        return @{ ok = $false; exit_code = 1; error = $_.Exception.Message }
+    } finally {
+        if ($null -ne $proc) { $proc.Dispose() }
+        $outMs.Dispose()
+        $errMs.Dispose()
+    }
+}
+
+function Invoke-ReadFileTask {
+    param($Task)
+    $filePath = if ($Task.PSObject.Properties["path"] -and $null -ne $Task.path) { ([string]$Task.path).Trim() } else { "" }
+    if (-not $filePath) {
+        return @{ ok = $false; error = "path is required" }
+    }
+    if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
+        return @{ ok = $false; error = "file not found: $filePath" }
+    }
+
+    $tailLines = 200
+    if ($Task.PSObject.Properties["tail_lines"] -and $null -ne $Task.tail_lines) {
+        try { $tailLines = [int]$Task.tail_lines } catch {}
+    }
+    $tailLines = [Math]::Max(1, [Math]::Min(5000, $tailLines))
+
+    $hasStart = $Task.PSObject.Properties["start_line"] -and $null -ne $Task.start_line
+    $hasEnd = $Task.PSObject.Properties["end_line"] -and $null -ne $Task.end_line
+    $startLine = if ($hasStart) { [int]$Task.start_line } else { $null }
+    $endLine = if ($hasEnd) { [int]$Task.end_line } else { $null }
+
+    $grepText = if ($Task.PSObject.Properties["grep"] -and $null -ne $Task.grep) { [string]$Task.grep } else { "" }
+
+    $maxBytes = 65536
+    if ($Task.PSObject.Properties["max_bytes"] -and $null -ne $Task.max_bytes) {
+        try { $maxBytes = [int]$Task.max_bytes } catch {}
+    }
+    $maxBytes = [Math]::Max(512, [Math]::Min(262144, $maxBytes))
+
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine((Get-Location).Path, $filePath))
+        if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+            return @{ ok = $false; error = "file not found: $filePath" }
+        }
+        $rawBytes = [System.IO.File]::ReadAllBytes($fullPath)
+        $rawText = Decode-SmartBytes $rawBytes
+        $lines = New-Object System.Collections.Generic.List[string]
+        if ($rawText.Length -gt 0) {
+            $pos = 0
+            while ($pos -lt $rawText.Length) {
+                $nl = $rawText.IndexOf([char]10, $pos)
+                if ($nl -lt 0) {
+                    $lines.Add($rawText.Substring($pos))
+                    break
+                } else {
+                    $lines.Add($rawText.Substring($pos, $nl - $pos + 1))
+                    $pos = $nl + 1
+                }
+            }
+        }
+
+        $totalLines = $lines.Count
+        $selected = New-Object System.Collections.Generic.List[string]
+        if ($hasStart -or $hasEnd) {
+            $sIdx = if ($hasStart -and $startLine -gt 1) { $startLine - 1 } else { 0 }
+            $eIdx = if ($hasEnd) { [Math]::Min($totalLines, [Math]::Max(0, $endLine)) } else { $totalLines }
+            for ($i = $sIdx; $i -lt $eIdx; $i++) {
+                $ln = $lines[$i]
+                if (-not $grepText -or $ln.Contains($grepText)) {
+                    $selected.Add($ln)
+                }
+            }
+        } else {
+            $filtered = New-Object System.Collections.Generic.List[string]
+            foreach ($ln in $lines) {
+                if (-not $grepText -or $ln.Contains($grepText)) {
+                    $filtered.Add($ln)
+                }
+            }
+            $takeStart = [Math]::Max(0, $filtered.Count - $tailLines)
+            for ($i = $takeStart; $i -lt $filtered.Count; $i++) {
+                $selected.Add($filtered[$i])
+            }
+        }
+
+        $joined = [string]::Join("", $selected.ToArray())
+        $joinedBytes = $UTF8_NO_BOM.GetBytes($joined)
+        $truncated = $joinedBytes.Length -gt $maxBytes
+        if ($truncated) {
+            $content = $UTF8_NO_BOM.GetString($joinedBytes, $joinedBytes.Length - $maxBytes, $maxBytes)
+        } else {
+            $content = $joined
+        }
+
+        return @{
+            ok             = $true
+            path           = $filePath
+            total_lines    = $totalLines
+            returned_lines = $selected.Count
+            truncated      = $truncated
+            content        = $content
+        }
+    } catch {
+        return @{ ok = $false; error = $_.Exception.Message }
+    }
+}
+
+function Invoke-UploadFileTask {
+    param($Task)
+    $remotePath = if ($Task.PSObject.Properties["remote_path"] -and $null -ne $Task.remote_path) { ([string]$Task.remote_path).Trim() } else { "" }
+    if (-not $remotePath) {
+        return @{ ok = $false; error = "remote_path is required" }
+    }
+    $content = if ($Task.PSObject.Properties["content"] -and $null -ne $Task.content) { [string]$Task.content } else { "" }
+    $isB64 = $false
+    if ($Task.PSObject.Properties["is_base64"] -and $null -ne $Task.is_base64) {
+        $isB64 = [bool]$Task.is_base64
+    }
+
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine((Get-Location).Path, $remotePath))
+        $parent = [System.IO.Path]::GetDirectoryName($fullPath)
+        if ($parent) {
+            $null = [System.IO.Directory]::CreateDirectory($parent)
+        }
+        if ($isB64) {
+            $raw = [Convert]::FromBase64String($content)
+        } else {
+            $raw = $UTF8_NO_BOM.GetBytes($content)
+        }
+        [System.IO.File]::WriteAllBytes($fullPath, $raw)
+        return @{
+            ok            = $true
+            remote_path   = $remotePath
+            bytes_written = $raw.Length
+        }
+    } catch {
+        return @{ ok = $false; error = $_.Exception.Message }
+    }
+}
+
+function Remove-AgentWorkdir {
+    param([string]$DirPath)
+    if (-not $DirPath) { return }
+    try {
+        $absDir = [System.IO.Path]::GetFullPath($DirPath)
+        $baseName = [System.IO.Path]::GetFileName($absDir.TrimEnd('\', '/'))
+        if (-not $baseName.StartsWith("ops-agent-")) { return }
+        if (Test-Path -LiteralPath $absDir -PathType Container) {
+            Remove-Item -LiteralPath $absDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $absDir -PathType Container) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = "cmd.exe"
+            $psi.Arguments = "/d /c ping -n 3 127.0.0.1 >nul & rmdir /s /q `"$absDir`""
+            $psi.UseShellExecute = $true
+            $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+            $null = [System.Diagnostics.Process]::Start($psi)
+        }
+    } catch {}
+}
+
+$hubBase = $Hub.TrimEnd("/")
+if (-not $hubBase -or -not $Code) {
+    [Console]::Error.WriteLine("Usage: agent.ps1 -Hub <url> -Code <code> [-Name <name>] [-Idle <min>] [-Workdir <dir>] [-Insecure]")
+    exit 1
+}
+
+$hostName = try { [System.Net.Dns]::GetHostName() } catch { $env:COMPUTERNAME }
+if (-not $hostName) { $hostName = "unknown" }
+
+$osVer = try { [System.Environment]::OSVersion.Version.ToString() } catch { "10.0" }
+$osInfo = "Windows $osVer"
+$archInfo = if ($env:PROCESSOR_ARCHITECTURE) { $env:PROCESSOR_ARCHITECTURE } else { "AMD64" }
+$userName = try { [System.Environment]::UserName } catch { $env:USERNAME }
+if (-not $userName) { $userName = "unknown" }
+$runtimeInfo = "powershell-$($PSVersionTable.PSVersion.ToString())"
+
+$regPayload = @{
+    code     = $Code
+    hostname = $hostName
+    name     = $Name
+    os       = $osInfo
+    arch     = $archInfo
+    runtime  = $runtimeInfo
+    cwd      = (Get-Location).Path
+    user     = $userName
+}
+
+$parsedIdle = $null
+if ($Idle -ne "") {
+    $tmpIdle = 0
+    if ([int]::TryParse($Idle, [ref]$tmpIdle)) {
+        $parsedIdle = $tmpIdle
+        $regPayload["idle_minutes"] = $tmpIdle
+    }
+}
+
+$reg = Invoke-HubJson -Url "$hubBase/api/agent/register?proto=json" -Method "POST" -Payload $regPayload -TimeoutSec 15
+if ($reg.Status -ne 200 -or $null -eq $reg.Data -or -not $reg.Data.ok) {
+    $errMsg = Extract-ErrorMessage -RespObj $reg.Data -RawErr $reg.Raw
+    Write-AgentLog -Message "REGISTER_FAILED status=$($reg.Status) error=$errMsg" -IsErr
+    exit 1
+}
+
+$agentId = [string]$reg.Data.agent_id
+$agentToken = [string]$reg.Data.agent_token
+$targetName = [string]$reg.Data.target_name
+$idleMinutes = 30
+if ($reg.Data.PSObject.Properties["idle_minutes"] -and $null -ne $reg.Data.idle_minutes) {
+    $idleMinutes = [int]$reg.Data.idle_minutes
+} elseif ($null -ne $parsedIdle) {
+    $idleMinutes = [int]$parsedIdle
+}
+
+$idleSeconds = if ($idleMinutes -le 0) { 0 } else { [Math]::Max(60, $idleMinutes * 60) }
+$idleLabel = if ($idleSeconds -le 0) { "never" } else { "${idleMinutes}m" }
+
+Write-AgentLog -Message "REGISTERED target=$targetName id=$agentId runtime=$runtimeInfo idle=$idleLabel"
+
+$stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+$lastTaskSec = $stopwatch.Elapsed.TotalSeconds
+$consecutiveErrors = 0
+
+try {
+    while (-not $script:StopRequested) {
+        if ($idleSeconds -gt 0 -and ($stopwatch.Elapsed.TotalSeconds - $lastTaskSec) -ge $idleSeconds) {
+            Write-AgentLog -Message "IDLE_TIMEOUT exiting after ${idleSeconds}s"
+            break
+        }
+
+        $encId = [System.Uri]::EscapeDataString($agentId)
+        $poll = Invoke-HubJson -Url "$hubBase/api/agent/poll?id=$encId&wait=25&proto=json" -Method "GET" -Token $agentToken -TimeoutSec 35
+
+        if ($poll.Status -eq 204) {
+            $consecutiveErrors = 0
+            continue
+        }
+        if ($poll.Status -eq 401 -or $poll.Status -eq 410) {
+            Write-AgentLog -Message "DISCONNECTED status=$($poll.Status)"
+            break
+        }
+        if ($poll.Status -ne 200 -or $null -eq $poll.Data) {
+            $consecutiveErrors += 1
+            if ($idleSeconds -gt 0 -and $consecutiveErrors -ge 12) {
+                Write-AgentLog -Message "TOO_MANY_POLL_ERRORS exiting" -IsErr
+                break
+            }
+            $maxWait = if ($idleSeconds -le 0) { 30 } else { 10 }
+            $sleepSec = [Math]::Min($maxWait, $consecutiveErrors * 2)
+            Start-Sleep -Seconds $sleepSec
+            continue
+        }
+
+        $consecutiveErrors = 0
+        $task = if ($poll.Data.PSObject.Properties["task"]) { $poll.Data.task } else { $null }
+        if ($null -eq $task) {
+            continue
+        }
+
+        $lastTaskSec = $stopwatch.Elapsed.TotalSeconds
+        $taskId = if ($task.PSObject.Properties["task_id"] -and $null -ne $task.task_id) { [string]$task.task_id } else { "" }
+        $action = if ($task.PSObject.Properties["action"] -and $null -ne $task.action) { [string]$task.action } else { "" }
+
+        if ($action -eq "shutdown") {
+            $null = Invoke-HubJson -Url "$hubBase/api/agent/result?proto=json" -Method "POST" -Token $agentToken -TimeoutSec 10 -Payload @{
+                agent_id = $agentId
+                task_id  = $taskId
+                result   = @{ ok = $true; stopping = $true }
+            }
+            Write-AgentLog -Message "SHUTDOWN_BY_HUB exiting"
+            break
+        } elseif ($action -eq "exec_cmd") {
+            $result = Invoke-ExecCmdTask -Task $task
+        } elseif ($action -eq "read_file") {
+            $result = Invoke-ReadFileTask -Task $task
+        } elseif ($action -eq "upload_file") {
+            $result = Invoke-UploadFileTask -Task $task
+        } else {
+            $result = @{ ok = $false; error = "unsupported action: $action" }
+        }
+
+        $null = Invoke-HubJson -Url "$hubBase/api/agent/result?proto=json" -Method "POST" -Token $agentToken -TimeoutSec 20 -Payload @{
+            agent_id = $agentId
+            task_id  = $taskId
+            result   = $result
+        }
+    }
+} finally {
+    Remove-AgentWorkdir -DirPath $Workdir
+}
+
+exit 0

@@ -574,14 +574,19 @@
             <button id="closeCreatedBannerBtn" type="button" class="btn btn-sm btn-ghost">收起</button>
           </div>
           <div class="cmd-row">
-            <span class="badge badge-active">wget</span>
+            <span class="badge badge-active">wget (Linux)</span>
             <code id="createdWgetCmd"></code>
             <button id="copyCreatedWgetBtn" type="button" class="btn btn-sm btn-emerald">复制 wget</button>
           </div>
           <div class="cmd-row">
-            <span class="badge badge-used">curl</span>
+            <span class="badge badge-used">curl (Linux)</span>
             <code id="createdCurlCmd"></code>
             <button id="copyCreatedCurlBtn" type="button" class="btn btn-sm btn-ghost">复制 curl</button>
+          </div>
+          <div class="cmd-row">
+            <span class="badge badge-perm">Windows (PS)</span>
+            <code id="createdPsCmd"></code>
+            <button id="copyCreatedPsBtn" type="button" class="btn btn-sm btn-primary">复制 Windows</button>
           </div>
         </div>
       </div>
@@ -693,7 +698,7 @@
               <button type="submit" class="btn btn-primary">执行命令</button>
             </div>
           </form>
-          <div class="chips-row">
+          <div id="execPresetChips" class="chips-row">
             <button type="button" class="preset-chip" data-cmd="uname -a && id">uname -a && id</button>
             <button type="button" class="preset-chip" data-cmd="ps aux">ps aux</button>
             <button type="button" class="preset-chip" data-cmd="df -h">df -h</button>
@@ -1213,6 +1218,9 @@
         if (c.status === "active" && c.commands) {
           actions.push(`<button type="button" class="btn btn-sm btn-emerald" data-copy-wget="${escapeHtml(c.code)}">复制 wget</button>`);
           actions.push(`<button type="button" class="btn btn-sm btn-ghost" data-copy-curl="${escapeHtml(c.code)}">复制 curl</button>`);
+          if (c.commands.powershell) {
+            actions.push(`<button type="button" class="btn btn-sm btn-ghost" data-copy-ps="${escapeHtml(c.code)}">复制 Windows</button>`);
+          }
         }
         if (c.can_renew) {
           actions.push(`<button type="button" class="btn btn-sm btn-primary" data-renew-code="${escapeHtml(c.code)}">续期 +30m</button>`);
@@ -1312,20 +1320,70 @@
       }).join("");
     }
 
+    function isWindowsTarget(targetObj) {
+      return Boolean(targetObj && /^windows/i.test(String(targetObj.os || "").trim()));
+    }
+
+    function updateOpsForSelectedTarget() {
+      const selName = $("opsTargetSelect").value;
+      const targetObj = (state.targetsData.targets || []).find((t) => t.name === selName);
+      const isWin = isWindowsTarget(targetObj);
+      const presets = isWin
+        ? [
+            { label: "systeminfo", cmd: "systeminfo" },
+            { label: "Get-Process", cmd: "Get-Process | Sort-Object CPU -Descending | Select-Object -First 20" },
+            { label: "Get-Service", cmd: "Get-Service | Where-Object Status -eq Running | Select-Object -First 20" },
+            { label: "Get-Volume", cmd: "Get-Volume" },
+            { label: "ipconfig /all", cmd: "ipconfig /all" },
+            { label: "监听端口", cmd: "Get-NetTCPConnection -State Listen | Select-Object -First 20" }
+          ]
+        : [
+            { label: "uname -a && id", cmd: "uname -a && id" },
+            { label: "ps aux", cmd: "ps aux" },
+            { label: "df -h", cmd: "df -h" },
+            { label: "free -m", cmd: "free -m" },
+            { label: "ss -tlnp", cmd: "ss -tlnp || netstat -tlnp" },
+            { label: "env", cmd: "env | sort" }
+          ];
+      const box = $("execPresetChips");
+      if (box) {
+        box.innerHTML = presets.map((p) =>
+          `<button type="button" class="preset-chip" data-cmd="${escapeHtml(p.cmd)}">${escapeHtml(p.label)}</button>`
+        ).join("");
+      }
+      if (isWin) {
+        $("execCmdInput").placeholder = "例如: Get-Process | Sort-Object CPU -Descending | Select-Object -First 20";
+        $("execCwdInput").placeholder = "例如: C:\\app（留空使用默认目录）";
+        $("readPathInput").placeholder = "例如: C:\\logs\\app.log 或 .\\app.log";
+        $("uploadPathInput").placeholder = "例如: C:\\Temp\\check.ps1";
+        $("uploadChmodInput").placeholder = "Windows 可留空";
+        $("uploadContentInput").placeholder = "Write-Output \"hello\"";
+      } else {
+        $("execCmdInput").placeholder = "例如: ps aux | head -n 20";
+        $("execCwdInput").placeholder = "留空使用默认目录";
+        $("readPathInput").placeholder = "例如: /var/log/syslog 或 ./app.log";
+        $("uploadPathInput").placeholder = "例如: /tmp/check.sh";
+        $("uploadChmodInput").placeholder = "如 0755";
+        $("uploadContentInput").placeholder = "#!/bin/sh\necho hello";
+      }
+    }
+
     function updateOpsTargetSelector(targets) {
       const sel = $("opsTargetSelect");
       const prev = sel.value;
       const online = (targets || []).filter((t) => t.status === "online");
       if (!online.length) {
         sel.innerHTML = `<option value="">暂无在线目标（请先在接入码管理中生成命令并接入目标）</option>`;
+        updateOpsForSelectedTarget();
         return;
       }
       sel.innerHTML = online.map((t) =>
-        `<option value="${escapeHtml(t.name)}">${escapeHtml(t.name)} (${escapeHtml(t.hostname)} · ${escapeHtml(t.remote_ip || "-")})</option>`
+        `<option value="${escapeHtml(t.name)}">${escapeHtml(t.name)} (${escapeHtml(t.hostname)} · ${escapeHtml(t.os || "-")} · ${escapeHtml(t.remote_ip || "-")})</option>`
       ).join("");
       if (prev && online.some((t) => t.name === prev)) {
         sel.value = prev;
       }
+      updateOpsForSelectedTarget();
     }
 
     function renderMcpConfigs() {
@@ -1717,6 +1775,7 @@
         }
         $("createdWgetCmd").textContent = res.commands?.wget || "";
         $("createdCurlCmd").textContent = res.commands?.curl || "";
+        $("createdPsCmd").textContent = res.commands?.powershell || "";
         $("createdCodeBanner").classList.remove("hidden");
         toast(isRespPerm ? `已生成长效接入码 ${res.code}` : `已生成接入码 ${res.code}`);
         await refreshAll();
@@ -1728,6 +1787,7 @@
     $("closeCreatedBannerBtn").addEventListener("click", () => $("createdCodeBanner").classList.add("hidden"));
     $("copyCreatedWgetBtn").addEventListener("click", () => copyText($("createdWgetCmd").textContent, " wget 命令"));
     $("copyCreatedCurlBtn").addEventListener("click", () => copyText($("createdCurlCmd").textContent, " curl 命令"));
+    $("copyCreatedPsBtn").addEventListener("click", () => copyText($("createdPsCmd").textContent, " Windows PowerShell 命令"));
 
     document.querySelectorAll("[data-code-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1750,13 +1810,16 @@
     $("codesTbody").addEventListener("click", async (e) => {
       const wgetCode = e.target.dataset.copyWget;
       const curlCode = e.target.dataset.copyCurl;
+      const psCode = e.target.dataset.copyPs;
       const renewCode = e.target.dataset.renewCode;
       const revCode = e.target.dataset.revokeCode;
-      if (wgetCode || curlCode) {
-        const code = wgetCode || curlCode;
+      if (wgetCode || curlCode || psCode) {
+        const code = wgetCode || curlCode || psCode;
         const item = (state.codesData.codes || []).find((x) => x.code === code);
         if (item && item.commands) {
-          copyText(wgetCode ? item.commands.wget : item.commands.curl, wgetCode ? " wget 命令" : " curl 命令");
+          if (wgetCode) copyText(item.commands.wget, " wget 命令");
+          else if (curlCode) copyText(item.commands.curl, " curl 命令");
+          else if (psCode) copyText(item.commands.powershell || "", " Windows PowerShell 命令");
         }
         return;
       }
@@ -1827,13 +1890,14 @@
       if (opsTarget) {
         switchTab("ops");
         $("opsTargetSelect").value = opsTarget;
+        updateOpsForSelectedTarget();
         if (opsMode === "exec") $("execCmdInput").focus();
         if (opsMode === "read") $("readPathInput").focus();
         return;
       }
 
       if (discId) {
-        if (!confirm(`确认断开目标 "${discName}" (${discId}) 并清理其 /tmp/ops-agent-* 临时目录？`)) return;
+        if (!confirm(`确认断开目标 "${discName}" (${discId}) 并清理其 ops-agent-* 临时工作目录？`)) return;
         try {
           await apiFetch("/api/admin/targets/disconnect", {
             method: "POST",
@@ -1847,15 +1911,17 @@
       }
     });
 
+    $("opsTargetSelect").addEventListener("change", updateOpsForSelectedTarget);
+
     $("opsRefreshTargetsBtn").addEventListener("click", () => {
       refreshAll().then(() => toast("目标列表已刷新")).catch((err) => toast(err.message, "err"));
     });
 
-    document.querySelectorAll(".preset-chip").forEach((chip) => {
-      chip.addEventListener("click", () => {
-        $("execCmdInput").value = chip.dataset.cmd;
-        $("execCmdInput").focus();
-      });
+    $("execPresetChips").addEventListener("click", (e) => {
+      const chip = e.target.closest(".preset-chip");
+      if (!chip) return;
+      $("execCmdInput").value = chip.dataset.cmd || "";
+      $("execCmdInput").focus();
     });
 
     $("execForm").addEventListener("submit", async (e) => {

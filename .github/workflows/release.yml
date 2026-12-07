@@ -91,7 +91,10 @@ jobs:
             bash -n "$f"
           done
           python3 - <<'PY'
-          import re, subprocess, sys
+          import pathlib, re, subprocess, sys
+          for ps_path in ("agents/join.ps1", "agents/agent.ps1"):
+              data = pathlib.Path(ps_path).read_bytes()
+              assert all(b <= 127 for b in data), f"non-ASCII byte found in {ps_path}"
           html = open("web/index.html", encoding="utf-8").read()
           m = re.search(r"<script>([\s\S]*?)</script>", html)
           assert m, "missing inline <script> block in web/index.html"
@@ -99,7 +102,7 @@ jobs:
           if p.returncode != 0:
               sys.stderr.write(p.stderr)
               sys.exit(p.returncode)
-          print("Web Console JS syntax OK")
+          print("Web Console JS and PowerShell ASCII checks OK")
           PY
 
       - name: Run full E2E test suite
@@ -276,9 +279,11 @@ jobs:
               "LICENSE",
               "web/index.html",
               "agents/join.sh",
+              "agents/join.ps1",
               "agents/agent.py",
               "agents/agent.mjs",
               "agents/agent.sh",
+              "agents/agent.ps1",
               "configs/antigravity_mcp.json",
               "configs/workbuddy_mcp.json",
               "deploy/install.sh",
