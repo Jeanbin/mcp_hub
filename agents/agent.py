@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 import base64
 import getpass
+import hashlib
 import json
 import locale
 import os
 import platform
+import secrets
 import shutil
 import signal
 import socket
@@ -18,6 +20,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -323,6 +326,85 @@ def _upload_file(task: dict) -> dict:
         return {"ok": False, "error": str(exc)}
 
 
+def _fetch_file(
+    task: dict,
+    hub: str,
+    agent_id: str,
+    agent_token: str,
+    ssl_ctx: ssl.SSLContext | None = None,
+) -> dict:
+    remote_path = str(task.get("remote_path") or "").strip()
+    file_id = str(task.get("file_id") or "").strip()
+    dl_token = str(task.get("download_token") or "").strip()
+    expected_sha256 = str(task.get("sha256") or "").strip().lower()
+    chmod_str = str(task.get("chmod") or "").strip()
+    timeout_s = max(10, min(600, int(task.get("timeout_seconds", 120))))
+
+    if not remote_path:
+        return {"ok": False, "error": "remote_path is required"}
+    if not file_id or not dl_token:
+        return {"ok": False, "error": "file_id and download_token are required"}
+
+    abs_target = os.path.abspath(remote_path)
+    parent = os.path.dirname(abs_target)
+    tmp_path = ""
+    try:
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_name = f".{os.path.basename(abs_target)}.ops-tmp.{os.getpid()}.{secrets.token_hex(4)}"
+        tmp_path = os.path.join(parent, tmp_name) if parent else tmp_name
+
+        qs = urllib.parse.urlencode({"id": agent_id, "file_id": file_id, "token": dl_token})
+        url = f"{hub}/api/agent/file?{qs}"
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Authorization": f"Bearer {agent_token}",
+        }
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        hasher = hashlib.sha256()
+        total_bytes = 0
+        with urllib.request.urlopen(req, timeout=timeout_s, context=ssl_ctx) as resp:
+            if resp.status != 200:
+                return {"ok": False, "error": f"hub download failed with HTTP {resp.status}"}
+            with open(tmp_path, "wb") as fh:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    fh.write(chunk)
+                    total_bytes += len(chunk)
+
+        actual_sha256 = hasher.hexdigest()
+        if expected_sha256 and actual_sha256 != expected_sha256:
+            return {
+                "ok": False,
+                "error": f"sha256 mismatch: expected {expected_sha256}, got {actual_sha256}",
+            }
+
+        if chmod_str and os.name != "nt":
+            os.chmod(tmp_path, int(chmod_str, 8))
+        os.replace(tmp_path, abs_target)
+        tmp_path = ""
+        return {
+            "ok": True,
+            "remote_path": remote_path,
+            "bytes_written": total_bytes,
+            "sha256": actual_sha256,
+        }
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace").strip()
+        return {"ok": False, "error": f"HTTP {exc.code}: {err_body or exc.reason}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def _cleanup_workdir(workdir: str) -> None:
     if not workdir:
         return
@@ -475,6 +557,8 @@ def main(argv: list[str] | None = None) -> int:
                 result = _read_file(task)
             elif action == "upload_file":
                 result = _upload_file(task)
+            elif action == "fetch_file":
+                result = _fetch_file(task, hub, agent_id, agent_token, ssl_ctx)
             else:
                 result = {"ok": False, "error": f"unsupported action: {action}"}
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "child_process";
+import crypto from "crypto";
 import fs from "fs";
 import http from "http";
 import https from "https";
@@ -368,6 +369,128 @@ function uploadFileTask(task) {
   }
 }
 
+function fetchFileTask(task, { hub, agentId, agentToken, insecure = false }) {
+  return new Promise((resolve) => {
+    const remotePath = String(task.remote_path || "").trim();
+    const fileId = String(task.file_id || "").trim();
+    const dlToken = String(task.download_token || "").trim();
+    const expectedSha256 = String(task.sha256 || "").trim().toLowerCase();
+    const chmodStr = String(task.chmod || "").trim();
+    const timeoutMs = Math.max(10, Math.min(600, parseInt(task.timeout_seconds || 120, 10) || 120)) * 1000;
+
+    if (!remotePath) return resolve({ ok: false, error: "remote_path is required" });
+    if (!fileId || !dlToken) return resolve({ ok: false, error: "file_id and download_token are required" });
+
+    const absTarget = path.resolve(remotePath);
+    const parent = path.dirname(absTarget);
+    let tmpPath = "";
+    const cleanupTmp = () => {
+      if (tmpPath) {
+        try { fs.unlinkSync(tmpPath); } catch (_) {}
+        tmpPath = "";
+      }
+    };
+
+    try {
+      fs.mkdirSync(parent, { recursive: true });
+      const rand = crypto.randomBytes(4).toString("hex");
+      tmpPath = path.join(parent, `.${path.basename(absTarget)}.ops-tmp.${process.pid}.${rand}`);
+    } catch (err) {
+      return resolve({ ok: false, error: err.message });
+    }
+
+    const qs = new URLSearchParams({ id: agentId, file_id: fileId, token: dlToken }).toString();
+    const u = new URL(`${hub}/api/agent/file?${qs}`);
+    const mod = u.protocol === "https:" ? https : http;
+    const opts = {
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || (u.protocol === "https:" ? 443 : 80),
+      path: `${u.pathname}${u.search}`,
+      method: "GET",
+      headers: {
+        "User-Agent": USER_AGENT,
+        Authorization: `Bearer ${agentToken}`,
+      },
+      timeout: timeoutMs,
+    };
+    if (u.protocol === "https:" && insecure) {
+      opts.rejectUnauthorized = false;
+    }
+
+    let settled = false;
+    const finish = (resObj) => {
+      if (settled) return;
+      settled = true;
+      if (!resObj.ok) cleanupTmp();
+      resolve(resObj);
+    };
+
+    const req = mod.request(opts, (res) => {
+      if ((res.statusCode || 0) !== 200) {
+        const errChunks = [];
+        res.on("data", (c) => errChunks.push(c));
+        res.on("end", () => {
+          const errText = Buffer.concat(errChunks).toString("utf8").trim();
+          finish({ ok: false, error: `HTTP ${res.statusCode || 0}: ${errText || "download failed"}` });
+        });
+        return;
+      }
+
+      const hasher = crypto.createHash("sha256");
+      let totalBytes = 0;
+      const ws = fs.createWriteStream(tmpPath);
+
+      res.on("data", (chunk) => {
+        hasher.update(chunk);
+        totalBytes += chunk.length;
+      });
+      res.on("error", (err) => {
+        ws.destroy();
+        finish({ ok: false, error: err.message });
+      });
+      ws.on("error", (err) => {
+        res.destroy();
+        finish({ ok: false, error: err.message });
+      });
+      ws.on("finish", () => {
+        try {
+          const actualSha256 = hasher.digest("hex");
+          if (expectedSha256 && actualSha256 !== expectedSha256) {
+            return finish({
+              ok: false,
+              error: `sha256 mismatch: expected ${expectedSha256}, got ${actualSha256}`,
+            });
+          }
+          if (chmodStr && process.platform !== "win32") {
+            fs.chmodSync(tmpPath, parseInt(chmodStr, 8));
+          }
+          fs.renameSync(tmpPath, absTarget);
+          tmpPath = "";
+          finish({
+            ok: true,
+            remote_path: remotePath,
+            bytes_written: totalBytes,
+            sha256: actualSha256,
+          });
+        } catch (err) {
+          finish({ ok: false, error: err.message });
+        }
+      });
+
+      res.pipe(ws);
+    });
+
+    req.on("timeout", () => {
+      req.destroy(new Error("download timeout"));
+    });
+    req.on("error", (err) => {
+      finish({ ok: false, error: err.message });
+    });
+    req.end();
+  });
+}
+
 function cleanupWorkdir(workdir) {
   if (!workdir) return;
   try {
@@ -500,6 +623,13 @@ async function main() {
         result = readFileTask(task);
       } else if (action === "upload_file") {
         result = uploadFileTask(task);
+      } else if (action === "fetch_file") {
+        result = await fetchFileTask(task, {
+          hub,
+          agentId: agent_id,
+          agentToken: agent_token,
+          insecure: args.insecure,
+        });
       } else {
         result = { ok: false, error: `unsupported action: ${action}` };
       }

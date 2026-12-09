@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
@@ -209,6 +210,8 @@ class OpsMcpHubE2ETest(unittest.TestCase):
                 "exec_cmd",
                 "read_file",
                 "upload_file",
+                "upload_local_file",
+                "push_staged_file",
                 "disconnect_target",
                 "list_join_codes",
                 "revoke_join_code",
@@ -463,7 +466,7 @@ class OpsMcpHubE2ETest(unittest.TestCase):
             self.assertEqual(ev2, "event: message")
             msg_json = json.loads(data2[len("data: "):])
             self.assertEqual(msg_json["id"], 11)
-            self.assertEqual(len(msg_json["result"]["tools"]), 10)
+            self.assertEqual(len(msg_json["result"]["tools"]), 12)
 
         # Stdio bridge flow
         bridge_input = (
@@ -1520,9 +1523,9 @@ with socket.create_connection((host, port), timeout=timeout_s) as sock:
         args_rw = hub.parse_args(["--readwrite"])
         self.assertTrue(args_rw.readwrite)
 
-        # MCP tools remain exactly 10 and never expose mode switching to AI
+        # MCP tools remain exactly 12 and never expose mode switching to AI
         tool_names = {t["name"] for t in hub.MCP_TOOLS}
-        self.assertEqual(len(hub.MCP_TOOLS), 10)
+        self.assertEqual(len(hub.MCP_TOOLS), 12)
         self.assertFalse(any("mode" in n or "readonly" in n for n in tool_names))
 
         # 2. validate_readonly_command allow/deny matrix
@@ -3666,6 +3669,230 @@ sys.exit(0)
                 tls_srv.shutdown()
                 tls_srv.server_close()
                 tls_thread.join(timeout=3)
+
+    def _spawn_agent(self, script_rel: str, cmd_prefix: list[str], target_name: str) -> str:
+        code_info = self._tool_call("create_join_command", {"name": target_name, "ttl_minutes": 10})["data"]
+        code = code_info["code"]
+        proc = subprocess.Popen(
+            [*cmd_prefix, str(ROOT_DIR / script_rel), "--hub", self.base_url, "--code", code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.spawned_procs.append(proc)
+        target = self._wait_for_target(target_name, timeout_s=10.0)
+        return target["agent_id"]
+
+    def test_stream_upload_and_fetch_file_python_agent(self) -> None:
+        self._spawn_agent("agents/agent.py", [sys.executable], "py-stream-target")
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-e2e-stream-"))
+        self.temp_dirs.append(tmp_dir)
+
+        # 2MB binary payload with null bytes and CRLF sequences
+        raw_blob = (os.urandom(65536) + b"\x00\r\n\xff" * 256) * 32
+        expected_sha = hashlib.sha256(raw_blob).hexdigest()
+        remote_dest = str(tmp_dir / "nested" / "app.bin")
+
+        # 1) One-shot streaming upload via /api/admin/upload_stream
+        from urllib.parse import urlencode
+        qs = urlencode({"target": "py-stream-target", "remote_path": remote_dest, "filename": "app.bin"})
+        status, _, body = self._http(
+            f"/api/admin/upload_stream?{qs}",
+            method="POST",
+            body=raw_blob,
+            headers={
+                "Authorization": f"Bearer {self.admin_token}",
+                "Content-Type": "application/octet-stream",
+            },
+            timeout=60,
+        )
+        self.assertEqual(status, 200, body.decode("utf-8", errors="replace"))
+        res = json.loads(body.decode("utf-8"))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["bytes_written"], len(raw_blob))
+        self.assertEqual(res["sha256"], expected_sha)
+        self.assertEqual(Path(remote_dest).read_bytes(), raw_blob)
+        # Staged file must be auto-cleaned after transfer
+        self.assertEqual(len(self.state.staged_files), 0)
+
+        # 2) Two-step stage_file + push_staged_file (keep_staged=True then False)
+        blob2 = os.urandom(128 * 1024)
+        sha2 = hashlib.sha256(blob2).hexdigest()
+        st_code, _, st_body = self._http(
+            "/api/admin/stage_file?filename=pkg.tar.gz",
+            method="POST",
+            body=blob2,
+            headers={
+                "Authorization": f"Bearer {self.admin_token}",
+                "Content-Type": "application/octet-stream",
+            },
+            timeout=30,
+        )
+        self.assertEqual(st_code, 200)
+        st_data = json.loads(st_body.decode("utf-8"))
+        self.assertTrue(st_data["ok"])
+        self.assertEqual(st_data["sha256"], sha2)
+        fid = st_data["file_id"]
+
+        dest_a = str(tmp_dir / "copy_a.tar.gz")
+        dest_b = str(tmp_dir / "copy_b.tar.gz")
+        push_a = self._tool_call(
+            "push_staged_file",
+            {"file_id": fid, "target": "py-stream-target", "remote_path": dest_a, "keep_staged": True},
+        )["data"]
+        self.assertTrue(push_a["ok"], push_a)
+        self.assertEqual(Path(dest_a).read_bytes(), blob2)
+        self.assertIn(fid, self.state.staged_files)
+
+        push_b = self._tool_call(
+            "push_staged_file",
+            {"file_id": fid, "target": "py-stream-target", "remote_path": dest_b, "keep_staged": False},
+        )["data"]
+        self.assertTrue(push_b["ok"], push_b)
+        self.assertEqual(Path(dest_b).read_bytes(), blob2)
+        self.assertNotIn(fid, self.state.staged_files)
+
+    def test_stream_upload_and_fetch_file_node_agent(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("node runtime not installed")
+        self._spawn_agent("agents/agent.mjs", ["node"], "node-stream-target")
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-e2e-nodestream-"))
+        self.temp_dirs.append(tmp_dir)
+
+        raw_blob = os.urandom(1024 * 1024)
+        expected_sha = hashlib.sha256(raw_blob).hexdigest()
+        remote_dest = str(tmp_dir / "node_out" / "bundle.bin")
+
+        from urllib.parse import urlencode
+        qs = urlencode({"target": "node-stream-target", "remote_path": remote_dest})
+        status, _, body = self._http(
+            f"/api/admin/upload_stream?{qs}",
+            method="POST",
+            body=raw_blob,
+            headers={
+                "Authorization": f"Bearer {self.admin_token}",
+                "Content-Type": "application/octet-stream",
+            },
+            timeout=60,
+        )
+        self.assertEqual(status, 200, body.decode("utf-8", errors="replace"))
+        res = json.loads(body.decode("utf-8"))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["bytes_written"], len(raw_blob))
+        self.assertEqual(res["sha256"], expected_sha)
+        self.assertEqual(Path(remote_dest).read_bytes(), raw_blob)
+
+    def test_stdio_bridge_upload_local_file_e2e(self) -> None:
+        self._spawn_agent("agents/agent.py", [sys.executable], "bridge-upload-target")
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-e2e-bridge-up-"))
+        self.temp_dirs.append(tmp_dir)
+
+        local_src = tmp_dir / "local_payload.bin"
+        remote_dst = tmp_dir / "remote_payload.bin"
+        blob = os.urandom(512 * 1024) + b"END_MARKER"
+        local_src.write_bytes(blob)
+        expected_sha = hashlib.sha256(blob).hexdigest()
+
+        req_ok = {
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "upload_local_file",
+                "arguments": {
+                    "target": "bridge-upload-target",
+                    "local_path": str(local_src),
+                    "remote_path": str(remote_dst),
+                },
+            },
+        }
+        req_missing = {
+            "jsonrpc": "2.0",
+            "id": 43,
+            "method": "tools/call",
+            "params": {
+                "name": "upload_local_file",
+                "arguments": {
+                    "target": "bridge-upload-target",
+                    "local_path": str(tmp_dir / "does_not_exist.bin"),
+                    "remote_path": str(remote_dst),
+                },
+            },
+        }
+        stdin_text = json.dumps(req_ok) + "\n" + json.dumps(req_missing) + "\n"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT_DIR / "mcp_stdio_bridge.py"),
+                "--url",
+                f"{self.base_url}/mcp",
+                "--token",
+                self.admin_token,
+            ],
+            input=stdin_text,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 2, proc.stdout)
+
+        resp1 = json.loads(lines[0])
+        self.assertEqual(resp1["id"], 42)
+        self.assertFalse(resp1["result"]["isError"], resp1)
+        payload1 = json.loads(resp1["result"]["content"][0]["text"])
+        self.assertTrue(payload1["ok"])
+        self.assertEqual(payload1["sha256"], expected_sha)
+        self.assertEqual(remote_dst.read_bytes(), blob)
+
+        resp2 = json.loads(lines[1])
+        self.assertEqual(resp2["id"], 43)
+        self.assertTrue(resp2["result"]["isError"])
+        payload2 = json.loads(resp2["result"]["content"][0]["text"])
+        self.assertIn("local file not found", payload2["error"])
+
+    def test_stream_upload_readonly_blocked_and_line_protocol(self) -> None:
+        self.state.set_mode(readonly=True)
+        st_code, _, st_body = self._http(
+            "/api/admin/stage_file?filename=test.bin",
+            method="POST",
+            body=b"hello",
+            headers={"Authorization": f"Bearer {self.admin_token}"},
+        )
+        self.assertEqual(st_code, 400)
+        self.assertTrue(json.loads(st_body.decode("utf-8")).get("readonly_blocked"))
+
+        up_code, _, up_body = self._http(
+            "/api/admin/upload_stream?target=any&remote_path=/tmp/x",
+            method="POST",
+            body=b"hello",
+            headers={"Authorization": f"Bearer {self.admin_token}"},
+        )
+        self.assertEqual(up_code, 400)
+        self.assertTrue(json.loads(up_body.decode("utf-8")).get("readonly_blocked"))
+
+        # Verify line protocol formatting for agent.sh fetch_file
+        line_str = hub._format_task_line({
+            "task_id": "t_123",
+            "action": "fetch_file",
+            "file_id": "stg_abc",
+            "download_token": "tok_xyz",
+            "remote_path": "/tmp/a b.bin",
+            "sha256": "deadbeef",
+            "size_bytes": 12345,
+            "chmod": "0644",
+            "timeout_seconds": 180,
+        })
+        self.assertIn("ACTION=fetch_file\n", line_str)
+        self.assertIn("FILE_ID=stg_abc\n", line_str)
+        self.assertIn("DOWNLOAD_TOKEN=tok_xyz\n", line_str)
+        self.assertIn("SHA256=deadbeef\n", line_str)
+        self.assertIn("SIZE_BYTES=12345\n", line_str)
+        self.assertIn("CHMOD=0644\n", line_str)
+        self.assertIn("TIMEOUT=180\n", line_str)
 
 
 if __name__ == "__main__":

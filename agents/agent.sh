@@ -531,6 +531,79 @@ EOF
       fi
       ;;
 
+    fetch_file)
+      FILE_ID=$(kv_get "$POLL_OUT" "FILE_ID")
+      DL_TOKEN=$(kv_get "$POLL_OUT" "DOWNLOAD_TOKEN")
+      RPATH_B64=$(kv_get "$POLL_OUT" "REMOTE_PATH_B64")
+      EXP_SHA=$(kv_get "$POLL_OUT" "SHA256")
+      EXP_SIZE=$(kv_get "$POLL_OUT" "SIZE_BYTES")
+      CHMOD_VAL=$(kv_get "$POLL_OUT" "CHMOD")
+      FETCH_TO=$(kv_get "$POLL_OUT" "TIMEOUT")
+      [ -z "$FETCH_TO" ] && FETCH_TO=120
+      RPATH=$(b64_decode_str "$RPATH_B64")
+      if [ -z "$RPATH" ] || [ -z "$FILE_ID" ] || [ -z "$DL_TOKEN" ]; then
+        OK_FLAG=0
+        EXIT_CODE=1
+        ERR_MSG="remote_path, file_id, and download_token are required"
+      else
+        RDIR=$(dirname "$RPATH")
+        mkdir -p "$RDIR" 2>/dev/null || true
+        TMP_DEST="${RDIR}/.$(basename "$RPATH").ops-tmp.$$"
+        DL_URL="${HUB}/api/agent/file?id=${AGENT_ID}&file_id=${FILE_ID}&token=${DL_TOKEN}"
+        DL_CODE=$(http_req GET "$DL_URL" "$TMP_DEST" "" "$AGENT_TOKEN" "$FETCH_TO")
+        if [ "$DL_CODE" != "200" ]; then
+          rm -f "$TMP_DEST" 2>/dev/null || true
+          OK_FLAG=0
+          EXIT_CODE=1
+          ERR_MSG="download failed with HTTP ${DL_CODE}"
+        else
+          # For raw nc/dev-tcp fallback, re-extract exact binary tail if SIZE_BYTES is known
+          if [ "$HTTP_TOOL" != "curl" ] && [ "$HTTP_TOOL" != "wget" ] && [ -n "$EXP_SIZE" ] && [ -f "${TMP_DIR}/raw_resp.txt" ]; then
+            if [ "$EXP_SIZE" -eq 0 ] 2>/dev/null; then
+              : > "$TMP_DEST"
+            else
+              tail -c "$EXP_SIZE" "${TMP_DIR}/raw_resp.txt" > "$TMP_DEST" 2>/dev/null || true
+            fi
+          fi
+          VERIFY_OK=1
+          if [ -n "$EXP_SHA" ]; then
+            ACT_SHA=""
+            if command -v sha256sum >/dev/null 2>&1; then
+              ACT_SHA=$(sha256sum "$TMP_DEST" 2>/dev/null | awk '{print $1}')
+            elif command -v shasum >/dev/null 2>&1; then
+              ACT_SHA=$(shasum -a 256 "$TMP_DEST" 2>/dev/null | awk '{print $1}')
+            fi
+            if [ -n "$ACT_SHA" ] && [ "$ACT_SHA" != "$EXP_SHA" ]; then
+              VERIFY_OK=0
+              ERR_MSG="sha256 mismatch: expected ${EXP_SHA}, got ${ACT_SHA}"
+            fi
+          fi
+          if [ "$VERIFY_OK" = "1" ] && [ -n "$EXP_SIZE" ]; then
+            ACT_SIZE=$(wc -c < "$TMP_DEST" 2>/dev/null | tr -d ' ')
+            if [ -n "$ACT_SIZE" ] && [ "$ACT_SIZE" != "$EXP_SIZE" ]; then
+              VERIFY_OK=0
+              ERR_MSG="size mismatch: expected ${EXP_SIZE}, got ${ACT_SIZE}"
+            fi
+          fi
+          if [ "$VERIFY_OK" = "1" ]; then
+            [ -n "$CHMOD_VAL" ] && chmod "$CHMOD_VAL" "$TMP_DEST" 2>/dev/null || true
+            if mv -f "$TMP_DEST" "$RPATH" 2>/dev/null; then
+              printf 'fetched %s (%s bytes)' "$RPATH" "${EXP_SIZE:-0}" > "$OUT_FILE"
+            else
+              rm -f "$TMP_DEST" 2>/dev/null || true
+              OK_FLAG=0
+              EXIT_CODE=1
+              ERR_MSG="failed to move temp file to $RPATH"
+            fi
+          else
+            rm -f "$TMP_DEST" 2>/dev/null || true
+            OK_FLAG=0
+            EXIT_CODE=1
+          fi
+        fi
+      fi
+      ;;
+
     *)
       OK_FLAG=0
       EXIT_CODE=1

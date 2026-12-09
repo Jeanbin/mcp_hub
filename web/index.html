@@ -745,14 +745,20 @@
         <!-- upload_file -->
         <div class="card">
           <div class="card-header">
-            <h2 class="card-title">上传文件 / 诊断脚本（upload_file）</h2>
-            <span id="readonlyNotice" class="badge badge-warn hidden">Hub 当前为只读模式，上传已禁用</span>
+            <h2 class="card-title">上传文件 / 诊断脚本</h2>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <div style="display:inline-flex; gap:4px;">
+                <button id="uploadModeFileBtn" type="button" class="btn btn-sm btn-emerald">本地文件（流式）</button>
+                <button id="uploadModeTextBtn" type="button" class="btn btn-sm btn-ghost">文本写入</button>
+              </div>
+              <span id="readonlyNotice" class="badge badge-warn hidden">Hub 当前为只读模式，上传已禁用</span>
+            </div>
           </div>
           <form id="uploadFileForm">
             <div style="display:grid; grid-template-columns: 2fr 140px auto; gap:10px; align-items:end; margin-bottom:10px;">
               <div class="field">
                 <label for="uploadPathInput">远端目标路径</label>
-                <input id="uploadPathInput" type="text" placeholder="例如: /tmp/check.sh" required />
+                <input id="uploadPathInput" type="text" placeholder="例如: /tmp/app.jar 或 /tmp/check.sh" required />
               </div>
               <div class="field">
                 <label for="uploadChmodInput">权限（可选）</label>
@@ -760,9 +766,19 @@
               </div>
               <button id="uploadSubmitBtn" type="submit" class="btn btn-emerald">上传写入</button>
             </div>
-            <div class="field">
+            <div id="uploadBinaryField" class="field">
+              <label for="uploadLocalFileInput">选择本地文件（流式传输 + SHA-256 校验，支持大文件与二进制）</label>
+              <input id="uploadLocalFileInput" type="file" />
+              <div id="uploadProgressWrap" class="hidden" style="margin-top:8px;">
+                <div style="height:8px; border-radius:999px; background:rgba(148,163,184,0.2); overflow:hidden;">
+                  <div id="uploadProgressBar" style="height:100%; width:0%; background:#10b981; transition:width 0.15s ease;"></div>
+                </div>
+                <div id="uploadProgressText" class="subtext" style="margin-top:4px;"></div>
+              </div>
+            </div>
+            <div id="uploadTextField" class="field hidden">
               <label for="uploadContentInput">文件内容（UTF-8 文本）</label>
-              <textarea id="uploadContentInput" placeholder="#!/bin/sh&#10;echo hello" required></textarea>
+              <textarea id="uploadContentInput" placeholder="#!/bin/sh&#10;echo hello"></textarea>
             </div>
           </form>
           <div id="uploadResult" class="subtext" style="margin-top:10px;"></div>
@@ -1979,21 +1995,114 @@
 
     $("copyReadOutBtn").addEventListener("click", () => copyText($("readOutput").textContent, "文件内容"));
 
+    let uploadMode = "file";
+    function setUploadMode(mode) {
+      uploadMode = mode === "text" ? "text" : "file";
+      if (uploadMode === "file") {
+        $("uploadBinaryField").classList.remove("hidden");
+        $("uploadTextField").classList.add("hidden");
+        $("uploadModeFileBtn").className = "btn btn-sm btn-emerald";
+        $("uploadModeTextBtn").className = "btn btn-sm btn-ghost";
+      } else {
+        $("uploadBinaryField").classList.add("hidden");
+        $("uploadTextField").classList.remove("hidden");
+        $("uploadModeFileBtn").className = "btn btn-sm btn-ghost";
+        $("uploadModeTextBtn").className = "btn btn-sm btn-emerald";
+      }
+    }
+    $("uploadModeFileBtn").addEventListener("click", () => setUploadMode("file"));
+    $("uploadModeTextBtn").addEventListener("click", () => setUploadMode("text"));
+
+    $("uploadLocalFileInput").addEventListener("change", () => {
+      const f = $("uploadLocalFileInput").files && $("uploadLocalFileInput").files[0];
+      if (f && !$("uploadPathInput").value.trim()) {
+        $("uploadPathInput").value = `/tmp/${f.name}`;
+      }
+    });
+
+    function streamUploadFile(file, { target, remotePath, chmod }) {
+      return new Promise((resolve, reject) => {
+        const qs = new URLSearchParams({
+          target,
+          remote_path: remotePath,
+          chmod,
+          filename: file.name || ""
+        });
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", `/api/admin/upload_stream?${qs.toString()}`);
+        if (state.token) {
+          xhr.setRequestHeader("Authorization", `Bearer ${state.token}`);
+        }
+        xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        xhr.upload.onprogress = (ev) => {
+          $("uploadProgressWrap").classList.remove("hidden");
+          if (ev.lengthComputable && ev.total > 0) {
+            const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+            $("uploadProgressBar").style.width = `${pct}%`;
+            $("uploadProgressText").textContent = pct < 100
+              ? `正在上传到 Hub：${pct}% (${ev.loaded} / ${ev.total} bytes)`
+              : "已上传到 Hub，正在等待远端目标流式拉取并校验 SHA-256...";
+          } else {
+            $("uploadProgressText").textContent = `已发送 ${ev.loaded} bytes...`;
+          }
+        };
+        xhr.onload = () => {
+          let data = {};
+          try { data = JSON.parse(xhr.responseText || "{}"); } catch (_) { data = { error: xhr.responseText }; }
+          if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+            resolve(data);
+          } else {
+            reject(new Error(data.error || `HTTP ${xhr.status}`));
+          }
+        };
+        xhr.onerror = () => reject(new Error("网络错误，流式上传失败"));
+        xhr.ontimeout = () => reject(new Error("上传超时"));
+        xhr.send(file);
+      });
+    }
+
     $("uploadFileForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const target = $("opsTargetSelect").value;
       if (!target) return toast("请先选择一个在线目标", "err");
+      const remotePath = $("uploadPathInput").value.trim();
+      const chmod = $("uploadChmodInput").value.trim();
+      if (!remotePath) return toast("请输入远端目标路径", "err");
+
+      if (uploadMode === "file") {
+        const file = $("uploadLocalFileInput").files && $("uploadLocalFileInput").files[0];
+        if (!file) return toast("请先选择要上传的本地文件", "err");
+        $("uploadSubmitBtn").disabled = true;
+        $("uploadProgressWrap").classList.remove("hidden");
+        $("uploadProgressBar").style.width = "0%";
+        $("uploadProgressText").textContent = "准备流式上传...";
+        try {
+          const res = await streamUploadFile(file, { target, remotePath, chmod });
+          $("uploadProgressBar").style.width = "100%";
+          $("uploadProgressText").textContent = "传输并校验完成";
+          const shaShort = res.sha256 ? `, sha256: ${String(res.sha256).slice(0, 12)}...` : "";
+          $("uploadResult").textContent = `流式上传成功：${res.remote_path || remotePath} (${res.bytes_written ?? file.size} bytes${shaShort})`;
+          toast("文件流式上传成功");
+        } catch (err) {
+          $("uploadResult").textContent = `流式上传失败：${err.message}`;
+          toast(err.message, "err");
+        } finally {
+          $("uploadSubmitBtn").disabled = Boolean(state.overview && state.overview.readonly);
+        }
+        return;
+      }
+
       try {
         const res = await apiFetch("/api/admin/upload_file", {
           method: "POST",
           body: JSON.stringify({
             target,
-            remote_path: $("uploadPathInput").value.trim(),
-            chmod: $("uploadChmodInput").value.trim(),
+            remote_path: remotePath,
+            chmod,
             content: $("uploadContentInput").value
           })
         });
-        $("uploadResult").textContent = `上传成功：${res.remote_path || $("uploadPathInput").value} (${res.bytes_written ?? "-"} bytes)`;
+        $("uploadResult").textContent = `上传成功：${res.remote_path || remotePath} (${res.bytes_written ?? "-"} bytes)`;
         toast("文件上传成功");
       } catch (err) {
         $("uploadResult").textContent = `上传失败：${err.message}`;
