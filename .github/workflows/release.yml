@@ -356,6 +356,118 @@ jobs:
               print(" ", line)
           PY
 
+      - name: Generate Release Notes from Git commits
+        if: steps.guard.outputs.should_release == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - "$TAG" "$REPO" <<'PY'
+          import pathlib, re, subprocess, sys
+
+          tag, repo = sys.argv[1], sys.argv[2]
+
+          prev_proc = subprocess.run(
+              ["git", "describe", "--tags", "--match", "v*", "--abbrev=0", f"{tag}^"],
+              capture_output=True,
+              text=True,
+          )
+          prev_tag = prev_proc.stdout.strip() if prev_proc.returncode == 0 else ""
+          rev_range = f"{prev_tag}..{tag}" if prev_tag else tag
+
+          raw = subprocess.check_output(
+              ["git", "log", "--no-merges", "--format=%H%x1f%h%x1f%an%x1f%s%x1f%b%x1e", rev_range],
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+          )
+
+          buckets = [
+              ("feat", "### Features", []),
+              ("fix", "### Bug Fixes", []),
+              ("improve", "### Improvements", []),
+              ("docs", "### Documentation", []),
+              ("other", "### Maintenance & Other", []),
+          ]
+          bucket_map = {key: items for key, _, items in buckets}
+          cc_re = re.compile(r"^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$")
+          trailer_re = re.compile(r"^(?:Co-authored-by|Signed-off-by|Reviewed-by|Acked-by):", re.IGNORECASE)
+
+          for rec in raw.split("\x1e"):
+              rec = rec.strip("\n\r ")
+              if not rec:
+                  continue
+              parts = rec.split("\x1f", 4)
+              if len(parts) < 4:
+                  continue
+              full_sha, short_sha, author, subject = parts[0], parts[1], parts[2], parts[3].strip()
+              body = parts[4].strip() if len(parts) > 4 else ""
+
+              if (
+                  author == "github-actions[bot]"
+                  or subject.startswith("chore(release):")
+                  or subject.startswith("chore: bump version")
+              ):
+                  continue
+
+              m = cc_re.match(subject)
+              if m:
+                  ctype = m.group(1).lower()
+                  scope = (m.group(2) or "").strip()
+                  desc = m.group(4).strip()
+                  if ctype == "feat":
+                      bkey = "feat"
+                  elif ctype == "fix":
+                      bkey = "fix"
+                  elif ctype in ("perf", "refactor", "style"):
+                      bkey = "improve"
+                  elif ctype == "docs":
+                      bkey = "docs"
+                  else:
+                      bkey = "other"
+                  text = f"**{scope}**: {desc}" if scope else desc
+              else:
+                  bkey = "other"
+                  text = subject
+
+              entry_lines = [f"- {text} ([`{short_sha}`](https://github.com/{repo}/commit/{full_sha}))"]
+              if body:
+                  for bline in body.splitlines():
+                      bline_s = bline.strip()
+                      if not bline_s or trailer_re.match(bline_s):
+                          continue
+                      if bline_s.startswith(("- ", "* ")):
+                          entry_lines.append(f"  {bline_s}")
+                      else:
+                          entry_lines.append(f"  - {bline_s}")
+              bucket_map[bkey].append("\n".join(entry_lines))
+
+          out_lines = [f"## What's Changed in {tag}", ""]
+          has_entries = False
+          for _, title, items in buckets:
+              if not items:
+                  continue
+              has_entries = True
+              out_lines.append(title)
+              out_lines.extend(items)
+              out_lines.append("")
+
+          if not has_entries:
+              out_lines.append("- Maintenance release with no user-facing commit entries.")
+              out_lines.append("")
+
+          if prev_tag:
+              out_lines.append(f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{tag}")
+
+          notes_path = pathlib.Path("dist/RELEASE_NOTES.md")
+          notes_path.parent.mkdir(parents=True, exist_ok=True)
+          notes_text = "\n".join(out_lines).rstrip() + "\n"
+          notes_path.write_text(notes_text, encoding="utf-8", newline="\n")
+          print(notes_text)
+          PY
+
       - name: Create or update GitHub Release
         if: steps.guard.outputs.should_release == 'true'
         shell: bash
@@ -380,7 +492,7 @@ jobs:
               "$TAG"
               "${ASSETS[@]}"
               --title "Ops MCP Hub ${TAG}"
-              --generate-notes
+              --notes-file "dist/RELEASE_NOTES.md"
             )
             if [ "$PRERELEASE" = "true" ]; then
               CREATE_ARGS+=(--prerelease)

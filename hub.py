@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 from collections import deque
 import hashlib
@@ -81,6 +82,7 @@ EXECUTABLE_FILES = {
     "deploy/setup_cf_tunnel.sh",
     "deploy/update_server.sh",
 }
+UPDATE_MANAGED_DIRS = ("agents", "web", "deploy")
 
 BASE_DIR = Path(__file__).resolve().parent
 AGENTS_DIR = BASE_DIR / "agents"
@@ -2204,6 +2206,106 @@ def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> Path:
     raise ValueError("extracted archive does not contain hub.py")
 
 
+def _normalize_safe_update_relpath(raw_rel: Any) -> str | None:
+    """Validate and normalize a relative update path inside an extracted release archive."""
+    if not isinstance(raw_rel, str):
+        return None
+    rel = raw_rel.strip().replace("\\", "/")
+    if not rel or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel):
+        return None
+    parts = [p for p in rel.split("/") if p]
+    if not parts:
+        return None
+    for part in parts:
+        if part in (".", "..") or part.startswith(".") or part == "__pycache__":
+            return None
+    if parts[-1].endswith((".pyc", ".pyo")):
+        return None
+    return "/".join(parts)
+
+
+def _extract_release_manifest(hub_py_path: Path) -> tuple[list[str], set[str]]:
+    """Safely parse UPDATE_FILES / EXECUTABLE_FILES literals from an extracted hub.py via AST."""
+    files: list[str] = []
+    execs: set[str] = set()
+    try:
+        tree = ast.parse(hub_py_path.read_text(encoding="utf-8"), filename=str(hub_py_path))
+    except Exception:
+        return files, execs
+    for node in tree.body:
+        target_name = ""
+        value_node = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            value_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            value_node = node.value
+        if target_name not in ("UPDATE_FILES", "EXECUTABLE_FILES") or value_node is None:
+            continue
+        try:
+            literal = ast.literal_eval(value_node)
+        except Exception:
+            continue
+        if isinstance(literal, (list, tuple, set, frozenset)):
+            for item in literal:
+                norm = _normalize_safe_update_relpath(item)
+                if not norm:
+                    continue
+                if target_name == "UPDATE_FILES":
+                    if norm not in files:
+                        files.append(norm)
+                else:
+                    execs.add(norm)
+    return files, execs
+
+
+def _discover_release_update_files(pkg_root: Path) -> tuple[list[str], set[str]]:
+    """Build the effective update file list from local defaults, target release manifest, and managed dirs."""
+    pkg_resolved = pkg_root.resolve()
+    release_files, release_execs = _extract_release_manifest(pkg_root / "hub.py")
+
+    ordered_files: list[str] = []
+    seen: set[str] = set()
+
+    def _add_candidate(rel: str) -> None:
+        norm = _normalize_safe_update_relpath(rel)
+        if not norm or norm in seen:
+            return
+        raw_path = pkg_root / norm
+        if raw_path.is_symlink():
+            return
+        candidate = raw_path.resolve()
+        try:
+            candidate.relative_to(pkg_resolved)
+        except ValueError:
+            return
+        if candidate.is_file():
+            seen.add(norm)
+            ordered_files.append(norm)
+
+    for rel in UPDATE_FILES:
+        _add_candidate(rel)
+    for rel in release_files:
+        _add_candidate(rel)
+    for managed in UPDATE_MANAGED_DIRS:
+        managed_dir = pkg_root / managed
+        if not managed_dir.is_dir() or managed_dir.is_symlink():
+            continue
+        for child in sorted(managed_dir.rglob("*")):
+            if child.is_symlink() or not child.is_file():
+                continue
+            rel = child.relative_to(pkg_root).as_posix()
+            _add_candidate(rel)
+
+    exec_files = set(EXECUTABLE_FILES) | release_execs
+    for rel in ordered_files:
+        if rel.endswith(".sh") and (rel.startswith("agents/") or rel.startswith("deploy/")):
+            exec_files.add(rel)
+
+    return ordered_files, exec_files
+
+
 def apply_release_update(
     repo: str,
     tag: str = "",
@@ -2278,11 +2380,13 @@ def apply_release_update(
             shutil.rmtree(backup_dir, ignore_errors=True)
         backup_dir.mkdir(parents=True, exist_ok=True)
 
+        files_to_update, exec_files = _discover_release_update_files(pkg_root)
+
         backed_up: list[str] = []
         created_new: list[str] = []
         updated_files: list[str] = []
 
-        for rel in UPDATE_FILES:
+        for rel in files_to_update:
             src = pkg_root / rel
             if not src.is_file():
                 continue
@@ -2296,7 +2400,7 @@ def apply_release_update(
                 created_new.append(rel)
 
         try:
-            for rel in UPDATE_FILES:
+            for rel in files_to_update:
                 src = pkg_root / rel
                 if not src.is_file():
                     continue
@@ -2307,7 +2411,7 @@ def apply_release_update(
                     dst.write_bytes(raw_text.encode("utf-8"))
                 else:
                     shutil.copy2(src, dst)
-                if os.name != "nt" and rel in EXECUTABLE_FILES:
+                if os.name != "nt" and rel in exec_files:
                     os.chmod(dst, 0o755)
                 updated_files.append(rel)
         except Exception:

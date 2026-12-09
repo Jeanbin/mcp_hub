@@ -54,9 +54,32 @@ fi
 if [ -f "$SCRIPT_DIR/web/index.html" ]; then
   cp "$SCRIPT_DIR/web/index.html" "$INSTALL_DIR/web/index.html"
 fi
-for f in join.sh agent.py agent.mjs agent.sh; do
-  cp "$SCRIPT_DIR/agents/$f" "$INSTALL_DIR/agents/$f"
-  chmod +x "$INSTALL_DIR/agents/$f"
+if [ ! -f "$SCRIPT_DIR/agents/join.sh" ]; then
+  echo "[deploy] Error: $SCRIPT_DIR/agents/join.sh not found." >&2
+  exit 1
+fi
+for src in "$SCRIPT_DIR/agents/"*; do
+  [ -f "$src" ] || continue
+  f="$(basename "$src")"
+  case "$f" in
+    *.pyc|*.pyo|.*) continue ;;
+  esac
+  cp "$src" "$INSTALL_DIR/agents/$f"
+  case "$f" in
+    *.sh)
+      python3 - "$INSTALL_DIR/agents/$f" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+b = p.read_bytes()
+if b"\r" in b:
+    p.write_bytes(b.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+PY
+      chmod +x "$INSTALL_DIR/agents/$f"
+      ;;
+    *.py|*.mjs)
+      chmod +x "$INSTALL_DIR/agents/$f"
+      ;;
+  esac
 done
 for f in install.sh deploy_server.sh setup_tls.sh setup_cf_tunnel.sh update_server.sh Caddyfile.example nginx.conf.example Dockerfile docker-compose.cf-tunnel.yml; do
   if [ -f "$SCRIPT_DIR/deploy/$f" ]; then

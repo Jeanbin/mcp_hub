@@ -698,17 +698,34 @@ class OpsMcpHubE2ETest(unittest.TestCase):
         tar_buf = io.BytesIO()
         updated_hub_py = (
             'SERVER_VERSION = "9.9.9"\n'
+            'UPDATE_FILES = ["hub.py", "extra_module.py", "../escape.txt", ".env"]\n'
+            'EXECUTABLE_FILES = {"hub.py", "deploy/new_helper.sh"}\n'
             "def ping():\n"
             '    return "ok"\n'
         ).encode("utf-8")
         updated_html = b"<html><body>Ops MCP Hub v9.9.9</body></html>"
-        updated_join = b"#!/bin/sh\necho join v9.9.9\n"
+        updated_join = b"#!/bin/sh\r\necho join v9.9.9\r\n"
+        updated_join_ps1 = b"Write-Host 'join.ps1 v9.9.9'\n"
+        updated_agent_ps1 = b"Write-Host 'agent.ps1 v9.9.9'\n"
+        updated_future_agent = b"Write-Host 'future agent v9.9.9'\n"
+        updated_extra_mod = b"EXTRA = 'v9.9.9'\n"
+        updated_web_extra = b"console.log('v9.9.9');\n"
+        updated_deploy_helper = b"#!/usr/bin/env bash\r\necho helper\r\n"
 
         with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
             for rel_path, content in [
                 ("ops-mcp-hub-v9.9.9/hub.py", updated_hub_py),
+                ("ops-mcp-hub-v9.9.9/extra_module.py", updated_extra_mod),
+                ("ops-mcp-hub-v9.9.9/.env", b"SECRET=should_not_copy\n"),
                 ("ops-mcp-hub-v9.9.9/web/index.html", updated_html),
+                ("ops-mcp-hub-v9.9.9/web/extra.js", updated_web_extra),
                 ("ops-mcp-hub-v9.9.9/agents/join.sh", updated_join),
+                ("ops-mcp-hub-v9.9.9/agents/join.ps1", updated_join_ps1),
+                ("ops-mcp-hub-v9.9.9/agents/agent.ps1", updated_agent_ps1),
+                ("ops-mcp-hub-v9.9.9/agents/future_agent.ps1", updated_future_agent),
+                ("ops-mcp-hub-v9.9.9/agents/.hidden", b"ignore\n"),
+                ("ops-mcp-hub-v9.9.9/agents/__pycache__/agent.cpython-312.pyc", b"pyc"),
+                ("ops-mcp-hub-v9.9.9/deploy/new_helper.sh", updated_deploy_helper),
             ]:
                 ti = tarfile.TarInfo(name=rel_path)
                 ti.size = len(content)
@@ -812,6 +829,17 @@ class OpsMcpHubE2ETest(unittest.TestCase):
             self.assertIn("9.9.9", (install_dir / "hub.py").read_text(encoding="utf-8"))
             self.assertTrue((install_dir / ".update_backup" / "hub.py").is_file())
             self.assertNotIn(b"\r\n", (install_dir / "agents" / "join.sh").read_bytes())
+            # Newly added files from release manifest and managed dirs must be discovered & installed
+            self.assertEqual((install_dir / "extra_module.py").read_text(encoding="utf-8"), "EXTRA = 'v9.9.9'\n")
+            self.assertIn("join.ps1 v9.9.9", (install_dir / "agents" / "join.ps1").read_text(encoding="utf-8"))
+            self.assertIn("agent.ps1 v9.9.9", (install_dir / "agents" / "agent.ps1").read_text(encoding="utf-8"))
+            self.assertIn("future agent v9.9.9", (install_dir / "agents" / "future_agent.ps1").read_text(encoding="utf-8"))
+            self.assertIn("console.log('v9.9.9')", (install_dir / "web" / "extra.js").read_text(encoding="utf-8"))
+            self.assertNotIn(b"\r\n", (install_dir / "deploy" / "new_helper.sh").read_bytes())
+            # Dotfiles and __pycache__ artifacts must never be copied into install_dir
+            self.assertFalse((install_dir / ".env").exists())
+            self.assertFalse((install_dir / "agents" / ".hidden").exists())
+            self.assertFalse((install_dir / "agents" / "__pycache__").exists())
 
             # Path traversal archive must be rejected
             bad_tar = Path(tempfile.mkdtemp(prefix="mcp_bad_tar_"))
@@ -2815,6 +2843,14 @@ sys.exit(0)
         self.assertIn(f"MCP_HUB_CF_TUNNEL_TOKEN={tok1}\n", t1)
         self.assertIn("MCP_HUB_CF_TUNNEL_PROTOCOL=http2\n", t1)
         self.assertTrue((inst1 / "deploy" / "install.sh").is_file())
+        for agent_name in ("join.sh", "join.ps1", "agent.py", "agent.mjs", "agent.sh", "agent.ps1"):
+            self.assertTrue(
+                (inst1 / "agents" / agent_name).is_file(),
+                f"deploy_server.sh must copy agents/{agent_name}",
+            )
+        self.assertNotIn(b"\r\n", (inst1 / "agents" / "join.sh").read_bytes())
+        self.assertNotIn(b"\r\n", (inst1 / "agents" / "agent.sh").read_bytes())
+        self.assertFalse((inst1 / "agents" / "__pycache__").exists())
 
         # Option 2: Interactive Browser OAuth auto-login (only pick 2 + enter domain)
         inst2, env2, cfg2 = tmp_root / "inst2", tmp_root / "env2.env", tmp_root / "cf_cfg2"
