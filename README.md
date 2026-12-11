@@ -234,7 +234,8 @@ docker compose -f deploy/docker-compose.cf-tunnel.yml --profile quick up -d ops-
    - **Windows 执行与只读保护**：Windows 目标通过 PowerShell 执行 `exec_cmd`（自动 UTF-8 / 中文编码适配、无黑框弹窗、超时清理进程树），只读模式下 Hub 自动根据目标 OS 启用 Windows PowerShell 只读诊断白名单（放行 `Get-Process`、`Get-Service`、`Get-Volume`、`ipconfig /all`、`systeminfo`、`sc.exe query` 等，拦截写操作与高危命令）。
 
 3. 直接让 Antigravity / WorkBuddy 开始排障或部署：
-   - `list_targets`：查看当前在线目标
+   - `list_targets`：查看当前在线目标（所有操作工具的 `target` 参数支持逻辑名、`agent_id` 或唯一来源 IP）
+   - `rename_target`：在线修改目标逻辑名称（无需断开重连，只读模式允许，自动记住主机名别名并在重连/重启后沿用；Web 控制台目标行也提供一键「改名」按钮）
    - `exec_cmd`：执行排查命令（Linux 使用 `/bin/sh`，Windows 使用 PowerShell；默认 32KB 输出截断、30s 超时）
    - `read_file`：按 `tail_lines` / 行号 / `grep` 查看日志
    - `upload_file`：上传小体积文本/配置/诊断脚本

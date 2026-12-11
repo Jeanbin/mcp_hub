@@ -2548,6 +2548,7 @@ class HubState:
         self.codes_file: Path | None = Path(codes_file).resolve() if codes_file else None
         self.started_at = time.time()
         self.join_codes: dict[str, dict[str, Any]] = {}
+        self.host_aliases: dict[str, str] = {}
         self.agents: dict[str, AgentRecord] = {}
         self.mcp_sessions: dict[str, dict[str, Any]] = {}
         self.sse_sessions: dict[str, queue.Queue[tuple[str, str]]] = {}
@@ -2675,10 +2676,17 @@ class HubState:
             sys.stderr.write(f"[{SERVER_NAME}] Warning: failed to load persisted codes from {self.codes_file}: {exc}\n")
             return
         items = raw.get("codes") if isinstance(raw, dict) else raw
-        if not isinstance(items, list):
-            return
+        raw_aliases = raw.get("host_aliases") if isinstance(raw, dict) else None
         now = time.time()
         with self.lock:
+            if isinstance(raw_aliases, dict):
+                for host_key, alias_val in raw_aliases.items():
+                    hk = str(host_key or "").strip()
+                    av = SAFE_NAME_RE.sub("-", str(alias_val or "").strip()).strip("-.")[:64]
+                    if hk and av:
+                        self.host_aliases[hk] = av
+            if not isinstance(items, list):
+                return
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -2725,7 +2733,11 @@ class HubState:
             for meta in self.join_codes.values()
             if self._is_persisted_code(meta)
         ]
-        payload = json.dumps({"version": 1, "codes": persisted}, ensure_ascii=False, indent=2).encode("utf-8")
+        payload = json.dumps(
+            {"version": 1, "codes": persisted, "host_aliases": self.host_aliases},
+            ensure_ascii=False,
+            indent=2,
+        ).encode("utf-8")
         try:
             self.codes_file.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = self.codes_file.with_name(f".{self.codes_file.name}.tmp.{os.getpid()}.{threading.get_ident()}")
@@ -2885,7 +2897,9 @@ class HubState:
             else:
                 return None, "invalid or expired join code"
 
-            base_name = normalize_target_name(hostname, explicit_name or code_name_override)
+            raw_host = (hostname or "").strip()
+            remembered_alias = self.host_aliases.get(raw_host, "") if raw_host else ""
+            base_name = normalize_target_name(hostname, explicit_name or code_name_override or remembered_alias)
             assigned_name = self._assign_target_name_locked(base_name)
             agent_id = f"agt_{secrets.token_hex(6)}"
             agent_token = secrets.token_hex(24)
@@ -2949,34 +2963,135 @@ class HubState:
                 return None
             return ag
 
-    def resolve_target(self, target: str) -> tuple[AgentRecord | None, str | None]:
+    @staticmethod
+    def _normalize_ip_key(ip: str) -> str:
+        val = (ip or "").strip()
+        if val.lower().startswith("::ffff:"):
+            val = val[7:]
+        return val
+
+    def _resolve_target_locked(self, target: str) -> tuple[AgentRecord | None, str | None]:
         key = (target or "").strip()
         if not key:
             return None, "target is required"
-        with self.lock:
-            if key in self.agents:
-                ag = self.agents[key]
-                if not ag.is_online(self.offline_after):
-                    return None, f"target '{ag.name}' ({ag.agent_id}) is offline"
-                return ag, None
+        if key in self.agents:
+            ag = self.agents[key]
+            if not ag.is_online(self.offline_after):
+                return None, f"target '{ag.name}' ({ag.agent_id}) is offline"
+            return ag, None
 
-            online_matches = [
+        online_matches = [
+            ag for ag in self.agents.values()
+            if ag.name == key and ag.is_online(self.offline_after)
+        ]
+        if online_matches:
+            online_matches.sort(key=lambda a: a.registered_at, reverse=True)
+            return online_matches[0], None
+
+        # Unique remote IP match among online targets
+        norm_ip = self._normalize_ip_key(key)
+        if norm_ip:
+            ip_online = [
                 ag for ag in self.agents.values()
-                if ag.name == key and ag.is_online(self.offline_after)
+                if ag.is_online(self.offline_after) and self._normalize_ip_key(ag.remote_ip) == norm_ip
             ]
-            if online_matches:
-                online_matches.sort(key=lambda a: a.registered_at, reverse=True)
-                return online_matches[0], None
+            if len(ip_online) == 1:
+                return ip_online[0], None
+            if len(ip_online) > 1:
+                ip_online.sort(key=lambda a: a.name)
+                candidates = ", ".join(f"{a.name} ({a.agent_id})" for a in ip_online)
+                return None, f"multiple online targets share IP '{key}': {candidates}. Specify target name or agent_id."
 
-            any_matches = [ag for ag in self.agents.values() if ag.name == key]
-            if any_matches:
-                return None, f"target '{key}' is offline"
+        any_matches = [ag for ag in self.agents.values() if ag.name == key]
+        if any_matches:
+            return None, f"target '{key}' is offline"
 
-            online_names = sorted(
-                ag.name for ag in self.agents.values() if ag.is_online(self.offline_after)
-            )
-            hint = f" Online targets: {', '.join(online_names)}" if online_names else " No targets are currently online."
-            return None, f"target '{key}' not found.{hint}"
+        if norm_ip:
+            ip_offline = [
+                ag for ag in self.agents.values()
+                if self._normalize_ip_key(ag.remote_ip) == norm_ip
+            ]
+            if ip_offline:
+                names = ", ".join(sorted({a.name for a in ip_offline}))
+                return None, f"target with IP '{key}' ({names}) is offline"
+
+        online_names = sorted(
+            ag.name for ag in self.agents.values() if ag.is_online(self.offline_after)
+        )
+        hint = f" Online targets: {', '.join(online_names)}" if online_names else " No targets are currently online."
+        return None, f"target '{key}' not found.{hint}"
+
+    def resolve_target(self, target: str) -> tuple[AgentRecord | None, str | None]:
+        with self.lock:
+            return self._resolve_target_locked(target)
+
+    def rename_target(
+        self,
+        target: str,
+        new_name: str,
+        remember: bool = True,
+    ) -> dict[str, Any]:
+        cleaned = SAFE_NAME_RE.sub("-", (new_name or "").strip()).strip("-.")[:64]
+        if not cleaned:
+            return {
+                "ok": False,
+                "error": "new_name is required and must contain valid characters (letters, digits, _, ., -)",
+            }
+
+        with self.lock:
+            ag, err = self._resolve_target_locked(target)
+            if err or ag is None:
+                return {"ok": False, "error": err or "target not found"}
+
+            for other in self.agents.values():
+                if (
+                    other.agent_id != ag.agent_id
+                    and other.name == cleaned
+                    and other.is_online(self.offline_after)
+                ):
+                    return {
+                        "ok": False,
+                        "error": f"target name '{cleaned}' is already in use by online target {other.agent_id}",
+                    }
+
+            # Clean up any stale offline records that previously held the new name
+            offline_conflicts = [
+                aid
+                for aid, other in self.agents.items()
+                if aid != ag.agent_id
+                and other.name == cleaned
+                and not other.is_online(self.offline_after)
+            ]
+            for aid in offline_conflicts:
+                del self.agents[aid]
+
+            old_name = ag.name
+            ag.name = cleaned
+
+            alias_remembered = False
+            raw_host = (ag.hostname or "").strip()
+            generic_hosts = {"", "unknown", "localhost", "localhost.localdomain"}
+            if (
+                remember
+                and raw_host.lower() not in generic_hosts
+                and not K8S_DEPLOY_RE.match(raw_host)
+            ):
+                self.host_aliases[raw_host] = cleaned
+                while len(self.host_aliases) > 500:
+                    oldest_key = next(iter(self.host_aliases))
+                    del self.host_aliases[oldest_key]
+                self._save_persisted_codes_locked()
+                alias_remembered = True
+
+            return {
+                "ok": True,
+                "agent_id": ag.agent_id,
+                "old_name": old_name,
+                "name": ag.name,
+                "hostname": ag.hostname,
+                "remote_ip": ag.remote_ip,
+                "alias_remembered": alias_remembered,
+            }
 
     def list_targets(self, include_offline: bool = False) -> list[dict[str, Any]]:
         with self.lock:
@@ -3916,6 +4031,24 @@ MCP_TOOLS = [
         },
     },
     {
+        "name": "rename_target",
+        "description": "Rename an online target to a short, memorable logical name without disconnecting its agent (allowed in readonly mode; remembers hostname -> alias across reconnects by default).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Current target name, agent_id, or unique remote IP."},
+                "new_name": {"type": "string", "description": "New short logical name (letters, digits, _, ., -)."},
+                "remember": {
+                    "type": "boolean",
+                    "description": "Remember hostname -> new_name alias for future reconnects and Hub restarts (default true).",
+                    "default": True,
+                },
+            },
+            "required": ["target", "new_name"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "disconnect_target",
         "description": "Gracefully stop the remote agent on a target and clean up its temporary ops-agent-* directory.",
         "inputSchema": {
@@ -4203,6 +4336,13 @@ def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str
         )
         return _tool_result(res, is_error=not bool(res.get("ok", False)))
 
+    if name == "rename_target":
+        target = str(args.get("target") or "")
+        new_name = str(args.get("new_name") or "")
+        remember = _parse_bool_value(args.get("remember", True))
+        res = state.rename_target(target, new_name, remember=remember)
+        return _tool_result(res, is_error=not bool(res.get("ok", False)))
+
     if name == "disconnect_target":
         target = str(args.get("target") or "")
         res = state.disconnect_target(target)
@@ -4290,7 +4430,8 @@ def handle_jsonrpc(
                     "Ops MCP Hub manages remote TKE containers, Linux servers, and Windows machines via outbound agents. "
                     "Use create_join_command to generate one-line Linux (wget/curl) and Windows (PowerShell) join commands, "
                     "list_join_codes/renew_join_code/revoke_join_code to inspect, extend (+30m), or revoke join codes, "
-                    "list_targets to inspect online targets (check the 'os' field to know whether a target runs Linux /bin/sh or Windows PowerShell), "
+                    "list_targets to inspect online targets (check the 'os' field to know whether a target runs Linux /bin/sh or Windows PowerShell; target accepts logical name, agent_id, or unique remote IP), "
+                    "rename_target to assign short memorable names to online hosts (remembered across reconnects), "
                     "exec_cmd/read_file/upload_file/upload_local_file/download_remote_file to troubleshoot or deploy, check_hub_update to check GitHub Releases, "
                     "and disconnect_target when finished."
                     + (
@@ -4708,6 +4849,10 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             self._handle_admin_disconnect_target()
             return
 
+        if path == "/api/admin/targets/rename":
+            self._handle_admin_rename_target()
+            return
+
         if path == "/api/admin/targets/purge":
             if not self._is_admin_authorized():
                 self._send_json(401, {"error": "unauthorized"})
@@ -4900,6 +5045,18 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         if data is None:
             return
         res = self.state.disconnect_target(str(data.get("target") or ""))
+        self._send_json(200 if res.get("ok") else 400, res)
+
+    def _handle_admin_rename_target(self) -> None:
+        data = self._read_admin_json()
+        if data is None:
+            return
+        remember = _parse_bool_value(data.get("remember", True))
+        res = self.state.rename_target(
+            str(data.get("target") or ""),
+            str(data.get("new_name") or ""),
+            remember=remember,
+        )
         self._send_json(200 if res.get("ok") else 400, res)
 
     def _handle_admin_reconnect_tunnel(self) -> None:

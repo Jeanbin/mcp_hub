@@ -64,6 +64,7 @@ _COMPACT_TOOL_DESCRIPTIONS: dict[str, str] = {
         "Stream-download a remote file from a target directly to local disk with SHA-256 verification "
         "(zero context overhead; supports large logs/binaries; allowed in readonly mode)."
     ),
+    "rename_target": "Rename an online target to a short name without disconnecting (remembers hostname alias across reconnects).",
     "disconnect_target": "Stop the remote agent on a target and clean up its temporary ops-agent-* directory.",
     "list_join_codes": "List join codes with status, usage count, TTL, and registered targets.",
     "revoke_join_code": "Revoke an active join code immediately (optionally disconnecting its targets).",

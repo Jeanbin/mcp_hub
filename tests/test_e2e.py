@@ -214,6 +214,7 @@ class OpsMcpHubE2ETest(unittest.TestCase):
                 "upload_local_file",
                 "download_remote_file",
                 "push_staged_file",
+                "rename_target",
                 "disconnect_target",
                 "list_join_codes",
                 "revoke_join_code",
@@ -468,7 +469,7 @@ class OpsMcpHubE2ETest(unittest.TestCase):
             self.assertEqual(ev2, "event: message")
             msg_json = json.loads(data2[len("data: "):])
             self.assertEqual(msg_json["id"], 11)
-            self.assertEqual(len(msg_json["result"]["tools"]), 13)
+            self.assertEqual(len(msg_json["result"]["tools"]), 14)
 
         # Stdio bridge flow
         bridge_input = (
@@ -1553,9 +1554,9 @@ with socket.create_connection((host, port), timeout=timeout_s) as sock:
         args_rw = hub.parse_args(["--readwrite"])
         self.assertTrue(args_rw.readwrite)
 
-        # MCP tools remain exactly 13 and never expose mode switching to AI
+        # MCP tools remain exactly 14 and never expose mode switching to AI
         tool_names = {t["name"] for t in hub.MCP_TOOLS}
-        self.assertEqual(len(hub.MCP_TOOLS), 13)
+        self.assertEqual(len(hub.MCP_TOOLS), 14)
         self.assertFalse(any("mode" in n or "readonly" in n for n in tool_names))
 
         # 2. validate_readonly_command allow/deny matrix
@@ -4046,8 +4047,9 @@ sys.exit(0)
         tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
         self.assertNotIn("push_staged_file", tool_names)
         self.assertIn("download_remote_file", tool_names)
+        self.assertIn("rename_target", tool_names)
         self.assertIn("upload_local_file", tool_names)
-        self.assertEqual(len(tool_names), 12)
+        self.assertEqual(len(tool_names), 13)
 
         # 3) list_targets returns compact JSON (no indent newlines) and preserves semantic falsy/zero values
         lt_text = by_id[3]["result"]["content"][0]["text"]
@@ -4114,7 +4116,7 @@ sys.exit(0)
             extra_args=["--all-tools", "--raw"],
         )
         raw_by_id = {r["id"]: r for r in raw_resps}
-        self.assertEqual(len(raw_by_id[10]["result"]["tools"]), 13)
+        self.assertEqual(len(raw_by_id[10]["result"]["tools"]), 14)
         self.assertIn("push_staged_file", [t["name"] for t in raw_by_id[10]["result"]["tools"]])
         raw_rf = json.loads(raw_by_id[11]["result"]["content"][0]["text"])
         self.assertTrue(raw_rf["ok"])
@@ -4398,6 +4400,140 @@ sys.exit(0)
             )
             self.assertFalse(sh_resps[0]["result"]["isError"], sh_resps[0])
             self.assertEqual(sh_out.read_bytes(), blob)
+
+    def test_target_rename_ip_resolution_and_alias_persistence(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-e2e-rename-"))
+        self.temp_dirs.append(tmp_dir)
+        codes_path = tmp_dir / ".join_codes.json"
+
+        # 1) Unit/state-level verification with persistence file (restart-safe alias memory + IP resolution)
+        st1 = hub.HubState(token="t", readonly=True, codes_file=codes_path)
+        c1 = st1.create_join_code(permanent=True)["code"]
+        ag1, err1 = st1.register_agent(
+            code=c1,
+            hostname="iZ7xvg0jm81z4yqw6lekppZ",
+            explicit_name="",
+            os_info="Linux 5.10",
+            arch="x86_64",
+            runtime="posix-sh",
+            cwd="/root",
+            user="root",
+            remote_ip="8.166.135.122",
+        )
+        self.assertIsNone(err1)
+        assert ag1 is not None
+        self.assertEqual(ag1.name, "iZ7xvg0jm81z4yqw6lekppZ")
+
+        # Resolve by unique remote IP (and IPv4-mapped IPv6 form)
+        hit, err = st1.resolve_target("8.166.135.122")
+        self.assertIsNone(err)
+        self.assertEqual(hit.agent_id, ag1.agent_id)
+        hit_v6, err_v6 = st1.resolve_target("::ffff:8.166.135.122")
+        self.assertIsNone(err_v6)
+        self.assertEqual(hit_v6.agent_id, ag1.agent_id)
+
+        # Second host sharing the same NAT IP causes ambiguous IP error (never guesses)
+        ag2, err2 = st1.register_agent(
+            code=c1,
+            hostname="iZsecondhost000000000Z",
+            explicit_name="",
+            os_info="Linux 5.10",
+            arch="x86_64",
+            runtime="python-3.12",
+            cwd="/root",
+            user="root",
+            remote_ip="8.166.135.122",
+        )
+        self.assertIsNone(err2)
+        assert ag2 is not None
+        amb_hit, amb_err = st1.resolve_target("8.166.135.122")
+        self.assertIsNone(amb_hit)
+        self.assertIn("multiple online targets share IP", amb_err or "")
+        self.assertIn("iZ7xvg0jm81z4yqw6lekppZ", amb_err or "")
+        self.assertIn("iZsecondhost000000000Z", amb_err or "")
+
+        # Rename online target in readonly mode (must succeed and persist hostname -> alias)
+        ren = st1.rename_target(ag1.agent_id, "ali-prod", remember=True)
+        self.assertTrue(ren["ok"], ren)
+        self.assertEqual(ren["old_name"], "iZ7xvg0jm81z4yqw6lekppZ")
+        self.assertEqual(ren["name"], "ali-prod")
+        self.assertTrue(ren["alias_remembered"])
+
+        # Conflict check: renaming ag2 to an already-online name is rejected
+        dup = st1.rename_target(ag2.agent_id, "ali-prod")
+        self.assertFalse(dup["ok"])
+        self.assertIn("already in use", dup["error"])
+
+        # Simulate Hub restart loading the same codes_file: reconnecting host auto-gets 'ali-prod'
+        st2 = hub.HubState(token="t", readonly=True, codes_file=codes_path)
+        ag_rejoined, err_re = st2.register_agent(
+            code=c1,
+            hostname="iZ7xvg0jm81z4yqw6lekppZ",
+            explicit_name="",
+            os_info="Linux 5.10",
+            arch="x86_64",
+            runtime="posix-sh",
+            cwd="/root",
+            user="root",
+            remote_ip="8.166.135.122",
+        )
+        self.assertIsNone(err_re)
+        assert ag_rejoined is not None
+        self.assertEqual(ag_rejoined.name, "ali-prod")
+
+        # Explicit --name still takes precedence over remembered alias
+        ag_explicit, err_ex = st2.register_agent(
+            code=c1,
+            hostname="iZ7xvg0jm81z4yqw6lekppZ",
+            explicit_name="ali-temp",
+            os_info="Linux 5.10",
+            arch="x86_64",
+            runtime="posix-sh",
+            cwd="/root",
+            user="root",
+            remote_ip="8.166.135.122",
+        )
+        self.assertIsNone(err_ex)
+        assert ag_explicit is not None
+        self.assertEqual(ag_explicit.name, "ali-temp")
+
+        # 2) Live HTTP + MCP E2E on running Hub with real agent
+        self.state.set_mode(readonly=True)
+        agent_id = self._spawn_agent("agents/agent.py", [sys.executable], "iZlongcloudhostname123Z")
+
+        # Rename via MCP tool while in readonly mode
+        mcp_ren = self._tool_call(
+            "rename_target",
+            {"target": "iZlongcloudhostname123Z", "new_name": "ecs-gz-1"},
+        )
+        self.assertFalse(mcp_ren["isError"], mcp_ren)
+        self.assertEqual(mcp_ren["data"]["name"], "ecs-gz-1")
+        self.assertEqual(mcp_ren["data"]["agent_id"], agent_id)
+
+        # Immediately usable under the new name without reconnecting
+        exec_after = self._tool_call("exec_cmd", {"target": "ecs-gz-1", "cmd": "echo renamed_ok"})
+        self.assertFalse(exec_after["isError"], exec_after)
+        self.assertIn("renamed_ok", exec_after["data"]["stdout"])
+
+        # Rename again via Web Admin API endpoint
+        api_st, _, api_body = self._http(
+            "/api/admin/targets/rename",
+            method="POST",
+            body=json.dumps({"target": "ecs-gz-1", "new_name": "ecs-gz-main"}).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.admin_token}",
+                "Content-Type": "application/json",
+            },
+        )
+        self.assertEqual(api_st, 200, api_body)
+        self.assertEqual(json.loads(api_body.decode("utf-8"))["name"], "ecs-gz-main")
+
+        # Verify Web Console UI includes inline rename button & handler
+        ui_st, _, ui_body = self._http("/")
+        self.assertEqual(ui_st, 200)
+        ui_html = ui_body.decode("utf-8")
+        self.assertIn("data-rename-target", ui_html)
+        self.assertIn("/api/admin/targets/rename", ui_html)
 
 
 if __name__ == "__main__":
