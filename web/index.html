@@ -462,7 +462,7 @@
       <div class="topbar-left">
         <div class="topbar-title">
           <h1>Ops MCP Hub</h1>
-          <span id="versionBadge" class="badge badge-used">v0.2.12</span>
+          <span id="versionBadge" class="badge badge-used">v0.2.13</span>
           <span id="tlsBadge" class="badge badge-active hidden">TLS</span>
           <button id="tunnelBadge" type="button" class="badge badge-active hidden" style="border:none; cursor:pointer;" title="查看 Cloudflare 隧道状态与日志">CF Tunnel</button>
           <span id="modeBadge" class="badge badge-warn">只读模式</span>
@@ -926,7 +926,7 @@
         <div class="kpi-grid" style="margin-bottom: 14px;">
           <div class="kpi-card">
             <div class="kpi-label">当前版本</div>
-            <div id="updCurrentVer" class="kpi-value" style="font-size:22px;">v0.2.12</div>
+            <div id="updCurrentVer" class="kpi-value" style="font-size:22px;">v0.2.13</div>
             <div id="updRepoLink" class="kpi-sub mono">-</div>
           </div>
           <div class="kpi-card">
@@ -1112,7 +1112,7 @@
     function renderOverview() {
       const ov = state.overview;
       if (!ov) return;
-      $("versionBadge").textContent = `v${ov.version || "0.2.12"}`;
+      $("versionBadge").textContent = `v${ov.version || "0.2.13"}`;
       if (ov.tls) {
         $("tlsBadge").classList.remove("hidden");
       } else {
@@ -1174,7 +1174,7 @@
       $("tabCountTargets").textContent = ov.online_targets ?? 0;
 
       const repo = ov.github_repo || "Jeanbin/mcp_hub";
-      $("updCurrentVer").textContent = `v${ov.version || "0.2.12"}`;
+      $("updCurrentVer").textContent = `v${ov.version || "0.2.13"}`;
       $("updRepoLink").textContent = repo;
       $("shUpdateCmd").textContent = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/deploy/update_server.sh | bash`;
       $("cfInstallCmd").textContent = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/deploy/install.sh | bash`;
@@ -2155,7 +2155,7 @@
 
     function renderUpdateInfo(info) {
       state.updateInfo = info;
-      $("updCurrentVer").textContent = `v${info.current_version || "0.2.12"}`;
+      $("updCurrentVer").textContent = `v${info.current_version || "0.2.13"}`;
       $("updRepoLink").textContent = info.repo || "Jeanbin/mcp_hub";
       $("updLatestVer").textContent = info.tag_name || "-";
       $("updPublishedAt").textContent = info.published_at ? `发布于 ${new Date(info.published_at).toLocaleString("zh-CN", { hour12: false })}` : "-";
