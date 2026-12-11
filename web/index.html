@@ -427,6 +427,99 @@
     .toast.ok { border-color: rgba(16, 185, 129, 0.5); }
     .toast.err { border-color: rgba(244, 63, 94, 0.5); color: #fecdd3; }
 
+    /* Read-only Target Logs & Profile Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.78);
+      backdrop-filter: blur(4px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 950;
+    }
+    .modal-panel {
+      width: min(1040px, 100%);
+      max-height: 88vh;
+      display: flex;
+      flex-direction: column;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+      overflow: hidden;
+    }
+    .modal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.85);
+    }
+    .modal-body {
+      padding: 16px 20px;
+      overflow-y: auto;
+      flex: 1;
+    }
+    .log-entry {
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+    }
+    .log-entry-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .log-entry-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .log-block-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--text-muted);
+      margin: 8px 0 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .log-pre {
+      margin: 0;
+      background: #060a14;
+      border: 1px solid var(--border-soft);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.5;
+      max-height: 260px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #e2e8f0;
+    }
+    .log-pre.cmd-pre {
+      color: #93c5fd;
+      max-height: 120px;
+    }
+    .log-pre.err-pre {
+      color: #fda4af;
+    }
+
     @media (max-width: 960px) {
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .form-grid { grid-template-columns: 1fr 1fr; }
@@ -982,6 +1075,72 @@
     </section>
   </div>
 
+  <!-- Read-only Target Logs & Environment Profile Modal -->
+  <div id="targetLogModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="targetLogModalTitle">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <div>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <h2 id="targetLogModalTitle" class="card-title" style="font-size:16px;">目标执行日志</h2>
+            <span id="targetLogModalStatus" class="badge badge-offline">-</span>
+          </div>
+          <div id="targetLogModalSub" class="subtext mono" style="margin-top:4px;"></div>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <button id="targetLogRefreshBtn" type="button" class="btn btn-sm btn-ghost">刷新</button>
+          <button id="targetLogCloseBtn" type="button" class="btn btn-sm btn-ghost">关闭</button>
+        </div>
+      </div>
+
+      <div style="padding:12px 20px 0; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+        <div style="display:flex; gap:6px; padding-bottom:10px;">
+          <button id="modalTabLogsBtn" type="button" class="tab-btn active" data-modal-tab="logs">
+            AI 执行记录 <span id="modalLogsCount" class="tab-count">0</span>
+          </button>
+          <button id="modalTabProfileBtn" type="button" class="tab-btn" data-modal-tab="profile">
+            环境档案（只读）
+          </button>
+        </div>
+        <div id="modalLogsMeta" class="subtext" style="padding-bottom:10px;"></div>
+      </div>
+
+      <div class="modal-body">
+        <div id="modalLogsPanel">
+          <div class="filter-bar" style="margin-bottom:14px;">
+            <div class="filter-pills" id="modalSourcePills">
+              <button type="button" class="pill-btn active" data-log-source="">全部来源</button>
+              <button type="button" class="pill-btn" data-log-source="mcp">仅 AI (MCP)</button>
+              <button type="button" class="pill-btn" data-log-source="web">仅控制台</button>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+              <select id="modalActionFilter" style="width:155px; padding:6px 10px; font-size:12px;">
+                <option value="">全部动作类型</option>
+                <option value="exec_cmd">exec_cmd</option>
+                <option value="read_file">read_file</option>
+                <option value="upload_file">upload_file</option>
+                <option value="upload_local_file">upload_local_file</option>
+                <option value="download_remote_file">download_remote_file</option>
+                <option value="get_target_profile">get_target_profile</option>
+                <option value="upsert_target_profile">upsert_target_profile</option>
+              </select>
+              <input id="modalSearchInput" type="text" placeholder="按命令 / 输出关键字过滤" style="width:210px; padding:6px 10px; font-size:12px;" />
+            </div>
+          </div>
+          <div id="modalLogsList"></div>
+          <div id="modalLogsEmpty" class="empty-state hidden">暂无符合条件的执行记录</div>
+        </div>
+
+        <div id="modalProfilePanel" class="hidden">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:10px;">
+            <div id="modalProfileMeta" class="subtext">只读展示 AI 为该主机自动沉淀的环境档案</div>
+            <button id="copyModalProfileBtn" type="button" class="btn btn-sm btn-ghost">复制 JSON</button>
+          </div>
+          <pre id="modalProfilePre" class="pre-code" style="min-height:220px; max-height:60vh; overflow:auto; white-space:pre-wrap; word-break:break-word;">暂无环境档案</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toastBox" class="toast-box"></div>
 
   <script>
@@ -998,6 +1157,18 @@
       targetsData: { targets: [], readonly_mode: false },
       tunnelData: null,
       updateInfo: null,
+      logModal: {
+        open: false,
+        target: "",
+        displayName: "",
+        hostKey: "",
+        tab: "logs",
+        sourceFilter: "",
+        actionFilter: "",
+        search: "",
+        logsPayload: null,
+        profilePayload: null
+      },
       timer: null,
       countdownTimer: null,
       renderedAtMs: Date.now()
@@ -1288,14 +1459,25 @@
 
       tbody.innerHTML = targets.map((t) => {
         const isOnline = t.status === "online";
+        const logCount = Number(t.log_count || 0);
+        const logBtnText = logCount > 0 ? `查日志 (${logCount})` : "查日志";
+        const logKey = t.agent_id || t.profile_key || t.name;
         const actions = isOnline
           ? `
             <button type="button" class="btn btn-sm btn-primary" data-ops-target="${escapeHtml(t.name)}" data-ops-mode="exec">执行命令</button>
-            <button type="button" class="btn btn-sm btn-ghost" data-ops-target="${escapeHtml(t.name)}" data-ops-mode="read">查日志</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-view-logs="${escapeHtml(logKey)}" data-target-name="${escapeHtml(t.name)}" data-host-key="${escapeHtml(t.profile_key || "")}"> ${escapeHtml(logBtnText)} </button>
+            <button type="button" class="btn btn-sm btn-ghost" data-ops-target="${escapeHtml(t.name)}" data-ops-mode="read">读文件</button>
             <button type="button" class="btn btn-sm btn-ghost" data-rename-target="${escapeHtml(t.agent_id)}" data-target-name="${escapeHtml(t.name)}">改名</button>
             <button type="button" class="btn btn-sm btn-danger" data-disconnect-target="${escapeHtml(t.agent_id)}" data-target-name="${escapeHtml(t.name)}">断开清理</button>
           `
-          : `<span class="subtext">已离线</span>`;
+          : `
+            <button type="button" class="btn btn-sm btn-ghost" data-view-logs="${escapeHtml(logKey)}" data-target-name="${escapeHtml(t.name)}" data-host-key="${escapeHtml(t.profile_key || "")}">${escapeHtml(logBtnText)}</button>
+            <span class="subtext" style="align-self:center;">已离线</span>
+          `;
+
+        const profileBadge = t.has_profile
+          ? `<span class="badge badge-perm" title="${escapeHtml(t.profile_summary || "已建立环境档案")}" style="margin-left:6px;">已建档案</span>`
+          : "";
 
         const noIdle = Number(t.idle_minutes) <= 0;
         const idleRemHtml = !isOnline
@@ -1311,7 +1493,7 @@
           <tr>
             <td>${statusBadge(t.status)}</td>
             <td>
-              <div><strong>${escapeHtml(t.name)}</strong></div>
+              <div style="display:flex; align-items:center; flex-wrap:wrap; gap:4px;"><strong>${escapeHtml(t.name)}</strong>${profileBadge}</div>
               <div class="subtext mono">${escapeHtml(t.agent_id)}</div>
             </td>
             <td>
@@ -1571,6 +1753,9 @@
       if (tunnelResp && tunnelResp.tunnel) {
         state.tunnelData = tunnelResp.tunnel;
         renderTunnelSummary(tunnelResp.tunnel, tunnelResp.public_url || ov.public_url || "");
+      }
+      if (state.logModal.open) {
+        loadTargetLogModalData(true);
       }
     }
 
@@ -1899,11 +2084,19 @@
     });
 
     $("targetsTbody").addEventListener("click", async (e) => {
-      const opsTarget = e.target.dataset.opsTarget;
-      const opsMode = e.target.dataset.opsMode;
-      const renameId = e.target.dataset.renameTarget;
-      const discId = e.target.dataset.disconnectTarget;
-      const discName = e.target.dataset.targetName;
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      const opsTarget = btn.dataset.opsTarget;
+      const opsMode = btn.dataset.opsMode;
+      const viewLogsTarget = btn.dataset.viewLogs;
+      const renameId = btn.dataset.renameTarget;
+      const discId = btn.dataset.disconnectTarget;
+      const discName = btn.dataset.targetName;
+
+      if (viewLogsTarget) {
+        openTargetLogModal(viewLogsTarget, discName || viewLogsTarget, btn.dataset.hostKey || "");
+        return;
+      }
 
       if (opsTarget) {
         switchTab("ops");
@@ -2321,6 +2514,238 @@
         $("checkUpdateBtn").disabled = false;
         updateApplyButtonState();
       }
+    });
+
+    // Target Execution Logs & Environment Profile Modal (Read-only)
+    function logStatusBadge(entry) {
+      const st = String(entry.status || "");
+      if (st === "ok" || (entry.ok && !st)) return `<span class="badge badge-online">成功</span>`;
+      if (st === "profile_guard_blocked") return `<span class="badge badge-warn">档案护栏拦截</span>`;
+      if (st === "readonly_blocked") return `<span class="badge badge-warn">只读模式拦截</span>`;
+      if (st === "denied") return `<span class="badge badge-revoked">高危命令拒绝</span>`;
+      return `<span class="badge badge-revoked">失败</span>`;
+    }
+
+    function logSourceBadge(source) {
+      if (source === "mcp") return `<span class="badge badge-perm">AI / MCP</span>`;
+      if (source === "web") return `<span class="badge badge-used">Web 控制台</span>`;
+      return `<span class="badge badge-offline">${escapeHtml(source || "-")}</span>`;
+    }
+
+    function formatLogRequestText(entry) {
+      const req = entry.request || {};
+      if (entry.action === "exec_cmd") {
+        const cwdPrefix = req.cwd ? `# cwd: ${req.cwd}\n` : "";
+        return `${cwdPrefix}${req.cmd || ""}`;
+      }
+      if (entry.action === "read_file") {
+        const opts = [];
+        if (req.tail_lines) opts.push(`tail=${req.tail_lines}`);
+        if (req.start_line || req.end_line) opts.push(`lines=${req.start_line || 1}-${req.end_line || ""}`);
+        if (req.grep) opts.push(`grep=${req.grep}`);
+        return `path: ${req.path || ""}${opts.length ? `  (${opts.join(", ")})` : ""}`;
+      }
+      return JSON.stringify(req, null, 2);
+    }
+
+    function formatLogResponseText(entry) {
+      const resp = entry.response || {};
+      const parts = [];
+      if (entry.action === "exec_cmd") {
+        if (resp.stdout) parts.push(String(resp.stdout));
+        if (resp.stderr) parts.push(`[STDERR]\n${resp.stderr}`);
+        if (resp.error) parts.push(`[ERROR]\n${resp.error}`);
+        return parts.join("\n").trim() || "(无输出)";
+      }
+      if (entry.action === "read_file") {
+        if (resp.error) return `[ERROR]\n${resp.error}`;
+        const head = (resp.returned_lines !== undefined || resp.total_lines !== undefined)
+          ? `# returned ${resp.returned_lines ?? "-"} / ${resp.total_lines ?? "-"} lines${resp.truncated ? " (truncated)" : ""}\n`
+          : "";
+        return `${head}${resp.content || "(空内容)"}`;
+      }
+      if (resp.error) return `[ERROR]\n${resp.error}`;
+      return JSON.stringify(resp, null, 2);
+    }
+
+    function switchLogModalTab(tab) {
+      state.logModal.tab = tab === "profile" ? "profile" : "logs";
+      const isLogs = state.logModal.tab === "logs";
+      $("modalTabLogsBtn").classList.toggle("active", isLogs);
+      $("modalTabProfileBtn").classList.toggle("active", !isLogs);
+      $("modalLogsPanel").classList.toggle("hidden", !isLogs);
+      $("modalProfilePanel").classList.toggle("hidden", isLogs);
+    }
+
+    function renderTargetLogModalContent() {
+      const payload = state.logModal.logsPayload;
+      const listEl = $("modalLogsList");
+      const emptyEl = $("modalLogsEmpty");
+
+      if (!payload) {
+        listEl.innerHTML = "";
+        emptyEl.classList.remove("hidden");
+        emptyEl.textContent = "加载中...";
+      } else {
+        const allLogs = Array.isArray(payload.logs) ? payload.logs : [];
+        const srcF = state.logModal.sourceFilter;
+        const actF = state.logModal.actionFilter;
+        const kw = (state.logModal.search || "").trim().toLowerCase();
+
+        const filtered = allLogs.filter((item) => {
+          if (srcF && item.source !== srcF) return false;
+          if (actF && item.action !== actF) return false;
+          if (kw) {
+            const hay = `${item.action || ""} ${formatLogRequestText(item)} ${formatLogResponseText(item)}`.toLowerCase();
+            if (!hay.includes(kw)) return false;
+          }
+          return true;
+        });
+
+        $("modalLogsCount").textContent = String(allLogs.length);
+        $("modalLogsMeta").textContent = `显示 ${filtered.length} / ${allLogs.length} 条（最近保留最多 200 条，纯只读展示）`;
+
+        if (!filtered.length) {
+          listEl.innerHTML = "";
+          emptyEl.classList.remove("hidden");
+          emptyEl.textContent = allLogs.length ? "没有匹配当前筛选条件的执行记录" : "该主机还没有 AI 或控制台执行记录";
+        } else {
+          emptyEl.classList.add("hidden");
+          listEl.innerHTML = filtered.map((item, idx) => {
+            const reqText = formatLogRequestText(item);
+            const respText = formatLogResponseText(item);
+            const exitHtml = (item.response && item.response.exit_code !== undefined && item.response.exit_code !== null)
+              ? `<span class="subtext mono">exit=${escapeHtml(item.response.exit_code)}</span>`
+              : "";
+            const isErrResp = !item.ok;
+            return `
+              <div class="log-entry">
+                <div class="log-entry-head">
+                  <div class="log-entry-meta">
+                    ${logSourceBadge(item.source)}
+                    <span class="badge badge-offline mono">${escapeHtml(item.action)}</span>
+                    ${logStatusBadge(item)}
+                    ${exitHtml}
+                    <span class="subtext mono">${escapeHtml(item.duration_ms ?? 0)}ms</span>
+                  </div>
+                  <div class="subtext mono">${escapeHtml(formatTime(item.ts))}</div>
+                </div>
+                <div class="log-block-label">
+                  <span>执行命令 / 请求参数</span>
+                  <button type="button" class="btn btn-sm btn-ghost" data-copy-log-req="${idx}">复制命令</button>
+                </div>
+                <pre class="log-pre cmd-pre">${escapeHtml(reqText)}</pre>
+                <div class="log-block-label">
+                  <span>响应结果</span>
+                  <button type="button" class="btn btn-sm btn-ghost" data-copy-log-resp="${idx}">复制响应</button>
+                </div>
+                <pre class="log-pre ${isErrResp ? "err-pre" : ""}">${escapeHtml(respText)}</pre>
+              </div>
+            `;
+          }).join("");
+          listEl._renderedLogs = filtered;
+        }
+      }
+
+      const prof = state.logModal.profilePayload;
+      if (!prof) {
+        $("modalProfileMeta").textContent = "加载中...";
+        $("modalProfilePre").textContent = "加载中...";
+      } else if (!prof.exists) {
+        $("modalProfileMeta").textContent = `主机标识: ${prof.host_key || state.logModal.hostKey || "-"} · 尚未建立环境档案`;
+        $("modalProfilePre").textContent = "AI 尚未为该主机记录环境档案。\n当 AI 首次接入排查环境或你在对话中说明部署方式（如宝塔、systemd、docker 等）后，AI 会自动记录并持久化在此处。";
+      } else {
+        const updStr = prof.updated_at ? formatTime(prof.updated_at) : "-";
+        $("modalProfileMeta").textContent = `主机标识: ${prof.host_key || "-"} · 更新于 ${updStr} · 来源: ${prof.updated_by || "mcp"}（只读展示）`;
+        $("modalProfilePre").textContent = JSON.stringify(prof.data || {}, null, 2);
+      }
+    }
+
+    async function loadTargetLogModalData(silent = false) {
+      const target = state.logModal.target;
+      if (!target) return;
+      try {
+        const q = new URLSearchParams({ target, limit: "200" });
+        const [logsRes, profRes] = await Promise.all([
+          apiFetch(`/api/admin/targets/logs?${q.toString()}`),
+          apiFetch(`/api/admin/targets/profile?${new URLSearchParams({ target }).toString()}`).catch(() => ({ ok: true, exists: false, data: {} }))
+        ]);
+        state.logModal.logsPayload = logsRes;
+        state.logModal.profilePayload = profRes;
+        const stBadge = $("targetLogModalStatus");
+        const isOnline = logsRes.status === "online";
+        stBadge.className = `badge ${isOnline ? "badge-online" : "badge-offline"}`;
+        stBadge.textContent = isOnline ? "在线" : "已离线";
+        $("targetLogModalTitle").textContent = `${logsRes.target || state.logModal.displayName} · 执行日志`;
+        $("targetLogModalSub").textContent = `host_key=${logsRes.host_key || state.logModal.hostKey || "-"}  ·  hostname=${logsRes.hostname || "-"}${logsRes.agent_id ? `  ·  agent_id=${logsRes.agent_id}` : ""}`;
+        renderTargetLogModalContent();
+        if (!silent) toast("日志已刷新");
+      } catch (err) {
+        if (!silent) toast(`加载日志失败: ${err.message}`, "err");
+      }
+    }
+
+    function openTargetLogModal(target, displayName, hostKey) {
+      state.logModal.open = true;
+      state.logModal.target = target;
+      state.logModal.displayName = displayName || target;
+      state.logModal.hostKey = hostKey || "";
+      state.logModal.logsPayload = null;
+      state.logModal.profilePayload = null;
+      $("targetLogModalTitle").textContent = `${state.logModal.displayName} · 执行日志`;
+      $("targetLogModalSub").textContent = hostKey ? `host_key=${hostKey}` : "";
+      switchLogModalTab("logs");
+      renderTargetLogModalContent();
+      $("targetLogModal").classList.remove("hidden");
+      loadTargetLogModalData(true);
+    }
+
+    function closeTargetLogModal() {
+      state.logModal.open = false;
+      $("targetLogModal").classList.add("hidden");
+    }
+
+    $("targetLogCloseBtn").addEventListener("click", closeTargetLogModal);
+    $("targetLogRefreshBtn").addEventListener("click", () => loadTargetLogModalData(false));
+    $("targetLogModal").addEventListener("click", (e) => {
+      if (e.target === $("targetLogModal")) closeTargetLogModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && state.logModal.open) closeTargetLogModal();
+    });
+    $("modalTabLogsBtn").addEventListener("click", () => switchLogModalTab("logs"));
+    $("modalTabProfileBtn").addEventListener("click", () => switchLogModalTab("profile"));
+    $("modalSourcePills").addEventListener("click", (e) => {
+      const btn = e.target.closest(".pill-btn");
+      if (!btn) return;
+      state.logModal.sourceFilter = btn.dataset.logSource || "";
+      document.querySelectorAll("#modalSourcePills .pill-btn").forEach((el) => {
+        el.classList.toggle("active", el === btn);
+      });
+      renderTargetLogModalContent();
+    });
+    $("modalActionFilter").addEventListener("change", (e) => {
+      state.logModal.actionFilter = e.target.value || "";
+      renderTargetLogModalContent();
+    });
+    $("modalSearchInput").addEventListener("input", (e) => {
+      state.logModal.search = e.target.value || "";
+      renderTargetLogModalContent();
+    });
+    $("modalLogsList").addEventListener("click", (e) => {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      const rendered = $("modalLogsList")._renderedLogs || [];
+      if (btn.dataset.copyLogReq !== undefined) {
+        const item = rendered[Number(btn.dataset.copyLogReq)];
+        if (item) copyText(formatLogRequestText(item), "执行命令");
+      } else if (btn.dataset.copyLogResp !== undefined) {
+        const item = rendered[Number(btn.dataset.copyLogResp)];
+        if (item) copyText(formatLogResponseText(item), "响应结果");
+      }
+    });
+    $("copyModalProfileBtn").addEventListener("click", () => {
+      copyText($("modalProfilePre").textContent, "环境档案 JSON");
     });
 
     // Boot

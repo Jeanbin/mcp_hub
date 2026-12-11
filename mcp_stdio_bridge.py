@@ -52,8 +52,8 @@ _COMPACT_TOOL_DESCRIPTIONS: dict[str, str] = {
         "Generate a temporary or permanent join code and one-line Linux (wget/curl) "
         "and Windows (PowerShell) commands to connect a target to this Hub."
     ),
-    "list_targets": "List targets registered with the Hub (check 'os' for Linux /bin/sh vs Windows PowerShell).",
-    "exec_cmd": "Run a shell command on a target (Linux /bin/sh or Windows PowerShell).",
+    "list_targets": "List targets registered with the Hub (check 'os' for Linux vs Windows, and 'has_profile'/'profile_summary' for saved host notes).",
+    "exec_cmd": "Run a shell command on a target (Linux /bin/sh or Windows PowerShell; read target profile first before write/restart commands when has_profile=true).",
     "read_file": "Read a target file with optional tail_lines, start_line/end_line, or grep filter.",
     "upload_file": "Write a small text/config file to a target (use upload_local_file for large or binary files).",
     "upload_local_file": (
@@ -64,6 +64,9 @@ _COMPACT_TOOL_DESCRIPTIONS: dict[str, str] = {
         "Stream-download a remote file from a target directly to local disk with SHA-256 verification "
         "(zero context overhead; supports large logs/binaries; allowed in readonly mode)."
     ),
+    "get_target_profile": "Read a target's saved free-form environment profile (paths, panel/process manager, dependencies, restart rules; allowed in readonly mode).",
+    "upsert_target_profile": "Save or deep-merge arbitrary JSON environment notes for a target host/container (no fixed schema; null deletes a key; allowed in readonly mode).",
+    "delete_target_profile": "Delete specific keys (dot-paths supported) or the entire saved environment profile for a target (allowed in readonly mode).",
     "rename_target": "Rename an online target to a short name without disconnecting (remembers hostname alias across reconnects).",
     "disconnect_target": "Stop the remote agent on a target and clean up its temporary ops-agent-* directory.",
     "list_join_codes": "List join codes with status, usage count, TTL, and registered targets.",
@@ -321,6 +324,9 @@ def _format_exec_cmd_text(data: dict, cfg: BridgeConfig) -> str:
     if data.get("error"):
         meta_parts.append(f"error={str(data['error']).replace(chr(10), ' ')}")
 
+    profile_hint = str(data.get("profile_hint") or "").strip()
+    hint_suffix = f"\n[hint: {profile_hint}]" if profile_hint else ""
+
     body_bytes = len(body.encode("utf-8", errors="replace"))
     if cfg.exec_spill_bytes > 0 and body_bytes > cfg.exec_spill_bytes:
         try:
@@ -333,12 +339,13 @@ def _format_exec_cmd_text(data: dict, cfg: BridgeConfig) -> str:
                 f"saved_to={saved_path}",
             ])
             summary = _build_head_tail_summary(body, saved_path)
-            return f"[{' '.join(meta_parts)}]\n{summary}"
+            return f"[{' '.join(meta_parts)}]\n{summary}{hint_suffix}"
         except OSError:
             pass
 
     header = f"[{' '.join(meta_parts)}]"
-    return f"{header}\n{body}" if body else header
+    rendered = f"{header}\n{body}" if body else header
+    return f"{rendered}{hint_suffix}"
 
 
 def _format_read_file_text(data: dict, cfg: BridgeConfig) -> str:
@@ -533,6 +540,7 @@ def _handle_upload_local_file(
     arguments: dict,
     ssl_ctx: ssl.SSLContext | None,
     cfg: BridgeConfig,
+    session_id: str = "",
 ) -> dict:
     target = str(arguments.get("target") or "").strip()
     local_path = str(arguments.get("local_path") or "").strip()
@@ -577,6 +585,9 @@ def _handle_upload_local_file(
         conn.putheader("Content-Length", str(file_size))
         conn.putheader("User-Agent", USER_AGENT)
         conn.putheader("Accept", "application/json")
+        conn.putheader("X-Ops-Source", "mcp")
+        if session_id:
+            conn.putheader("Mcp-Session-Id", session_id)
         if token:
             conn.putheader("Authorization", f"Bearer {token}")
         conn.endheaders()
@@ -676,6 +687,7 @@ def _handle_download_remote_file(
         conn.putrequest("GET", req_target)
         conn.putheader("User-Agent", USER_AGENT)
         conn.putheader("Accept", "application/octet-stream, application/json")
+        conn.putheader("X-Ops-Source", "mcp")
         if token:
             conn.putheader("Authorization", f"Bearer {token}")
         conn.endheaders()
@@ -907,7 +919,15 @@ def main(argv: list[str] | None = None) -> int:
                         })
                     elif tool_name == "upload_local_file":
                         _write_stdout(
-                            _handle_upload_local_file(url, args.token.strip(), req_id, args_obj, ssl_ctx, cfg)
+                            _handle_upload_local_file(
+                                url,
+                                args.token.strip(),
+                                req_id,
+                                args_obj,
+                                ssl_ctx,
+                                cfg,
+                                session_id=session_id,
+                            )
                         )
                     else:
                         _write_stdout(

@@ -4,6 +4,7 @@ __pycache__/
 .update_backup/
 .tls/
 .join_codes.json
+.target_profiles.json
 *.zip
 *.tar.gz
 *.tgz

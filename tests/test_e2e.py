@@ -219,6 +219,9 @@ class OpsMcpHubE2ETest(unittest.TestCase):
                 "list_join_codes",
                 "revoke_join_code",
                 "renew_join_code",
+                "get_target_profile",
+                "upsert_target_profile",
+                "delete_target_profile",
                 "check_hub_update",
             },
         )
@@ -469,7 +472,7 @@ class OpsMcpHubE2ETest(unittest.TestCase):
             self.assertEqual(ev2, "event: message")
             msg_json = json.loads(data2[len("data: "):])
             self.assertEqual(msg_json["id"], 11)
-            self.assertEqual(len(msg_json["result"]["tools"]), 14)
+            self.assertEqual(len(msg_json["result"]["tools"]), 17)
 
         # Stdio bridge flow
         bridge_input = (
@@ -1554,9 +1557,9 @@ with socket.create_connection((host, port), timeout=timeout_s) as sock:
         args_rw = hub.parse_args(["--readwrite"])
         self.assertTrue(args_rw.readwrite)
 
-        # MCP tools remain exactly 14 and never expose mode switching to AI
+        # MCP tools remain exactly 17 and never expose mode switching to AI
         tool_names = {t["name"] for t in hub.MCP_TOOLS}
-        self.assertEqual(len(hub.MCP_TOOLS), 14)
+        self.assertEqual(len(hub.MCP_TOOLS), 17)
         self.assertFalse(any("mode" in n or "readonly" in n for n in tool_names))
 
         # 2. validate_readonly_command allow/deny matrix
@@ -4043,13 +4046,16 @@ sys.exit(0)
         # 1) initialize instructions updated
         self.assertIn("download_remote_file", by_id[1]["result"]["instructions"])
 
-        # 2) tools/list hides push_staged_file by default, keeps download_remote_file
+        # 2) tools/list hides push_staged_file by default, keeps download_remote_file and profile tools
         tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
         self.assertNotIn("push_staged_file", tool_names)
         self.assertIn("download_remote_file", tool_names)
         self.assertIn("rename_target", tool_names)
         self.assertIn("upload_local_file", tool_names)
-        self.assertEqual(len(tool_names), 13)
+        self.assertIn("get_target_profile", tool_names)
+        self.assertIn("upsert_target_profile", tool_names)
+        self.assertIn("delete_target_profile", tool_names)
+        self.assertEqual(len(tool_names), 16)
 
         # 3) list_targets returns compact JSON (no indent newlines) and preserves semantic falsy/zero values
         lt_text = by_id[3]["result"]["content"][0]["text"]
@@ -4116,7 +4122,7 @@ sys.exit(0)
             extra_args=["--all-tools", "--raw"],
         )
         raw_by_id = {r["id"]: r for r in raw_resps}
-        self.assertEqual(len(raw_by_id[10]["result"]["tools"]), 14)
+        self.assertEqual(len(raw_by_id[10]["result"]["tools"]), 17)
         self.assertIn("push_staged_file", [t["name"] for t in raw_by_id[10]["result"]["tools"]])
         raw_rf = json.loads(raw_by_id[11]["result"]["content"][0]["text"])
         self.assertTrue(raw_rf["ok"])
@@ -4534,6 +4540,268 @@ sys.exit(0)
         ui_html = ui_body.decode("utf-8")
         self.assertIn("data-rename-target", ui_html)
         self.assertIn("/api/admin/targets/rename", ui_html)
+
+    def test_target_profile_freeform_guard_persistence_and_audit_logs(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-e2e-profile-"))
+        self.temp_dirs.append(tmp_dir)
+        profiles_path = tmp_dir / ".target_profiles.json"
+
+        # 1) Persistence + free-form deep-merge + K8s pod host_key stability across restarts
+        st1 = hub.HubState(token="t", readonly=True, profiles_file=profiles_path)
+        c1 = st1.create_join_code(permanent=True)["code"]
+        ag_pod1, err1 = st1.register_agent(
+            code=c1,
+            hostname="order-svc-6d8f9c7b5-abc12",
+            explicit_name="",
+            os_info="Linux 5.15",
+            arch="x86_64",
+            runtime="python-3.12",
+            cwd="/www/wwwroot/order-svc",
+            user="root",
+            remote_ip="10.0.0.8",
+        )
+        self.assertIsNone(err1)
+        assert ag_pod1 is not None
+
+        # Arbitrary free-form keys (no fixed schema)
+        up1 = st1.upsert_target_profile(
+            target=ag_pod1.name,
+            data={
+                "panel": "baota",
+                "注意事项": ["严禁手动 kill + nohup 启动，必须走宝塔 Java 项目管理重启"],
+                "projects": {
+                    "order-api": {
+                        "dir": "/www/wwwroot/order-svc",
+                        "deps": ["jdk17", "redis", "mysql8"],
+                    },
+                    "legacy-job": {"dir": "/opt/legacy"},
+                },
+                "custom_flag": True,
+            },
+        )
+        self.assertTrue(up1["ok"], up1)
+        self.assertEqual(up1["host_key"], "order-svc")
+
+        # Deep-merge update: add nested field & delete custom_flag via null
+        up2 = st1.upsert_target_profile(
+            target="order-svc",
+            data={
+                "projects": {
+                    "order-api": {"restart_hint": "宝塔面板 -> 网站 -> Java项目 -> order-api -> 重启"},
+                },
+                "custom_flag": None,
+            },
+            mode="merge",
+        )
+        self.assertTrue(up2["ok"], up2)
+        self.assertNotIn("custom_flag", up2["data"])
+        self.assertEqual(up2["data"]["projects"]["order-api"]["dir"], "/www/wwwroot/order-svc")
+        self.assertIn("宝塔面板", up2["data"]["projects"]["order-api"]["restart_hint"])
+
+        # Delete nested key via dot path
+        del_sub = st1.delete_target_profile("order-svc", keys=["projects.legacy-job"])
+        self.assertTrue(del_sub["ok"], del_sub)
+        self.assertIn("projects.legacy-job", del_sub["removed_keys"])
+        self.assertNotIn("legacy-job", del_sub["data"]["projects"])
+
+        # Simulate Hub restart & new K8s Pod suffix -> auto-resolves same persisted profile
+        st2 = hub.HubState(token="t", readonly=True, profiles_file=profiles_path)
+        c2 = st2.create_join_code(permanent=True)["code"]
+        ag_pod2, err2 = st2.register_agent(
+            code=c2,
+            hostname="order-svc-9f1a2b3c4-xyz99",
+            explicit_name="",
+            os_info="Linux 5.15",
+            arch="x86_64",
+            runtime="python-3.12",
+            cwd="/www/wwwroot/order-svc",
+            user="root",
+            remote_ip="10.0.0.9",
+        )
+        self.assertIsNone(err2)
+        assert ag_pod2 is not None
+        targets_after_restart = st2.list_targets()
+        self.assertEqual(len(targets_after_restart), 1)
+        self.assertTrue(targets_after_restart[0]["has_profile"])
+        self.assertEqual(targets_after_restart[0]["profile_key"], "order-svc")
+        self.assertIn("baota", targets_after_restart[0]["profile_summary"])
+
+        # 2) Live MCP E2E: readonly profile write, profile guard on new session, and audit logs
+        agent_id = self._spawn_agent("agents/agent.py", [sys.executable], "bt-prod-host")
+
+        # Initialize MCP session A
+        st_init_a, hdrs_a, init_a = self._mcp_call(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+        )
+        self.assertEqual(st_init_a, 200)
+        sid_a = hdrs_a.get("Mcp-Session-Id") or hdrs_a.get("mcp-session-id") or ""
+        self.assertTrue(sid_a)
+        self.assertIn("upsert_target_profile", init_a["result"]["instructions"])
+
+        # Before profile exists, exec_cmd succeeds and returns profile_hint
+        first_exec = self._tool_call(
+            "exec_cmd",
+            {"target": "bt-prod-host", "cmd": "echo probe_env_ok"},
+            session_id=sid_a,
+        )
+        self.assertFalse(first_exec["isError"], first_exec)
+        self.assertIn("probe_env_ok", first_exec["data"]["stdout"])
+        self.assertIn("upsert_target_profile", first_exec["data"].get("profile_hint", ""))
+
+        # Switch to readonly mode and save free-form profile (must be allowed in readonly mode)
+        self.state.set_mode(readonly=True)
+        save_prof = self._tool_call(
+            "upsert_target_profile",
+            {
+                "target": "bt-prod-host",
+                "data": {
+                    "panel": "宝塔面板",
+                    "java_app": {"dir": "/www/wwwroot/demo", "restart": "通过宝塔 Java 项目管理重启"},
+                    "warnings": ["禁止直接 kill 后手动 java -jar 启动"],
+                },
+            },
+            session_id=sid_a,
+        )
+        self.assertFalse(save_prof["isError"], save_prof)
+        self.assertTrue(save_prof["data"]["exists"])
+
+        # list_targets surfaces has_profile & profile_summary
+        lt_res = self._tool_call("list_targets", {}, session_id=sid_a)
+        self.assertFalse(lt_res["isError"])
+        t_entry = next(t for t in lt_res["data"]["targets"] if t["agent_id"] == agent_id)
+        self.assertTrue(t_entry["has_profile"])
+        self.assertIn("宝塔面板", t_entry["profile_summary"])
+        self.assertGreaterEqual(t_entry["log_count"], 2)
+
+        # Switch back to readwrite mode and start a fresh MCP session B (has NOT read profile yet)
+        self.state.set_mode(readonly=False)
+        st_init_b, hdrs_b, _ = self._mcp_call(
+            {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+        )
+        self.assertEqual(st_init_b, 200)
+        sid_b = hdrs_b.get("Mcp-Session-Id") or hdrs_b.get("mcp-session-id") or ""
+        self.assertTrue(sid_b)
+        self.assertNotEqual(sid_a, sid_b)
+
+        # Read-only command in session B is allowed without blocking
+        ro_b = self._tool_call(
+            "exec_cmd",
+            {"target": "bt-prod-host", "cmd": "echo readonly_no_guard"},
+            session_id=sid_b,
+        )
+        self.assertFalse(ro_b["isError"], ro_b)
+        self.assertIn("readonly_no_guard", ro_b["data"]["stdout"])
+        self.assertNotIn("profile_hint", ro_b["data"])
+
+        # Write command in session B is blocked ONCE by profile guard before get_target_profile
+        guard_file = tmp_dir / "guard_test.txt"
+        write_cmd = (
+            f'Set-Content -Path "{guard_file}" -Value "written"'
+            if os.name == "nt"
+            else f'sh -c "echo written > {guard_file}"'
+        )
+        blocked_b = self._tool_call(
+            "exec_cmd",
+            {"target": "bt-prod-host", "cmd": write_cmd},
+            session_id=sid_b,
+        )
+        self.assertTrue(blocked_b["isError"], blocked_b)
+        self.assertTrue(blocked_b["data"].get("profile_guard_blocked"))
+        self.assertIn("get_target_profile", blocked_b["data"]["error"])
+        self.assertFalse(guard_file.exists())
+
+        # upload_file in session B is also blocked until profile is read
+        blocked_up = self._tool_call(
+            "upload_file",
+            {"target": "bt-prod-host", "remote_path": str(guard_file), "content": "abc"},
+            session_id=sid_b,
+        )
+        self.assertTrue(blocked_up["isError"], blocked_up)
+        self.assertTrue(blocked_up["data"].get("profile_guard_blocked"))
+
+        # Now session B reads the profile
+        got_prof = self._tool_call("get_target_profile", {"target": "bt-prod-host"}, session_id=sid_b)
+        self.assertFalse(got_prof["isError"], got_prof)
+        self.assertEqual(got_prof["data"]["data"]["panel"], "宝塔面板")
+
+        # After reading profile, write command succeeds in session B
+        allowed_b = self._tool_call(
+            "exec_cmd",
+            {"target": "bt-prod-host", "cmd": write_cmd},
+            session_id=sid_b,
+        )
+        self.assertFalse(allowed_b["isError"], allowed_b)
+        self.assertTrue(guard_file.is_file())
+
+        # Web Console /api/admin/exec is recorded with source='web' and never blocked by MCP session guard
+        web_st, _, web_body = self._http(
+            "/api/admin/exec",
+            method="POST",
+            body=json.dumps({"target": "bt-prod-host", "cmd": "echo from_web_console"}).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.admin_token}",
+                "Content-Type": "application/json",
+            },
+        )
+        self.assertEqual(web_st, 200, web_body)
+        self.assertIn("from_web_console", json.loads(web_body.decode("utf-8"))["stdout"])
+
+        # 3) Inspect read-only audit logs and profile via Admin Web APIs
+        logs_st, _, logs_body = self._http(
+            f"/api/admin/targets/logs?target={agent_id}&limit=50",
+            headers={"Authorization": f"Bearer {self.admin_token}"},
+        )
+        self.assertEqual(logs_st, 200, logs_body)
+        logs_json = json.loads(logs_body.decode("utf-8"))
+        self.assertTrue(logs_json["ok"])
+        self.assertTrue(logs_json["has_profile"])
+        logs = logs_json["logs"]
+        self.assertGreaterEqual(len(logs), 6)
+        # Newest entry is the Web Console command
+        self.assertEqual(logs[0]["source"], "web")
+        self.assertEqual(logs[0]["action"], "exec_cmd")
+        self.assertIn("from_web_console", logs[0]["response"]["stdout"])
+        # Guard-blocked MCP entry is visible in audit logs
+        guard_entries = [x for x in logs if x["status"] == "profile_guard_blocked"]
+        self.assertGreaterEqual(len(guard_entries), 2)
+        self.assertEqual(guard_entries[0]["source"], "mcp")
+
+        # Source filter works
+        mcp_only_st, _, mcp_only_body = self._http(
+            f"/api/admin/targets/logs?target={agent_id}&source=mcp",
+            headers={"Authorization": f"Bearer {self.admin_token}"},
+        )
+        self.assertEqual(mcp_only_st, 200)
+        mcp_logs = json.loads(mcp_only_body.decode("utf-8"))["logs"]
+        self.assertTrue(all(x["source"] == "mcp" for x in mcp_logs))
+
+        # Disconnect target -> offline host logs & profile remain queryable via Admin API
+        disc = self._tool_call("disconnect_target", {"target": "bt-prod-host"}, session_id=sid_b)
+        self.assertFalse(disc["isError"], disc)
+        off_logs_st, _, off_logs_body = self._http(
+            f"/api/admin/targets/logs?target={agent_id}",
+            headers={"Authorization": f"Bearer {self.admin_token}"},
+        )
+        self.assertEqual(off_logs_st, 200, off_logs_body)
+        self.assertEqual(json.loads(off_logs_body.decode("utf-8"))["status"], "offline")
+
+        prof_st, _, prof_body = self._http(
+            f"/api/admin/targets/profile?target={agent_id}",
+            headers={"Authorization": f"Bearer {self.admin_token}"},
+        )
+        self.assertEqual(prof_st, 200, prof_body)
+        prof_json = json.loads(prof_body.decode("utf-8"))
+        self.assertTrue(prof_json["exists"])
+        self.assertEqual(prof_json["data"]["panel"], "宝塔面板")
+
+        # Web Console HTML includes read-only log & profile viewer modal
+        ui_st, _, ui_body = self._http("/")
+        self.assertEqual(ui_st, 200)
+        ui_html = ui_body.decode("utf-8")
+        self.assertIn("targetLogModal", ui_html)
+        self.assertIn("data-view-logs", ui_html)
+        self.assertIn("/api/admin/targets/logs", ui_html)
+        self.assertIn("/api/admin/targets/profile", ui_html)
 
 
 if __name__ == "__main__":

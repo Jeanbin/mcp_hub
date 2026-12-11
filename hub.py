@@ -48,6 +48,12 @@ MAX_RELEASE_ARCHIVE_BYTES = 50 * 1024 * 1024
 STREAM_CHUNK_SIZE = 65536
 STAGED_FILE_TTL_SECONDS = 600
 MAX_STAGED_FILE_BYTES = max(1, int(os.environ.get("OPS_HUB_MAX_UPLOAD_MB", "512") or "512")) * 1024 * 1024
+MAX_PROFILE_DATA_BYTES = 128 * 1024
+MAX_PROFILES_COUNT = 1000
+MAX_PROFILE_DEPTH = 16
+MAX_TARGET_LOGS_PER_HOST = 200
+MAX_TARGET_LOG_HOSTS = 500
+MAX_AUDIT_TEXT_CHARS = 16384
 
 UPDATE_FILES = [
     "hub.py",
@@ -131,6 +137,128 @@ def normalize_target_name(hostname: str, explicit_name: str = "") -> str:
 
     cleaned = SAFE_NAME_RE.sub("-", host).strip("-.")
     return cleaned or "target"
+
+
+_GENERIC_HOSTNAMES = frozenset({"", "unknown", "localhost", "localhost.localdomain"})
+
+
+def compute_profile_key(hostname: str, fallback_name: str = "") -> str:
+    """Compute a stable host-level key across reconnects and K8s Pod restarts."""
+    host = (hostname or "").strip()
+    if host and host.lower() not in _GENERIC_HOSTNAMES:
+        return normalize_target_name(host, "")
+    fb = (fallback_name or "").strip()
+    if fb:
+        return normalize_target_name("", fb)
+    return "target"
+
+
+def _validate_profile_data(data: Any, depth: int = 0) -> str | None:
+    if depth > MAX_PROFILE_DEPTH:
+        return f"profile data exceeds maximum nesting depth ({MAX_PROFILE_DEPTH})"
+    if data is None or isinstance(data, (bool, int, float, str)):
+        return None
+    if isinstance(data, list):
+        for item in data:
+            err = _validate_profile_data(item, depth + 1)
+            if err:
+                return err
+        return None
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if not isinstance(k, str) or not k.strip():
+                return "profile object keys must be non-empty strings"
+            err = _validate_profile_data(v, depth + 1)
+            if err:
+                return err
+        return None
+    return f"unsupported value type in profile data: {type(data).__name__}"
+
+
+def _deep_merge_profile_dict(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge patch into base. Keys mapped to None are removed."""
+    result = dict(base)
+    for k, v in patch.items():
+        if v is None:
+            result.pop(k, None)
+        elif isinstance(v, dict) and isinstance(result.get(k), dict):
+            result[k] = _deep_merge_profile_dict(result[k], v)
+        else:
+            result[k] = v
+    return result
+
+
+def _strip_none_profile_values(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_none_profile_values(v) for k, v in obj.items() if v is not None}
+    if isinstance(obj, list):
+        return [_strip_none_profile_values(v) for v in obj]
+    return obj
+
+
+def _delete_profile_key_path(data: dict[str, Any], key_path: str) -> bool:
+    """Delete an exact top-level key or dot-separated nested key path."""
+    kp = (key_path or "").strip()
+    if not kp:
+        return False
+    if kp in data:
+        del data[kp]
+        return True
+    parts = [p for p in kp.split(".") if p]
+    if len(parts) < 2:
+        return False
+    cur: Any = data
+    for p in parts[:-1]:
+        if not isinstance(cur, dict) or p not in cur:
+            return False
+        cur = cur[p]
+    if isinstance(cur, dict) and parts[-1] in cur:
+        del cur[parts[-1]]
+        return True
+    return False
+
+
+def _summarize_profile_data(data: dict[str, Any], max_chars: int = 240) -> str:
+    """Generate a compact human/LLM-readable preview of arbitrary profile JSON."""
+    if not isinstance(data, dict) or not data:
+        return ""
+    parts: list[str] = []
+    priority_keys = ("summary", "panel", "deploy_mode", "managed_by", "warnings", "注意事项", "notes")
+    seen: set[str] = set()
+    for k in priority_keys:
+        if k in data and data[k] not in (None, "", [], {}):
+            seen.add(k)
+            val = data[k]
+            if isinstance(val, str):
+                text = val.strip().replace("\n", " ")
+            elif isinstance(val, list):
+                text = "; ".join(str(x).strip().replace("\n", " ") for x in val[:3] if x not in (None, ""))
+            elif isinstance(val, dict):
+                text = ", ".join(list(val.keys())[:5])
+            else:
+                text = str(val)
+            if text:
+                parts.append(f"{k}={text[:90]}")
+    other_keys = [k for k in data.keys() if k not in seen]
+    if other_keys:
+        shown = ", ".join(other_keys[:8])
+        if len(other_keys) > 8:
+            shown += f" (+{len(other_keys) - 8})"
+        parts.append(f"keys=[{shown}]")
+    summary = " | ".join(parts)
+    if len(summary) > max_chars:
+        summary = summary[: max_chars - 3] + "..."
+    return summary
+
+
+def _truncate_audit_text(text: Any, max_chars: int = MAX_AUDIT_TEXT_CHARS) -> str:
+    if text is None:
+        return ""
+    s = str(text)
+    if len(s) <= max_chars:
+        return s
+    omitted = len(s) - max_chars
+    return f"{s[:max_chars]}\n... (truncated {omitted} chars)"
 
 
 def validate_command(cmd: str) -> str | None:
@@ -2528,6 +2656,7 @@ class HubState:
         tls_enabled: bool = False,
         tunnel_manager: CloudflareTunnelManager | None = None,
         codes_file: Path | str | None = None,
+        profiles_file: Path | str | None = None,
     ) -> None:
         self.token = token
         self.public_url = public_url.rstrip("/")
@@ -2546,9 +2675,13 @@ class HubState:
         self.github_api_base = (github_api_base or "").strip()
         self.install_dir = (install_dir or BASE_DIR).resolve()
         self.codes_file: Path | None = Path(codes_file).resolve() if codes_file else None
+        self.profiles_file: Path | None = Path(profiles_file).resolve() if profiles_file else None
         self.started_at = time.time()
         self.join_codes: dict[str, dict[str, Any]] = {}
         self.host_aliases: dict[str, str] = {}
+        self.target_profiles: dict[str, dict[str, Any]] = {}
+        self.target_logs: dict[str, deque[dict[str, Any]]] = {}
+        self.session_read_profiles: dict[str, set[str]] = {}
         self.agents: dict[str, AgentRecord] = {}
         self.mcp_sessions: dict[str, dict[str, Any]] = {}
         self.sse_sessions: dict[str, queue.Queue[tuple[str, str]]] = {}
@@ -2556,6 +2689,7 @@ class HubState:
         self.staged_files: dict[str, dict[str, Any]] = {}
         self.upload_grants: dict[str, dict[str, Any]] = {}
         self._load_persisted_codes()
+        self._load_persisted_profiles()
 
     def set_tunnel_public_url(self, url: str) -> None:
         with self.lock:
@@ -2750,6 +2884,436 @@ class HubState:
             os.replace(tmp_path, self.codes_file)
         except OSError as exc:
             sys.stderr.write(f"[{SERVER_NAME}] Warning: failed to persist join codes to {self.codes_file}: {exc}\n")
+
+    def _load_persisted_profiles(self) -> None:
+        if self.profiles_file is None or not self.profiles_file.is_file():
+            return
+        try:
+            raw = json.loads(self.profiles_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            sys.stderr.write(f"[{SERVER_NAME}] Warning: failed to load persisted profiles from {self.profiles_file}: {exc}\n")
+            return
+        items = raw.get("profiles") if isinstance(raw, dict) else None
+        if not isinstance(items, dict):
+            return
+        now = time.time()
+        with self.lock:
+            for raw_key, entry in items.items():
+                hk = str(raw_key or "").strip()
+                if not hk or not isinstance(entry, dict):
+                    continue
+                data_obj = entry.get("data")
+                if not isinstance(data_obj, dict) or not data_obj:
+                    continue
+                if _validate_profile_data(data_obj) is not None:
+                    continue
+                names = entry.get("target_names")
+                clean_names = [str(x).strip() for x in names if str(x).strip()][-20:] if isinstance(names, list) else []
+                self.target_profiles[hk] = {
+                    "host_key": hk,
+                    "hostname": str(entry.get("hostname") or "").strip(),
+                    "target_names": clean_names,
+                    "os": str(entry.get("os") or "").strip(),
+                    "data": data_obj,
+                    "created_at": float(entry.get("created_at") or now),
+                    "updated_at": float(entry.get("updated_at") or now),
+                    "updated_by": str(entry.get("updated_by") or "mcp").strip() or "mcp",
+                }
+                if len(self.target_profiles) >= MAX_PROFILES_COUNT:
+                    break
+
+    def _save_persisted_profiles_locked(self) -> None:
+        if self.profiles_file is None:
+            return
+        payload = json.dumps(
+            {"version": 1, "profiles": self.target_profiles},
+            ensure_ascii=False,
+            indent=2,
+        ).encode("utf-8")
+        try:
+            self.profiles_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.profiles_file.with_name(f".{self.profiles_file.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+            tmp_path.write_bytes(payload)
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+            os.replace(tmp_path, self.profiles_file)
+        except OSError as exc:
+            sys.stderr.write(f"[{SERVER_NAME}] Warning: failed to persist target profiles to {self.profiles_file}: {exc}\n")
+
+    def _resolve_target_any_locked(
+        self,
+        target: str,
+    ) -> tuple[AgentRecord | None, str, str, str | None]:
+        """Resolve online agent, offline agent, or persisted profile/log host_key."""
+        key = (target or "").strip()
+        if not key:
+            return None, "", "", "target is required"
+
+        # 1) Online agent resolution (exact agent_id, name, unique IP)
+        ag, _ = self._resolve_target_locked(key)
+        if ag is not None:
+            hk = compute_profile_key(ag.hostname, ag.name)
+            return ag, hk, ag.name, None
+
+        # 2) Offline agent resolution (agent_id, name, hostname, unique IP)
+        if key in self.agents:
+            off_ag = self.agents[key]
+            return off_ag, compute_profile_key(off_ag.hostname, off_ag.name), off_ag.name, None
+
+        name_matches = [a for a in self.agents.values() if a.name == key]
+        if name_matches:
+            name_matches.sort(key=lambda a: a.registered_at, reverse=True)
+            off_ag = name_matches[0]
+            return off_ag, compute_profile_key(off_ag.hostname, off_ag.name), off_ag.name, None
+
+        host_matches = [
+            a for a in self.agents.values()
+            if a.hostname == key or compute_profile_key(a.hostname, a.name) == key
+        ]
+        if host_matches:
+            host_matches.sort(key=lambda a: a.registered_at, reverse=True)
+            off_ag = host_matches[0]
+            return off_ag, compute_profile_key(off_ag.hostname, off_ag.name), off_ag.name, None
+
+        norm_ip = self._normalize_ip_key(key)
+        if norm_ip:
+            ip_matches = [a for a in self.agents.values() if self._normalize_ip_key(a.remote_ip) == norm_ip]
+            if len(ip_matches) == 1:
+                off_ag = ip_matches[0]
+                return off_ag, compute_profile_key(off_ag.hostname, off_ag.name), off_ag.name, None
+
+        # 3) Persisted profile / audit log host_key or historical target_name
+        norm_key = normalize_target_name(key, "")
+        for cand in (key, norm_key):
+            if cand in self.target_profiles:
+                prof = self.target_profiles[cand]
+                names = prof.get("target_names") or []
+                disp = names[-1] if names else cand
+                return None, cand, disp, None
+            if cand in self.target_logs:
+                return None, cand, cand, None
+
+        for hk, prof in self.target_profiles.items():
+            names = prof.get("target_names") or []
+            if key in names or (prof.get("hostname") and prof.get("hostname") == key):
+                disp = names[-1] if names else hk
+                return None, hk, disp, None
+
+        return None, "", "", f"target '{key}' not found (no online/offline agent or saved profile matched)"
+
+    def get_target_profile(self, target: str) -> dict[str, Any]:
+        with self.lock:
+            ag, host_key, display_name, err = self._resolve_target_any_locked(target)
+            if err or not host_key:
+                return {"ok": False, "error": err or "target not found"}
+            prof = self.target_profiles.get(host_key)
+            if prof is None:
+                return {
+                    "ok": True,
+                    "exists": False,
+                    "target": display_name,
+                    "agent_id": ag.agent_id if ag else "",
+                    "host_key": host_key,
+                    "hostname": ag.hostname if ag else "",
+                    "os": ag.os_info if ag else "",
+                    "data": {},
+                    "updated_at": None,
+                }
+            return {
+                "ok": True,
+                "exists": True,
+                "target": display_name,
+                "agent_id": ag.agent_id if ag else "",
+                "host_key": host_key,
+                "hostname": prof.get("hostname") or (ag.hostname if ag else ""),
+                "target_names": list(prof.get("target_names") or []),
+                "os": prof.get("os") or (ag.os_info if ag else ""),
+                "data": json.loads(json.dumps(prof["data"], ensure_ascii=False)),
+                "summary": _summarize_profile_data(prof["data"]),
+                "created_at": prof.get("created_at"),
+                "updated_at": prof.get("updated_at"),
+                "updated_by": prof.get("updated_by", "mcp"),
+            }
+
+    def upsert_target_profile(
+        self,
+        target: str,
+        data: Any,
+        mode: str = "merge",
+        updated_by: str = "mcp",
+    ) -> dict[str, Any]:
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "data must be a JSON object"}
+        val_err = _validate_profile_data(data)
+        if val_err:
+            return {"ok": False, "error": val_err}
+
+        norm_mode = (mode or "merge").strip().lower()
+        if norm_mode not in ("merge", "replace"):
+            return {"ok": False, "error": "mode must be 'merge' or 'replace'"}
+
+        with self.lock:
+            ag, host_key, display_name, err = self._resolve_target_any_locked(target)
+            if err or not host_key:
+                return {"ok": False, "error": err or "target not found"}
+
+            now = time.time()
+            existing = self.target_profiles.get(host_key)
+            base_data = existing["data"] if existing else {}
+            if norm_mode == "replace":
+                merged = _strip_none_profile_values(data)
+            else:
+                merged = _deep_merge_profile_dict(base_data, data)
+
+            if not isinstance(merged, dict) or not merged:
+                # If all keys were removed via null values, remove profile cleanly
+                existed = host_key in self.target_profiles
+                self.target_profiles.pop(host_key, None)
+                if existed:
+                    self._save_persisted_profiles_locked()
+                return {
+                    "ok": True,
+                    "exists": False,
+                    "deleted": existed,
+                    "target": display_name,
+                    "agent_id": ag.agent_id if ag else "",
+                    "host_key": host_key,
+                    "data": {},
+                    "updated_at": now,
+                }
+
+            encoded_len = len(json.dumps(merged, ensure_ascii=False).encode("utf-8"))
+            if encoded_len > MAX_PROFILE_DATA_BYTES:
+                return {
+                    "ok": False,
+                    "error": f"profile data too large ({encoded_len} bytes; limit {MAX_PROFILE_DATA_BYTES} bytes)",
+                }
+
+            target_names = list(existing.get("target_names") or []) if existing else []
+            if display_name and display_name not in target_names:
+                target_names.append(display_name)
+                target_names = target_names[-20:]
+
+            entry = {
+                "host_key": host_key,
+                "hostname": (ag.hostname if ag and ag.hostname else (existing.get("hostname", "") if existing else "")),
+                "target_names": target_names,
+                "os": (ag.os_info if ag and ag.os_info else (existing.get("os", "") if existing else "")),
+                "data": merged,
+                "created_at": existing["created_at"] if existing else now,
+                "updated_at": now,
+                "updated_by": updated_by or "mcp",
+            }
+            self.target_profiles[host_key] = entry
+            while len(self.target_profiles) > MAX_PROFILES_COUNT:
+                oldest_hk = min(self.target_profiles.items(), key=lambda kv: kv[1].get("updated_at", 0.0))[0]
+                if oldest_hk == host_key:
+                    break
+                del self.target_profiles[oldest_hk]
+            self._save_persisted_profiles_locked()
+
+            return {
+                "ok": True,
+                "exists": True,
+                "target": display_name,
+                "agent_id": ag.agent_id if ag else "",
+                "host_key": host_key,
+                "mode": norm_mode,
+                "summary": _summarize_profile_data(merged),
+                "data": json.loads(json.dumps(merged, ensure_ascii=False)),
+                "updated_at": now,
+                "updated_by": entry["updated_by"],
+            }
+
+    def delete_target_profile(
+        self,
+        target: str,
+        keys: list[str] | None = None,
+    ) -> dict[str, Any]:
+        with self.lock:
+            ag, host_key, display_name, err = self._resolve_target_any_locked(target)
+            if err or not host_key:
+                return {"ok": False, "error": err or "target not found"}
+            existing = self.target_profiles.get(host_key)
+            if existing is None:
+                return {
+                    "ok": True,
+                    "deleted": False,
+                    "exists": False,
+                    "target": display_name,
+                    "host_key": host_key,
+                    "message": "no profile saved for this target",
+                }
+
+            if not keys:
+                del self.target_profiles[host_key]
+                self._save_persisted_profiles_locked()
+                return {
+                    "ok": True,
+                    "deleted": True,
+                    "exists": False,
+                    "target": display_name,
+                    "host_key": host_key,
+                }
+
+            data_copy = json.loads(json.dumps(existing["data"], ensure_ascii=False))
+            removed_keys: list[str] = []
+            for k in keys:
+                ks = str(k or "").strip()
+                if ks and _delete_profile_key_path(data_copy, ks):
+                    removed_keys.append(ks)
+
+            if not data_copy:
+                del self.target_profiles[host_key]
+                self._save_persisted_profiles_locked()
+                return {
+                    "ok": True,
+                    "deleted": True,
+                    "exists": False,
+                    "removed_keys": removed_keys,
+                    "target": display_name,
+                    "host_key": host_key,
+                    "data": {},
+                }
+
+            if removed_keys:
+                existing["data"] = data_copy
+                existing["updated_at"] = time.time()
+                self._save_persisted_profiles_locked()
+            return {
+                "ok": True,
+                "deleted": bool(removed_keys),
+                "exists": True,
+                "removed_keys": removed_keys,
+                "target": display_name,
+                "host_key": host_key,
+                "summary": _summarize_profile_data(existing["data"]),
+                "data": json.loads(json.dumps(existing["data"], ensure_ascii=False)),
+            }
+
+    def has_target_profile(self, host_key: str) -> bool:
+        with self.lock:
+            prof = self.target_profiles.get(host_key)
+            return bool(prof and isinstance(prof.get("data"), dict) and prof["data"])
+
+    def get_profile_summary_by_key(self, host_key: str) -> str:
+        with self.lock:
+            prof = self.target_profiles.get(host_key)
+            if not prof:
+                return ""
+            return _summarize_profile_data(prof.get("data") or {})
+
+    def _session_bucket_key(self, session_id: str) -> str:
+        sid = (session_id or "").strip()
+        return sid if sid else "__default__"
+
+    def reset_session_profile_reads(self, session_id: str) -> None:
+        with self.lock:
+            self.session_read_profiles[self._session_bucket_key(session_id)] = set()
+            while len(self.session_read_profiles) > 500:
+                oldest = next(iter(self.session_read_profiles))
+                if oldest == "__default__":
+                    break
+                del self.session_read_profiles[oldest]
+
+    def mark_session_profile_read(self, session_id: str, host_key: str) -> None:
+        if not host_key:
+            return
+        with self.lock:
+            bucket = self._session_bucket_key(session_id)
+            s = self.session_read_profiles.setdefault(bucket, set())
+            s.add(host_key)
+
+    def has_session_read_profile(self, session_id: str, host_key: str) -> bool:
+        if not host_key:
+            return True
+        with self.lock:
+            bucket = self._session_bucket_key(session_id)
+            return host_key in self.session_read_profiles.get(bucket, set())
+
+    def record_target_log(
+        self,
+        *,
+        host_key: str,
+        target: str,
+        agent_id: str,
+        source: str,
+        action: str,
+        ok: bool,
+        status: str,
+        duration_ms: int,
+        request: dict[str, Any],
+        response: dict[str, Any],
+    ) -> dict[str, Any]:
+        hk = (host_key or "").strip() or normalize_target_name("", target)
+        entry = {
+            "log_id": f"log_{secrets.token_hex(6)}",
+            "ts": time.time(),
+            "source": (source or "mcp").strip().lower(),
+            "action": str(action or ""),
+            "target": str(target or hk),
+            "agent_id": str(agent_id or ""),
+            "host_key": hk,
+            "ok": bool(ok),
+            "status": str(status or ("ok" if ok else "error")),
+            "duration_ms": max(0, int(duration_ms)),
+            "request": request,
+            "response": response,
+        }
+        with self.lock:
+            dq = self.target_logs.get(hk)
+            if dq is None:
+                dq = deque(maxlen=MAX_TARGET_LOGS_PER_HOST)
+                self.target_logs[hk] = dq
+                while len(self.target_logs) > MAX_TARGET_LOG_HOSTS:
+                    oldest_key = next(iter(self.target_logs))
+                    if oldest_key == hk:
+                        break
+                    del self.target_logs[oldest_key]
+            dq.append(entry)
+        return entry
+
+    def get_target_logs(
+        self,
+        target: str,
+        limit: int = 100,
+        source: str = "",
+        action: str = "",
+    ) -> dict[str, Any]:
+        lim = max(1, min(MAX_TARGET_LOGS_PER_HOST, int(limit or 100)))
+        src_filter = (source or "").strip().lower()
+        act_filter = (action or "").strip().lower()
+        with self.lock:
+            ag, host_key, display_name, err = self._resolve_target_any_locked(target)
+            if err or not host_key:
+                return {"ok": False, "error": err or "target not found"}
+            dq = self.target_logs.get(host_key)
+            all_items = list(dq) if dq else []
+            all_items.reverse()  # newest first
+            filtered: list[dict[str, Any]] = []
+            for item in all_items:
+                if src_filter and item.get("source") != src_filter:
+                    continue
+                if act_filter and item.get("action") != act_filter:
+                    continue
+                filtered.append(item)
+                if len(filtered) >= lim:
+                    break
+            return {
+                "ok": True,
+                "target": display_name,
+                "agent_id": ag.agent_id if ag else "",
+                "status": ("online" if ag.is_online(self.offline_after) else "offline") if ag else "offline",
+                "hostname": ag.hostname if ag else (self.target_profiles.get(host_key, {}).get("hostname", "")),
+                "host_key": host_key,
+                "has_profile": self.has_target_profile(host_key),
+                "total": len(all_items),
+                "count": len(filtered),
+                "logs": filtered,
+            }
 
     @staticmethod
     def _join_code_status(meta: dict[str, Any], now: float | None = None) -> str:
@@ -3098,7 +3662,16 @@ class HubState:
             items = []
             for ag in self.agents.values():
                 if include_offline or ag.is_online(self.offline_after):
-                    items.append(ag.to_summary(self.offline_after))
+                    summary = ag.to_summary(self.offline_after)
+                    hk = compute_profile_key(ag.hostname, ag.name)
+                    prof = self.target_profiles.get(hk)
+                    has_prof = bool(prof and isinstance(prof.get("data"), dict) and prof["data"])
+                    summary["profile_key"] = hk
+                    summary["has_profile"] = has_prof
+                    summary["profile_updated_at"] = prof.get("updated_at") if has_prof else None
+                    summary["profile_summary"] = _summarize_profile_data(prof["data"]) if has_prof else ""
+                    summary["log_count"] = len(self.target_logs.get(hk, ()))
+                    items.append(summary)
             items.sort(key=lambda x: (0 if x["status"] == "online" else 1, x["name"]))
             return items
 
@@ -3368,6 +3941,7 @@ class HubState:
                 "online_targets": online_targets,
                 "offline_targets": total_targets - online_targets,
                 "total_targets": total_targets,
+                "profiles_count": len(self.target_profiles),
                 "code_counts": code_counts,
                 "mcp_sessions": len(self.mcp_sessions),
                 "sse_sessions": len(self.sse_sessions),
@@ -3866,7 +4440,10 @@ MCP_TOOLS = [
     },
     {
         "name": "list_targets",
-        "description": "List connected TKE containers, Linux servers, and Windows machines currently registered with the Hub.",
+        "description": (
+            "List connected TKE containers, Linux servers, and Windows machines currently registered with the Hub, "
+            "including whether each target has a saved environment profile (has_profile, profile_summary)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3881,7 +4458,10 @@ MCP_TOOLS = [
     },
     {
         "name": "exec_cmd",
-        "description": "Execute a shell command on a connected target (POSIX /bin/sh on Linux, PowerShell on Windows).",
+        "description": (
+            "Execute a shell command on a connected target (POSIX /bin/sh on Linux, PowerShell on Windows). "
+            "If the target has a saved environment profile (has_profile=true), call get_target_profile first before running write/restart commands."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -4115,6 +4695,76 @@ MCP_TOOLS = [
         },
     },
     {
+        "name": "get_target_profile",
+        "description": (
+            "Read the saved free-form environment profile for a target host/container (project directories, deployment panel/process manager such as Baota/systemd/docker/pm2, dependencies, restart rules, and caveats). "
+            "Allowed in readonly mode and persisted across reconnects and Hub restarts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Target logical name, agent_id, unique remote IP, or saved host_key.",
+                },
+            },
+            "required": ["target"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "upsert_target_profile",
+        "description": (
+            "Save or update the free-form environment profile for a target host/container. "
+            "No fixed schema: store any JSON keys/nested objects you find useful (e.g. panel, projects, paths, dependencies, restart_rules, warnings, notes). "
+            "Defaults to deep-merge (pass null for a key to remove it). Allowed in readonly mode."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Target logical name, agent_id, unique remote IP, or saved host_key.",
+                },
+                "data": {
+                    "type": "object",
+                    "description": "Arbitrary JSON object with any keys/structures to remember for this host.",
+                },
+                "mode": {
+                    "type": "string",
+                    "description": "'merge' (default, deep-merge into existing profile; null deletes a key) or 'replace' (overwrite whole profile).",
+                    "enum": ["merge", "replace"],
+                    "default": "merge",
+                },
+            },
+            "required": ["target", "data"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "delete_target_profile",
+        "description": (
+            "Delete specific keys (supports dot-notation paths) from a target's environment profile, or delete the entire profile when keys is omitted. "
+            "Allowed in readonly mode."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Target logical name, agent_id, unique remote IP, or saved host_key.",
+                },
+                "keys": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of top-level keys or dot paths (e.g. ['projects.old-api']) to remove. Omit to delete the whole profile.",
+                },
+            },
+            "required": ["target"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "check_hub_update",
         "description": "Check GitHub Releases for a newer version of Ops MCP Hub.",
         "inputSchema": {
@@ -4166,7 +4816,45 @@ def _build_join_commands(hub_url: str, code: str, name_override: str, idle_minut
     return {"wget": wget_cmd, "curl": curl_cmd, "powershell": ps_cmd}
 
 
-def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str) -> dict[str, Any]:
+def _check_profile_guard(
+    state: HubState,
+    ag: AgentRecord,
+    session_id: str,
+    source: str,
+    action: str,
+) -> dict[str, Any] | None:
+    """Require MCP sessions to read a target's existing profile once before mutating actions."""
+    if source != "mcp":
+        return None
+    hk = compute_profile_key(ag.hostname, ag.name)
+    if not state.has_target_profile(hk):
+        return None
+    if state.has_session_read_profile(session_id, hk):
+        return None
+    summary = state.get_profile_summary_by_key(hk)
+    return {
+        "ok": False,
+        "profile_guard_blocked": True,
+        "target": ag.name,
+        "agent_id": ag.agent_id,
+        "host_key": hk,
+        "profile_summary": summary,
+        "error": (
+            f"[PROFILE GUARD] Target '{ag.name}' has a saved environment profile that has not been read in this session yet. "
+            f"Call get_target_profile(target='{ag.name}') first to review deployment/restart rules before running {action}."
+            + (f" Summary: {summary}" if summary else "")
+        ),
+    }
+
+
+def call_mcp_tool(
+    state: HubState,
+    name: str,
+    args: dict[str, Any],
+    hub_url: str,
+    session_id: str = "",
+    source: str = "mcp",
+) -> dict[str, Any]:
     if name == "create_join_command":
         permanent = _parse_bool_value(args.get("permanent", False))
         try:
@@ -4205,21 +4893,54 @@ def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str
         })
 
     if name == "exec_cmd":
+        t0 = time.time()
         target = str(args.get("target") or "")
         cmd = str(args.get("cmd") or "")
-        deny_reason = validate_command(cmd)
-        if deny_reason:
-            return _tool_result({"ok": False, "error": deny_reason}, is_error=True)
+        cwd = str(args.get("cwd") or "")
+        req_meta = {"cmd": cmd, "cwd": cwd}
 
         ag, err = state.resolve_target(target)
+        hk = compute_profile_key(ag.hostname, ag.name) if ag is not None else ""
+
+        deny_reason = validate_command(cmd)
+        if deny_reason:
+            if ag is not None:
+                state.record_target_log(
+                    host_key=hk,
+                    target=ag.name,
+                    agent_id=ag.agent_id,
+                    source=source,
+                    action="exec_cmd",
+                    ok=False,
+                    status="denied",
+                    duration_ms=int((time.time() - t0) * 1000),
+                    request=req_meta,
+                    response={"error": deny_reason},
+                )
+            return _tool_result({"ok": False, "error": deny_reason}, is_error=True)
+
+        ro_reason = validate_readonly_command(cmd, target_os=ag.os_info if ag is not None else "")
         if state.readonly:
-            ro_reason = validate_readonly_command(cmd, target_os=ag.os_info if ag is not None else "")
             if ro_reason:
+                ro_err = f"[READONLY MODE] {ro_reason}. Switch Hub to read-write mode in Web Console to run write commands."
+                if ag is not None:
+                    state.record_target_log(
+                        host_key=hk,
+                        target=ag.name,
+                        agent_id=ag.agent_id,
+                        source=source,
+                        action="exec_cmd",
+                        ok=False,
+                        status="readonly_blocked",
+                        duration_ms=int((time.time() - t0) * 1000),
+                        request=req_meta,
+                        response={"error": ro_err},
+                    )
                 return _tool_result(
                     {
                         "ok": False,
                         "readonly_blocked": True,
-                        "error": f"[READONLY MODE] {ro_reason}. Switch Hub to read-write mode in Web Console to run write commands.",
+                        "error": ro_err,
                     },
                     is_error=True,
                 )
@@ -4227,9 +4948,25 @@ def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str
         if err or ag is None:
             return _tool_result({"ok": False, "error": err}, is_error=True)
 
+        if ro_reason is not None:
+            guard_err = _check_profile_guard(state, ag, session_id, source, "exec_cmd")
+            if guard_err is not None:
+                state.record_target_log(
+                    host_key=hk,
+                    target=ag.name,
+                    agent_id=ag.agent_id,
+                    source=source,
+                    action="exec_cmd",
+                    ok=False,
+                    status="profile_guard_blocked",
+                    duration_ms=int((time.time() - t0) * 1000),
+                    request=req_meta,
+                    response={"error": guard_err["error"]},
+                )
+                return _tool_result(guard_err, is_error=True)
+
         timeout_s = max(1, min(120, int(args.get("timeout_seconds", 30))))
         max_bytes = max(512, min(262144, int(args.get("max_bytes", 32768))))
-        cwd = str(args.get("cwd") or "")
         res = state.dispatch_task(
             ag,
             "exec_cmd",
@@ -4242,9 +4979,35 @@ def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str
             wait_timeout=timeout_s + 10.0,
         )
         is_err = not bool(res.get("ok", False))
-        return _tool_result({"target": ag.name, "agent_id": ag.agent_id, **res}, is_error=is_err)
+        state.record_target_log(
+            host_key=hk,
+            target=ag.name,
+            agent_id=ag.agent_id,
+            source=source,
+            action="exec_cmd",
+            ok=not is_err,
+            status="ok" if not is_err else "error",
+            duration_ms=int((time.time() - t0) * 1000),
+            request=req_meta,
+            response={
+                "exit_code": res.get("exit_code"),
+                "stdout": _truncate_audit_text(res.get("stdout", "")),
+                "stderr": _truncate_audit_text(res.get("stderr", "")),
+                "error": _truncate_audit_text(res.get("error", "")),
+                "truncated": bool(res.get("truncated", False)),
+            },
+        )
+        out_payload: dict[str, Any] = {"target": ag.name, "agent_id": ag.agent_id, **res}
+        if source == "mcp" and not is_err and not state.has_target_profile(hk):
+            out_payload["profile_hint"] = (
+                "No environment profile saved for this target yet. After discovering project paths, "
+                "deployment/process manager (e.g. Baota/systemd/docker/pm2), dependencies, or restart caveats, "
+                "call upsert_target_profile to record them for future sessions."
+            )
+        return _tool_result(out_payload, is_error=is_err)
 
     if name == "read_file":
+        t0 = time.time()
         target = str(args.get("target") or "")
         path = str(args.get("path") or "").strip()
         if not path:
@@ -4268,35 +5031,117 @@ def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str
 
         res = state.dispatch_task(ag, "read_file", payload, wait_timeout=25.0)
         is_err = not bool(res.get("ok", False))
+        hk = compute_profile_key(ag.hostname, ag.name)
+        state.record_target_log(
+            host_key=hk,
+            target=ag.name,
+            agent_id=ag.agent_id,
+            source=source,
+            action="read_file",
+            ok=not is_err,
+            status="ok" if not is_err else "error",
+            duration_ms=int((time.time() - t0) * 1000),
+            request={
+                "path": path,
+                "tail_lines": payload.get("tail_lines"),
+                "start_line": payload.get("start_line"),
+                "end_line": payload.get("end_line"),
+                "grep": payload.get("grep", ""),
+            },
+            response={
+                "total_lines": res.get("total_lines"),
+                "returned_lines": res.get("returned_lines"),
+                "content": _truncate_audit_text(res.get("content", "")),
+                "error": _truncate_audit_text(res.get("error", "")),
+                "truncated": bool(res.get("truncated", False)),
+            },
+        )
         return _tool_result({"target": ag.name, "agent_id": ag.agent_id, **res}, is_error=is_err)
 
     if name == "upload_file":
+        t0 = time.time()
+        target = str(args.get("target") or "")
+        remote_path = str(args.get("remote_path") or "").strip()
+        content_str = str(args.get("content") or "")
+        chmod_str = str(args.get("chmod") or "")
+        req_meta = {
+            "remote_path": remote_path,
+            "bytes": len(content_str.encode("utf-8", errors="replace")),
+            "is_base64": bool(args.get("is_base64", False)),
+            "chmod": chmod_str,
+        }
+        ag, err = state.resolve_target(target)
+        hk = compute_profile_key(ag.hostname, ag.name) if ag is not None else ""
+
         if state.readonly:
+            ro_err = "[READONLY MODE] upload_file is disabled while Hub is in readonly mode. Switch Hub to read-write mode in Web Console first."
+            if ag is not None:
+                state.record_target_log(
+                    host_key=hk,
+                    target=ag.name,
+                    agent_id=ag.agent_id,
+                    source=source,
+                    action="upload_file",
+                    ok=False,
+                    status="readonly_blocked",
+                    duration_ms=int((time.time() - t0) * 1000),
+                    request=req_meta,
+                    response={"error": ro_err},
+                )
             return _tool_result(
                 {
                     "ok": False,
                     "readonly_blocked": True,
-                    "error": "[READONLY MODE] upload_file is disabled while Hub is in readonly mode. Switch Hub to read-write mode in Web Console first.",
+                    "error": ro_err,
                 },
                 is_error=True,
             )
-        target = str(args.get("target") or "")
-        remote_path = str(args.get("remote_path") or "").strip()
         if not remote_path:
             return _tool_result({"ok": False, "error": "remote_path is required"}, is_error=True)
 
-        ag, err = state.resolve_target(target)
         if err or ag is None:
             return _tool_result({"ok": False, "error": err}, is_error=True)
 
+        guard_err = _check_profile_guard(state, ag, session_id, source, "upload_file")
+        if guard_err is not None:
+            state.record_target_log(
+                host_key=hk,
+                target=ag.name,
+                agent_id=ag.agent_id,
+                source=source,
+                action="upload_file",
+                ok=False,
+                status="profile_guard_blocked",
+                duration_ms=int((time.time() - t0) * 1000),
+                request=req_meta,
+                response={"error": guard_err["error"]},
+            )
+            return _tool_result(guard_err, is_error=True)
+
         payload = {
             "remote_path": remote_path,
-            "content": str(args.get("content") or ""),
+            "content": content_str,
             "is_base64": bool(args.get("is_base64", False)),
-            "chmod": str(args.get("chmod") or ""),
+            "chmod": chmod_str,
         }
         res = state.dispatch_task(ag, "upload_file", payload, wait_timeout=25.0)
         is_err = not bool(res.get("ok", False))
+        state.record_target_log(
+            host_key=hk,
+            target=ag.name,
+            agent_id=ag.agent_id,
+            source=source,
+            action="upload_file",
+            ok=not is_err,
+            status="ok" if not is_err else "error",
+            duration_ms=int((time.time() - t0) * 1000),
+            request=req_meta,
+            response={
+                "remote_path": res.get("remote_path", remote_path),
+                "bytes_written": res.get("bytes_written"),
+                "error": _truncate_audit_text(res.get("error", "")),
+            },
+        )
         return _tool_result({"target": ag.name, "agent_id": ag.agent_id, **res}, is_error=is_err)
 
     if name == "upload_local_file":
@@ -4326,15 +5171,149 @@ def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str
         )
 
     if name == "push_staged_file":
+        t0 = time.time()
+        target = str(args.get("target") or "")
+        remote_path = str(args.get("remote_path") or "").strip()
+        file_id = str(args.get("file_id") or "").strip()
+        chmod_str = str(args.get("chmod") or "")
+        req_meta = {"file_id": file_id, "remote_path": remote_path, "chmod": chmod_str}
+        ag, _ = state.resolve_target(target)
+        hk = compute_profile_key(ag.hostname, ag.name) if ag is not None else ""
+        if ag is not None and not state.readonly:
+            guard_err = _check_profile_guard(state, ag, session_id, source, "push_staged_file")
+            if guard_err is not None:
+                state.record_target_log(
+                    host_key=hk,
+                    target=ag.name,
+                    agent_id=ag.agent_id,
+                    source=source,
+                    action="push_staged_file",
+                    ok=False,
+                    status="profile_guard_blocked",
+                    duration_ms=int((time.time() - t0) * 1000),
+                    request=req_meta,
+                    response={"error": guard_err["error"]},
+                )
+                return _tool_result(guard_err, is_error=True)
+
         res = state.push_staged_file(
-            file_id=str(args.get("file_id") or "").strip(),
-            target=str(args.get("target") or ""),
-            remote_path=str(args.get("remote_path") or "").strip(),
-            chmod=str(args.get("chmod") or ""),
+            file_id=file_id,
+            target=target,
+            remote_path=remote_path,
+            chmod=chmod_str,
             timeout_seconds=int(args.get("timeout_seconds", 120)),
             keep_staged=bool(args.get("keep_staged", False)),
         )
-        return _tool_result(res, is_error=not bool(res.get("ok", False)))
+        ok_flag = bool(res.get("ok", False))
+        if ag is not None:
+            st = "ok" if ok_flag else ("readonly_blocked" if res.get("readonly_blocked") else "error")
+            state.record_target_log(
+                host_key=hk,
+                target=ag.name,
+                agent_id=ag.agent_id,
+                source=source,
+                action="push_staged_file",
+                ok=ok_flag,
+                status=st,
+                duration_ms=int((time.time() - t0) * 1000),
+                request=req_meta,
+                response={
+                    "remote_path": res.get("remote_path", remote_path),
+                    "bytes_written": res.get("bytes_written"),
+                    "sha256": res.get("sha256", ""),
+                    "error": _truncate_audit_text(res.get("error", "")),
+                },
+            )
+        return _tool_result(res, is_error=not ok_flag)
+
+    if name == "get_target_profile":
+        t0 = time.time()
+        target = str(args.get("target") or "")
+        res = state.get_target_profile(target)
+        ok_flag = bool(res.get("ok", False))
+        if ok_flag and res.get("host_key"):
+            state.mark_session_profile_read(session_id, str(res["host_key"]))
+            state.record_target_log(
+                host_key=str(res["host_key"]),
+                target=str(res.get("target") or target),
+                agent_id=str(res.get("agent_id") or ""),
+                source=source,
+                action="get_target_profile",
+                ok=True,
+                status="ok",
+                duration_ms=int((time.time() - t0) * 1000),
+                request={"target": target},
+                response={
+                    "exists": bool(res.get("exists", False)),
+                    "summary": res.get("summary", ""),
+                },
+            )
+        return _tool_result(res, is_error=not ok_flag)
+
+    if name == "upsert_target_profile":
+        t0 = time.time()
+        target = str(args.get("target") or "")
+        data_obj = args.get("data")
+        mode = str(args.get("mode") or "merge")
+        res = state.upsert_target_profile(
+            target=target,
+            data=data_obj,
+            mode=mode,
+            updated_by=source or "mcp",
+        )
+        ok_flag = bool(res.get("ok", False))
+        if ok_flag and res.get("host_key"):
+            state.mark_session_profile_read(session_id, str(res["host_key"]))
+            state.record_target_log(
+                host_key=str(res["host_key"]),
+                target=str(res.get("target") or target),
+                agent_id=str(res.get("agent_id") or ""),
+                source=source,
+                action="upsert_target_profile",
+                ok=True,
+                status="ok",
+                duration_ms=int((time.time() - t0) * 1000),
+                request={
+                    "target": target,
+                    "mode": mode,
+                    "keys": list(data_obj.keys())[:20] if isinstance(data_obj, dict) else [],
+                },
+                response={
+                    "exists": bool(res.get("exists", False)),
+                    "summary": res.get("summary", ""),
+                },
+            )
+        return _tool_result(res, is_error=not ok_flag)
+
+    if name == "delete_target_profile":
+        t0 = time.time()
+        target = str(args.get("target") or "")
+        raw_keys = args.get("keys")
+        keys_list: list[str] | None = None
+        if raw_keys is not None:
+            if not isinstance(raw_keys, list):
+                return _tool_result({"ok": False, "error": "keys must be an array of strings"}, is_error=True)
+            keys_list = [str(k) for k in raw_keys]
+        res = state.delete_target_profile(target=target, keys=keys_list)
+        ok_flag = bool(res.get("ok", False))
+        if ok_flag and res.get("host_key"):
+            state.record_target_log(
+                host_key=str(res["host_key"]),
+                target=str(res.get("target") or target),
+                agent_id="",
+                source=source,
+                action="delete_target_profile",
+                ok=True,
+                status="ok",
+                duration_ms=int((time.time() - t0) * 1000),
+                request={"target": target, "keys": keys_list or []},
+                response={
+                    "deleted": bool(res.get("deleted", False)),
+                    "exists": bool(res.get("exists", False)),
+                    "removed_keys": res.get("removed_keys", []),
+                },
+            )
+        return _tool_result(res, is_error=not ok_flag)
 
     if name == "rename_target":
         target = str(args.get("target") or "")
@@ -4392,6 +5371,7 @@ def handle_jsonrpc(
     msg: dict[str, Any],
     hub_url: str,
     protocol_version: str = PROTOCOL_VERSION_STREAMABLE,
+    session_id: str = "",
 ) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 request or notification and return response or None."""
     method = msg.get("method")
@@ -4412,6 +5392,7 @@ def handle_jsonrpc(
         return None
 
     if method == "initialize":
+        state.reset_session_profile_reads(session_id)
         client_proto = params.get("protocolVersion") or protocol_version
         chosen_proto = client_proto if client_proto in (PROTOCOL_VERSION_STREAMABLE, PROTOCOL_VERSION_SSE, "2025-06-18") else protocol_version
         return {
@@ -4430,12 +5411,13 @@ def handle_jsonrpc(
                     "Ops MCP Hub manages remote TKE containers, Linux servers, and Windows machines via outbound agents. "
                     "Use create_join_command to generate one-line Linux (wget/curl) and Windows (PowerShell) join commands, "
                     "list_join_codes/renew_join_code/revoke_join_code to inspect, extend (+30m), or revoke join codes, "
-                    "list_targets to inspect online targets (check the 'os' field to know whether a target runs Linux /bin/sh or Windows PowerShell; target accepts logical name, agent_id, or unique remote IP), "
+                    "list_targets to inspect online targets (check 'os' for Linux /bin/sh vs Windows PowerShell, and 'has_profile'/'profile_summary' for saved environment notes; target accepts logical name, agent_id, or unique remote IP), "
+                    "get_target_profile/upsert_target_profile/delete_target_profile to read and maintain free-form per-host environment profiles (project paths, deployment panel/process manager such as Baota/systemd/docker/pm2, dependencies, restart rules, and caveats; ALWAYS call get_target_profile before write/restart commands when has_profile=true, and call upsert_target_profile after discovering or changing host/project deployment details), "
                     "rename_target to assign short memorable names to online hosts (remembered across reconnects), "
                     "exec_cmd/read_file/upload_file/upload_local_file/download_remote_file to troubleshoot or deploy, check_hub_update to check GitHub Releases, "
                     "and disconnect_target when finished."
                     + (
-                        " [READONLY MODE: only read-only diagnostic commands are allowed in exec_cmd and upload_file is disabled; mode can only be switched in Web Console]"
+                        " [READONLY MODE: only read-only diagnostic commands are allowed in exec_cmd and upload_file is disabled; profile tools remain available; mode can only be switched in Web Console]"
                         if state.readonly
                         else ""
                     )
@@ -4458,7 +5440,7 @@ def handle_jsonrpc(
                 "id": req_id,
                 "error": {"code": -32602, "message": "arguments must be an object"},
             }
-        result = call_mcp_tool(state, tool_name, arguments, hub_url)
+        result = call_mcp_tool(state, tool_name, arguments, hub_url, session_id=session_id, source="mcp")
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
     if method in ("resources/list", "resources/templates/list"):
@@ -4676,6 +5658,35 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
                 "count": len(targets),
                 "targets": targets,
             })
+            return
+
+        if path == "/api/admin/targets/logs":
+            if not self._is_admin_authorized(qs):
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            target = (qs.get("target") or [""])[0].strip()
+            source_filter = (qs.get("source") or [""])[0].strip()
+            action_filter = (qs.get("action") or [""])[0].strip()
+            try:
+                limit = int((qs.get("limit") or ["100"])[0])
+            except ValueError:
+                limit = 100
+            res = self.state.get_target_logs(
+                target=target,
+                limit=limit,
+                source=source_filter,
+                action=action_filter,
+            )
+            self._send_json(200 if res.get("ok") else 404, res)
+            return
+
+        if path == "/api/admin/targets/profile":
+            if not self._is_admin_authorized(qs):
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            target = (qs.get("target") or [""])[0].strip()
+            res = self.state.get_target_profile(target)
+            self._send_json(200 if res.get("ok") else 404, res)
             return
 
         if path == "/api/admin/update/check":
@@ -5070,7 +6081,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         data = self._read_admin_json()
         if data is None:
             return
-        tool_res = call_mcp_tool(self.state, tool_name, data, self._public_hub_url())
+        tool_res = call_mcp_tool(self.state, tool_name, data, self._public_hub_url(), source="web")
         payload = json.loads(tool_res["content"][0]["text"])
         self._send_json(400 if tool_res.get("isError") else 200, payload)
 
@@ -5181,6 +6192,9 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         remote_path = (qs.get("remote_path") or [""])[0].strip() or (self.headers.get("X-Remote-Path") or "").strip()
         chmod = (qs.get("chmod") or [""])[0].strip() or (self.headers.get("X-Chmod") or "").strip()
         filename = (qs.get("filename") or [""])[0].strip() or (self.headers.get("X-Filename") or "").strip() or os.path.basename(remote_path)
+        op_source = (self.headers.get("X-Ops-Source") or "").strip().lower() or "web"
+        mcp_sid = (self.headers.get("Mcp-Session-Id") or "").strip()
+        t0 = time.time()
         try:
             timeout_s = max(10, min(600, int((qs.get("timeout_seconds") or ["120"])[0])))
         except ValueError:
@@ -5195,6 +6209,24 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": err or "target not found"}, {"Connection": "close"})
             return
 
+        hk = compute_profile_key(ag.hostname, ag.name)
+        guard_err = _check_profile_guard(self.state, ag, mcp_sid, op_source, "upload_local_file")
+        if guard_err is not None:
+            self.state.record_target_log(
+                host_key=hk,
+                target=ag.name,
+                agent_id=ag.agent_id,
+                source=op_source,
+                action="upload_local_file" if op_source == "mcp" else "upload_stream",
+                ok=False,
+                status="profile_guard_blocked",
+                duration_ms=int((time.time() - t0) * 1000),
+                request={"remote_path": remote_path, "filename": filename, "chmod": chmod},
+                response={"error": guard_err["error"]},
+            )
+            self._send_json(400, guard_err, {"Connection": "close"})
+            return
+
         staged: dict[str, Any] | None = None
         try:
             staged = self.state.stage_file_from_chunks(
@@ -5206,9 +6238,33 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             msg = str(exc)
             status = 413 if "too large" in msg.lower() else 400
+            self.state.record_target_log(
+                host_key=hk,
+                target=ag.name,
+                agent_id=ag.agent_id,
+                source=op_source,
+                action="upload_local_file" if op_source == "mcp" else "upload_stream",
+                ok=False,
+                status="error",
+                duration_ms=int((time.time() - t0) * 1000),
+                request={"remote_path": remote_path, "filename": filename, "chmod": chmod},
+                response={"error": msg},
+            )
             self._send_json(status, {"ok": False, "error": msg}, {"Connection": "close"})
             return
         except Exception as exc:
+            self.state.record_target_log(
+                host_key=hk,
+                target=ag.name,
+                agent_id=ag.agent_id,
+                source=op_source,
+                action="upload_local_file" if op_source == "mcp" else "upload_stream",
+                ok=False,
+                status="error",
+                duration_ms=int((time.time() - t0) * 1000),
+                request={"remote_path": remote_path, "filename": filename, "chmod": chmod},
+                response={"error": str(exc)},
+            )
             self._send_json(500, {"ok": False, "error": str(exc)}, {"Connection": "close"})
             return
 
@@ -5220,7 +6276,25 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             timeout_seconds=timeout_s,
             keep_staged=False,
         )
-        self._send_json(200 if res.get("ok") else 400, res)
+        ok_flag = bool(res.get("ok", False))
+        self.state.record_target_log(
+            host_key=hk,
+            target=ag.name,
+            agent_id=ag.agent_id,
+            source=op_source,
+            action="upload_local_file" if op_source == "mcp" else "upload_stream",
+            ok=ok_flag,
+            status="ok" if ok_flag else "error",
+            duration_ms=int((time.time() - t0) * 1000),
+            request={"remote_path": remote_path, "filename": filename, "chmod": chmod, "bytes": staged.get("size_bytes")},
+            response={
+                "remote_path": res.get("remote_path", remote_path),
+                "bytes_written": res.get("bytes_written"),
+                "sha256": res.get("sha256", ""),
+                "error": _truncate_audit_text(res.get("error", "")),
+            },
+        )
+        self._send_json(200 if ok_flag else 400, res)
 
     def _handle_agent_file(self, qs: dict[str, list[str]]) -> None:
         agent_id = (qs.get("id") or [""])[0].strip()
@@ -5321,6 +6395,11 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "remote_path is required"}, {"Connection": "close"})
             return
 
+        op_source = (self.headers.get("X-Ops-Source") or "").strip().lower() or "web"
+        t0 = time.time()
+        ag_for_log, _ = self.state.resolve_target(target)
+        hk_for_log = compute_profile_key(ag_for_log.hostname, ag_for_log.name) if ag_for_log is not None else ""
+
         pulled = self.state.pull_remote_file(
             target=target,
             remote_path=remote_path,
@@ -5328,6 +6407,19 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             max_bytes=max_bytes,
         )
         if not pulled.get("ok"):
+            if ag_for_log is not None:
+                self.state.record_target_log(
+                    host_key=hk_for_log,
+                    target=ag_for_log.name,
+                    agent_id=ag_for_log.agent_id,
+                    source=op_source,
+                    action="download_remote_file" if op_source == "mcp" else "download_stream",
+                    ok=False,
+                    status="error",
+                    duration_ms=int((time.time() - t0) * 1000),
+                    request={"remote_path": remote_path},
+                    response={"error": _truncate_audit_text(pulled.get("error", ""))},
+                )
             self._send_json(400, pulled, {"Connection": "close"})
             return
 
@@ -5339,6 +6431,19 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
                 return
             disk_path = meta["path"]
             file_size = os.path.getsize(disk_path)
+            if ag_for_log is not None:
+                self.state.record_target_log(
+                    host_key=hk_for_log,
+                    target=ag_for_log.name,
+                    agent_id=ag_for_log.agent_id,
+                    source=op_source,
+                    action="download_remote_file" if op_source == "mcp" else "download_stream",
+                    ok=True,
+                    status="ok",
+                    duration_ms=int((time.time() - t0) * 1000),
+                    request={"remote_path": remote_path},
+                    response={"bytes": file_size, "sha256": meta.get("sha256", "")},
+                )
             safe_filename = quote(str(meta.get("filename") or "download.bin"), safe="._-")
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -5571,7 +6676,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
                         with self.state.lock:
                             self.state.mcp_sessions[session_id] = {"created_at": time.time()}
                         extra_headers["Mcp-Session-Id"] = session_id
-                    resp = handle_jsonrpc(self.state, item, hub_url, PROTOCOL_VERSION_STREAMABLE)
+                    resp = handle_jsonrpc(self.state, item, hub_url, PROTOCOL_VERSION_STREAMABLE, session_id=session_id)
                     if resp is not None:
                         responses.append(resp)
             if not responses:
@@ -5592,7 +6697,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         elif session_id:
             extra_headers["Mcp-Session-Id"] = session_id
 
-        resp = handle_jsonrpc(self.state, payload, hub_url, PROTOCOL_VERSION_STREAMABLE)
+        resp = handle_jsonrpc(self.state, payload, hub_url, PROTOCOL_VERSION_STREAMABLE, session_id=session_id)
         if resp is None:
             self._send_bytes(202, b"", "application/json", extra_headers)
             return
@@ -5660,13 +6765,13 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
 
         hub_url = self._public_hub_url()
         if isinstance(payload, dict):
-            resp = handle_jsonrpc(self.state, payload, hub_url, PROTOCOL_VERSION_SSE)
+            resp = handle_jsonrpc(self.state, payload, hub_url, PROTOCOL_VERSION_SSE, session_id=session_id)
             if resp is not None:
                 ev_queue.put(("message", json.dumps(resp, ensure_ascii=False)))
         elif isinstance(payload, list):
             for item in payload:
                 if isinstance(item, dict):
-                    resp = handle_jsonrpc(self.state, item, hub_url, PROTOCOL_VERSION_SSE)
+                    resp = handle_jsonrpc(self.state, item, hub_url, PROTOCOL_VERSION_SSE, session_id=session_id)
                     if resp is not None:
                         ev_queue.put(("message", json.dumps(resp, ensure_ascii=False)))
 
@@ -5840,6 +6945,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to JSON file for persisting permanent join codes across restarts (default: <hub_dir>/.join_codes.json; set 'off' to disable).",
     )
     parser.add_argument(
+        "--profiles-file",
+        default=os.environ.get("MCP_HUB_PROFILES_FILE", ""),
+        help="Path to JSON file for persisting target environment profiles across restarts (default: <hub_dir>/.target_profiles.json; set 'off' to disable).",
+    )
+    parser.add_argument(
         "--offline-after",
         type=int,
         default=int(os.environ.get("MCP_HUB_OFFLINE_AFTER", "45")),
@@ -5991,6 +7101,14 @@ def main(argv: list[str] | None = None) -> int:
     else:
         codes_file_path = BASE_DIR / ".join_codes.json"
 
+    profiles_file_arg = args.profiles_file.strip()
+    if profiles_file_arg.lower() in ("off", "none", "disabled", "0", "false"):
+        profiles_file_path: Path | None = None
+    elif profiles_file_arg:
+        profiles_file_path = Path(profiles_file_arg)
+    else:
+        profiles_file_path = BASE_DIR / ".target_profiles.json"
+
     state = HubState(
         token=token,
         public_url=args.public_url,
@@ -6001,6 +7119,7 @@ def main(argv: list[str] | None = None) -> int:
         github_token=args.github_token,
         tls_enabled=ssl_ctx is not None,
         codes_file=codes_file_path,
+        profiles_file=profiles_file_path,
     )
     server = OpsHubServer((args.host, args.port), state, ssl_context=ssl_ctx)
     actual_port = server.server_address[1]
