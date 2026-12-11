@@ -7,6 +7,7 @@ import argparse
 import base64
 import getpass
 import hashlib
+import http.client
 import json
 import locale
 import os
@@ -405,6 +406,112 @@ def _fetch_file(
                 pass
 
 
+def _push_file(
+    task: dict,
+    hub: str,
+    agent_id: str,
+    agent_token: str,
+    ssl_ctx: ssl.SSLContext | None = None,
+) -> dict:
+    remote_path = str(task.get("remote_path") or "").strip()
+    grant_id = str(task.get("grant_id") or "").strip()
+    up_token = str(task.get("upload_token") or "").strip()
+    timeout_s = max(10, min(600, int(task.get("timeout_seconds", 120))))
+    try:
+        max_bytes = max(1, int(task.get("max_bytes") or 0))
+    except (TypeError, ValueError):
+        max_bytes = 0
+
+    if not remote_path:
+        return {"ok": False, "error": "remote_path is required"}
+    if not grant_id or not up_token:
+        return {"ok": False, "error": "grant_id and upload_token are required"}
+    if not os.path.isfile(remote_path):
+        return {"ok": False, "error": f"file not found: {remote_path}"}
+
+    try:
+        file_size = os.path.getsize(remote_path)
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+    if max_bytes and file_size > max_bytes:
+        return {
+            "ok": False,
+            "error": f"file too large ({file_size} bytes, limit {max_bytes} bytes)",
+        }
+
+    qs = urllib.parse.urlencode({"id": agent_id, "grant_id": grant_id, "token": up_token})
+    parsed = urllib.parse.urlparse(f"{hub}/api/agent/upload_file?{qs}")
+    if parsed.scheme == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            parsed.hostname or "127.0.0.1",
+            parsed.port or 443,
+            timeout=timeout_s,
+            context=ssl_ctx,
+        )
+    else:
+        conn = http.client.HTTPConnection(
+            parsed.hostname or "127.0.0.1",
+            parsed.port or 80,
+            timeout=timeout_s,
+        )
+
+    req_target = f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
+    hasher = hashlib.sha256()
+    total_sent = 0
+    try:
+        conn.putrequest("POST", req_target)
+        conn.putheader("Content-Type", "application/octet-stream")
+        conn.putheader("Content-Length", str(file_size))
+        conn.putheader("User-Agent", USER_AGENT)
+        conn.putheader("Accept", "application/json")
+        if agent_token:
+            conn.putheader("Authorization", f"Bearer {agent_token}")
+        conn.endheaders()
+
+        with open(remote_path, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                try:
+                    conn.send(chunk)
+                    total_sent += len(chunk)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    break
+
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+        try:
+            data = json.loads(raw) if raw else {}
+        except Exception:
+            data = {}
+        if resp.status != 200 or not isinstance(data, dict) or not data.get("ok"):
+            err_msg = _extract_error_message(data if isinstance(data, dict) else None, raw or f"HTTP {resp.status}")
+            return {"ok": False, "error": f"HTTP {resp.status}: {err_msg}"}
+
+        actual_sha256 = hasher.hexdigest()
+        hub_sha256 = str(data.get("sha256") or "").strip().lower()
+        if hub_sha256 and hub_sha256 != actual_sha256:
+            return {
+                "ok": False,
+                "error": f"sha256 mismatch: local {actual_sha256}, hub {hub_sha256}",
+            }
+        return {
+            "ok": True,
+            "remote_path": remote_path,
+            "bytes_sent": total_sent,
+            "sha256": actual_sha256,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _cleanup_workdir(workdir: str) -> None:
     if not workdir:
         return
@@ -559,6 +666,8 @@ def main(argv: list[str] | None = None) -> int:
                 result = _upload_file(task)
             elif action == "fetch_file":
                 result = _fetch_file(task, hub, agent_id, agent_token, ssl_ctx)
+            elif action == "push_file":
+                result = _push_file(task, hub, agent_id, agent_token, ssl_ctx)
             else:
                 result = {"ok": False, "error": f"unsupported action: {action}"}
 

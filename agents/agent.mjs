@@ -491,6 +491,113 @@ function fetchFileTask(task, { hub, agentId, agentToken, insecure = false }) {
   });
 }
 
+function pushFileTask(task, { hub, agentId, agentToken, insecure }) {
+  return new Promise((resolve) => {
+    const remotePath = String(task.remote_path || "").trim();
+    const grantId = String(task.grant_id || "").trim();
+    const upToken = String(task.upload_token || "").trim();
+    const timeoutMs = Math.max(10, Math.min(600, parseInt(task.timeout_seconds || 120, 10) || 120)) * 1000;
+    const maxBytes = parseInt(task.max_bytes || 0, 10) || 0;
+
+    if (!remotePath) return resolve({ ok: false, error: "remote_path is required" });
+    if (!grantId || !upToken) return resolve({ ok: false, error: "grant_id and upload_token are required" });
+
+    let st;
+    try {
+      st = fs.statSync(remotePath);
+      if (!st.isFile()) return resolve({ ok: false, error: `not a regular file: ${remotePath}` });
+    } catch (_) {
+      return resolve({ ok: false, error: `file not found: ${remotePath}` });
+    }
+    const fileSize = st.size;
+    if (maxBytes > 0 && fileSize > maxBytes) {
+      return resolve({ ok: false, error: `file too large (${fileSize} bytes, limit ${maxBytes} bytes)` });
+    }
+
+    const qs = new URLSearchParams({ id: agentId, grant_id: grantId, token: upToken }).toString();
+    const u = new URL(`${hub}/api/agent/upload_file?${qs}`);
+    const mod = u.protocol === "https:" ? https : http;
+    const opts = {
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || (u.protocol === "https:" ? 443 : 80),
+      path: `${u.pathname}${u.search}`,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(fileSize),
+        "User-Agent": USER_AGENT,
+        Accept: "application/json",
+        Authorization: `Bearer ${agentToken}`,
+      },
+      timeout: timeoutMs,
+    };
+    if (u.protocol === "https:" && insecure) {
+      opts.rejectUnauthorized = false;
+    }
+
+    let settled = false;
+    const finish = (resObj) => {
+      if (settled) return;
+      settled = true;
+      resolve(resObj);
+    };
+
+    const hasher = crypto.createHash("sha256");
+    let totalSent = 0;
+
+    const req = mod.request(opts, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        let data = null;
+        try {
+          data = raw ? JSON.parse(raw) : null;
+        } catch (_) {
+          data = null;
+        }
+        if ((res.statusCode || 0) !== 200 || !data || !data.ok) {
+          const msg = extractErrorMessage(data, raw || `HTTP ${res.statusCode || 0}`);
+          return finish({ ok: false, error: `HTTP ${res.statusCode || 0}: ${msg}` });
+        }
+        const actualSha256 = hasher.digest("hex");
+        const hubSha256 = String(data.sha256 || "").trim().toLowerCase();
+        if (hubSha256 && hubSha256 !== actualSha256) {
+          return finish({
+            ok: false,
+            error: `sha256 mismatch: local ${actualSha256}, hub ${hubSha256}`,
+          });
+        }
+        finish({
+          ok: true,
+          remote_path: remotePath,
+          bytes_sent: totalSent,
+          sha256: actualSha256,
+        });
+      });
+    });
+
+    req.on("timeout", () => {
+      req.destroy(new Error("upload timeout"));
+    });
+    req.on("error", (err) => {
+      finish({ ok: false, error: err.message });
+    });
+
+    const rs = fs.createReadStream(remotePath, { highWaterMark: 65536 });
+    rs.on("data", (chunk) => {
+      hasher.update(chunk);
+      totalSent += chunk.length;
+    });
+    rs.on("error", (err) => {
+      req.destroy(err);
+      finish({ ok: false, error: err.message });
+    });
+    rs.pipe(req);
+  });
+}
+
 function cleanupWorkdir(workdir) {
   if (!workdir) return;
   try {
@@ -625,6 +732,13 @@ async function main() {
         result = uploadFileTask(task);
       } else if (action === "fetch_file") {
         result = await fetchFileTask(task, {
+          hub,
+          agentId: agent_id,
+          agentToken: agent_token,
+          insecure: args.insecure,
+        });
+      } else if (action === "push_file") {
+        result = await pushFileTask(task, {
           hub,
           agentId: agent_id,
           agentToken: agent_token,

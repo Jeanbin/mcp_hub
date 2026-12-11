@@ -31,7 +31,7 @@ import threading
 import time
 from typing import Any, Callable
 import urllib.error
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 import urllib.request
 import zipfile
 
@@ -2553,6 +2553,7 @@ class HubState:
         self.sse_sessions: dict[str, queue.Queue[tuple[str, str]]] = {}
         self.staging_dir = Path(tempfile.mkdtemp(prefix="ops-hub-staging-"))
         self.staged_files: dict[str, dict[str, Any]] = {}
+        self.upload_grants: dict[str, dict[str, Any]] = {}
         self._load_persisted_codes()
 
     def set_tunnel_public_url(self, url: str) -> None:
@@ -3317,6 +3318,11 @@ class HubState:
                     dead = [tok for tok, g in grants.items() if g["expires_at"] <= now]
                     for tok in dead:
                         grants.pop(tok, None)
+            expired_uploads = [
+                gid for gid, ug in self.upload_grants.items() if ug["expires_at"] <= now
+            ]
+            for gid in expired_uploads:
+                self.upload_grants.pop(gid, None)
         for p in removed_paths:
             try:
                 os.unlink(p)
@@ -3457,11 +3463,193 @@ class HubState:
     def cleanup_staging_dir(self) -> None:
         with self.lock:
             self.staged_files.clear()
+            self.upload_grants.clear()
         try:
             if self.staging_dir.exists():
                 shutil.rmtree(self.staging_dir, ignore_errors=True)
         except OSError:
             pass
+
+    def get_staged_file_meta(self, file_id: str) -> dict[str, Any] | None:
+        if not file_id:
+            return None
+        now = time.time()
+        with self.lock:
+            meta = self.staged_files.get(file_id)
+            if meta is None or meta["expires_at"] <= now:
+                return None
+            if not os.path.isfile(meta["path"]):
+                return None
+            return {
+                "file_id": file_id,
+                "path": meta["path"],
+                "filename": meta["filename"],
+                "size_bytes": meta["size_bytes"],
+                "sha256": meta["sha256"],
+            }
+
+    def create_upload_grant(
+        self,
+        agent_id: str,
+        remote_path: str,
+        max_bytes: int = MAX_STAGED_FILE_BYTES,
+        ttl_seconds: int = 300,
+    ) -> dict[str, Any]:
+        self.cleanup_expired_staged_files()
+        now = time.time()
+        grant_id = f"upg_{secrets.token_hex(12)}"
+        upload_token = secrets.token_urlsafe(24)
+        norm_name = os.path.basename((remote_path or "").replace("\\", "/").rstrip("/")) or f"{grant_id}.bin"
+        eff_max = max(1, min(MAX_STAGED_FILE_BYTES, int(max_bytes or MAX_STAGED_FILE_BYTES)))
+        ttl = max(30, min(900, int(ttl_seconds or 300)))
+        grant = {
+            "grant_id": grant_id,
+            "agent_id": agent_id,
+            "upload_token": upload_token,
+            "filename": norm_name,
+            "max_bytes": eff_max,
+            "created_at": now,
+            "expires_at": now + ttl,
+            "used": False,
+            "file_id": "",
+            "size_bytes": 0,
+            "sha256": "",
+        }
+        with self.lock:
+            self.upload_grants[grant_id] = grant
+        return {
+            "grant_id": grant_id,
+            "upload_token": upload_token,
+            "filename": norm_name,
+            "max_bytes": eff_max,
+        }
+
+    def consume_upload_grant(
+        self,
+        grant_id: str,
+        agent_id: str,
+        upload_token: str,
+    ) -> dict[str, Any] | None:
+        if not grant_id or not agent_id or not upload_token:
+            return None
+        now = time.time()
+        with self.lock:
+            grant = self.upload_grants.get(grant_id)
+            if grant is None or grant["expires_at"] <= now or grant.get("used"):
+                return None
+            if grant["agent_id"] != agent_id:
+                return None
+            if not hmac.compare_digest(grant["upload_token"], upload_token):
+                return None
+            grant["used"] = True
+            return {
+                "grant_id": grant_id,
+                "agent_id": agent_id,
+                "filename": grant["filename"],
+                "max_bytes": grant["max_bytes"],
+            }
+
+    def attach_upload_grant_file(
+        self,
+        grant_id: str,
+        file_id: str,
+        size_bytes: int,
+        sha256: str,
+    ) -> None:
+        with self.lock:
+            grant = self.upload_grants.get(grant_id)
+            if grant is not None:
+                grant["file_id"] = file_id
+                grant["size_bytes"] = size_bytes
+                grant["sha256"] = sha256
+
+    def get_upload_grant(self, grant_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            grant = self.upload_grants.get(grant_id)
+            return dict(grant) if grant is not None else None
+
+    def delete_upload_grant(self, grant_id: str) -> None:
+        with self.lock:
+            self.upload_grants.pop(grant_id, None)
+
+    def pull_remote_file(
+        self,
+        target: str,
+        remote_path: str,
+        timeout_seconds: int = 120,
+        max_bytes: int = MAX_STAGED_FILE_BYTES,
+    ) -> dict[str, Any]:
+        """Pull a file from a connected agent into Hub staging (allowed in readonly mode)."""
+        remote_path = (remote_path or "").strip()
+        if not remote_path:
+            return {"ok": False, "error": "remote_path is required"}
+
+        ag, err = self.resolve_target(target)
+        if err or ag is None:
+            return {"ok": False, "error": err or "target not found"}
+
+        timeout_s = max(10, min(600, int(timeout_seconds or 120)))
+        eff_max = max(1, min(MAX_STAGED_FILE_BYTES, int(max_bytes or MAX_STAGED_FILE_BYTES)))
+        grant = self.create_upload_grant(
+            agent_id=ag.agent_id,
+            remote_path=remote_path,
+            max_bytes=eff_max,
+            ttl_seconds=timeout_s + 60,
+        )
+        grant_id = grant["grant_id"]
+        payload = {
+            "grant_id": grant_id,
+            "upload_token": grant["upload_token"],
+            "remote_path": remote_path,
+            "max_bytes": eff_max,
+            "timeout_seconds": timeout_s,
+        }
+        staged_file_id = ""
+        try:
+            res = self.dispatch_task(ag, "push_file", payload, wait_timeout=timeout_s + 15.0)
+            ug = self.get_upload_grant(grant_id) or {}
+            staged_file_id = str(ug.get("file_id") or "")
+            if not res.get("ok"):
+                if staged_file_id:
+                    self.delete_staged_file(staged_file_id)
+                return {
+                    "ok": False,
+                    "target": ag.name,
+                    "agent_id": ag.agent_id,
+                    "remote_path": remote_path,
+                    "error": str(res.get("error") or "agent failed to push file"),
+                }
+            if not staged_file_id:
+                return {
+                    "ok": False,
+                    "target": ag.name,
+                    "agent_id": ag.agent_id,
+                    "remote_path": remote_path,
+                    "error": "agent reported success but no file was uploaded to Hub",
+                }
+            hub_sha = str(ug.get("sha256") or "").lower()
+            agent_sha = str(res.get("sha256") or "").strip().lower()
+            if agent_sha and hub_sha and agent_sha != hub_sha:
+                self.delete_staged_file(staged_file_id)
+                return {
+                    "ok": False,
+                    "target": ag.name,
+                    "agent_id": ag.agent_id,
+                    "remote_path": remote_path,
+                    "error": f"sha256 mismatch during agent upload: agent={agent_sha}, hub={hub_sha}",
+                }
+            return {
+                "ok": True,
+                "target": ag.name,
+                "agent_id": ag.agent_id,
+                "remote_path": remote_path,
+                "file_id": staged_file_id,
+                "filename": grant["filename"],
+                "size_bytes": int(ug.get("size_bytes") or 0),
+                "sha256": hub_sha,
+            }
+        finally:
+            self.delete_upload_grant(grant_id)
 
     def push_staged_file(
         self,
@@ -3669,6 +3857,33 @@ MCP_TOOLS = [
                 },
             },
             "required": ["target", "local_path", "remote_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "download_remote_file",
+        "description": "Stream-download a remote file from a connected target directly to local disk via Hub staging with SHA-256 verification (supports large logs, configs, and binary dumps with zero LLM context overhead; allowed in readonly mode; requires local mcp_stdio_bridge.py).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Logical target name or agent_id."},
+                "remote_path": {"type": "string", "description": "Source file path on the connected target."},
+                "local_path": {
+                    "type": "string",
+                    "description": "Optional local destination file or directory path. If omitted, saves into local temp downloads directory automatically.",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Overwrite local_path if it already exists (default false).",
+                    "default": False,
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "description": "Transfer timeout in seconds (10-600, default 120).",
+                    "default": 120,
+                },
+            },
+            "required": ["target", "remote_path"],
             "additionalProperties": False,
         },
     },
@@ -3964,6 +4179,19 @@ def call_mcp_tool(state: HubState, name: str, args: dict[str, Any], hub_url: str
             is_error=True,
         )
 
+    if name == "download_remote_file":
+        return _tool_result(
+            {
+                "ok": False,
+                "error": (
+                    "download_remote_file must be invoked via local mcp_stdio_bridge.py so the remote file can be "
+                    "streamed directly to local disk without passing through LLM context. Alternatively, download via "
+                    "`curl -fsSL -H 'Authorization: Bearer <token>' '<hub>/api/admin/download_stream?target=<target>&remote_path=<path>' -o <local_file>`."
+                ),
+            },
+            is_error=True,
+        )
+
     if name == "push_staged_file":
         res = state.push_staged_file(
             file_id=str(args.get("file_id") or "").strip(),
@@ -4063,7 +4291,7 @@ def handle_jsonrpc(
                     "Use create_join_command to generate one-line Linux (wget/curl) and Windows (PowerShell) join commands, "
                     "list_join_codes/renew_join_code/revoke_join_code to inspect, extend (+30m), or revoke join codes, "
                     "list_targets to inspect online targets (check the 'os' field to know whether a target runs Linux /bin/sh or Windows PowerShell), "
-                    "exec_cmd/read_file/upload_file to troubleshoot or deploy, check_hub_update to check GitHub Releases, "
+                    "exec_cmd/read_file/upload_file/upload_local_file/download_remote_file to troubleshoot or deploy, check_hub_update to check GitHub Releases, "
                     "and disconnect_target when finished."
                     + (
                         " [READONLY MODE: only read-only diagnostic commands are allowed in exec_cmd and upload_file is disabled; mode can only be switched in Web Console]"
@@ -4139,6 +4367,12 @@ def _format_task_line(task: dict[str, Any]) -> str:
         lines.append(f"SHA256={str(task.get('sha256') or '')}")
         lines.append(f"SIZE_BYTES={int(task.get('size_bytes', 0))}")
         lines.append(f"CHMOD={str(task.get('chmod') or '')}")
+        lines.append(f"TIMEOUT={int(task.get('timeout_seconds', 120))}")
+    elif task["action"] == "push_file":
+        lines.append(f"GRANT_ID={str(task.get('grant_id') or '')}")
+        lines.append(f"UPLOAD_TOKEN={str(task.get('upload_token') or '')}")
+        lines.append(f"REMOTE_PATH_B64={_b64_encode(str(task.get('remote_path') or ''))}")
+        lines.append(f"MAX_BYTES={int(task.get('max_bytes', MAX_STAGED_FILE_BYTES))}")
         lines.append(f"TIMEOUT={int(task.get('timeout_seconds', 120))}")
     return "\n".join(lines) + "\n"
 
@@ -4386,6 +4620,10 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             self._handle_agent_file(qs)
             return
 
+        if path == "/api/admin/download_stream":
+            self._handle_admin_download_stream(qs)
+            return
+
         if path == "/mcp":
             if not self._is_admin_authorized(qs):
                 self._send_json(401, {"error": "unauthorized"})
@@ -4428,6 +4666,10 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
 
         if path == "/api/agent/result":
             self._handle_agent_result(qs)
+            return
+
+        if path == "/api/agent/upload_file":
+            self._handle_agent_upload_file(qs)
             return
 
         if path == "/api/admin/code":
@@ -4857,6 +5099,112 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
+
+    def _handle_agent_upload_file(self, qs: dict[str, list[str]]) -> None:
+        agent_id = (qs.get("id") or [""])[0].strip()
+        grant_id = (qs.get("grant_id") or [""])[0].strip()
+        up_token = (qs.get("token") or [""])[0].strip()
+
+        ag = self.state.authenticate_agent(agent_id, self._bearer_token())
+        if ag is None:
+            self._send_json(401, {"ok": False, "error": "unauthorized"}, {"Connection": "close"})
+            return
+
+        ag.last_poll_at = time.time()
+        grant = self.state.consume_upload_grant(grant_id, agent_id, up_token)
+        if grant is None:
+            self._send_json(
+                404,
+                {"ok": False, "error": "upload grant not found, expired, already used, or invalid token"},
+                {"Connection": "close"},
+            )
+            return
+
+        max_bytes = int(grant.get("max_bytes") or MAX_STAGED_FILE_BYTES)
+        filename = str(grant.get("filename") or f"{grant_id}.bin")
+        try:
+            staged = self.state.stage_file_from_chunks(
+                self._iter_request_body_chunks(max_bytes),
+                filename=filename,
+                max_bytes=max_bytes,
+                ttl_seconds=max(STAGED_FILE_TTL_SECONDS, 300),
+            )
+            self.state.attach_upload_grant_file(
+                grant_id=grant_id,
+                file_id=staged["file_id"],
+                size_bytes=int(staged["size_bytes"]),
+                sha256=str(staged["sha256"]),
+            )
+            self._send_json(200, staged)
+        except ValueError as exc:
+            msg = str(exc)
+            status = 413 if "too large" in msg.lower() else 400
+            self._send_json(status, {"ok": False, "error": msg}, {"Connection": "close"})
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)}, {"Connection": "close"})
+
+    def _handle_admin_download_stream(self, qs: dict[str, list[str]]) -> None:
+        if not self._is_admin_authorized(qs):
+            self._send_json(401, {"ok": False, "error": "unauthorized"}, {"Connection": "close"})
+            return
+
+        target = (qs.get("target") or [""])[0].strip() or (self.headers.get("X-Target") or "").strip()
+        remote_path = (qs.get("remote_path") or [""])[0].strip() or (self.headers.get("X-Remote-Path") or "").strip()
+        try:
+            timeout_s = max(10, min(600, int((qs.get("timeout_seconds") or ["120"])[0])))
+        except ValueError:
+            timeout_s = 120
+        try:
+            raw_max = (qs.get("max_bytes") or [""])[0].strip()
+            max_bytes = max(1, min(MAX_STAGED_FILE_BYTES, int(raw_max))) if raw_max else MAX_STAGED_FILE_BYTES
+        except ValueError:
+            max_bytes = MAX_STAGED_FILE_BYTES
+
+        if not remote_path:
+            self._send_json(400, {"ok": False, "error": "remote_path is required"}, {"Connection": "close"})
+            return
+
+        pulled = self.state.pull_remote_file(
+            target=target,
+            remote_path=remote_path,
+            timeout_seconds=timeout_s,
+            max_bytes=max_bytes,
+        )
+        if not pulled.get("ok"):
+            self._send_json(400, pulled, {"Connection": "close"})
+            return
+
+        file_id = str(pulled["file_id"])
+        try:
+            meta = self.state.get_staged_file_meta(file_id)
+            if meta is None:
+                self._send_json(404, {"ok": False, "error": "staged file vanished before download"}, {"Connection": "close"})
+                return
+            disk_path = meta["path"]
+            file_size = os.path.getsize(disk_path)
+            safe_filename = quote(str(meta.get("filename") or "download.bin"), safe="._-")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(file_size))
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_filename}"')
+            self.send_header("X-File-SHA256", meta["sha256"])
+            self.send_header("X-File-Size", str(file_size))
+            self.send_header("X-Target", quote(str(pulled.get("target") or ""), safe="._-"))
+            self.send_header("X-Agent-Id", str(pulled.get("agent_id") or ""))
+            self.send_header("X-Remote-Path", quote(remote_path, safe="/:\\._-"))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            with open(disk_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(STREAM_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.state.delete_staged_file(file_id)
 
     def _handle_agent_register(self, qs: dict[str, list[str]]) -> None:
         proto = (qs.get("proto") or ["json"])[0].strip().lower()

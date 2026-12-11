@@ -499,6 +499,260 @@ function Invoke-UploadFileTask {
     }
 }
 
+function Invoke-FetchFileTask {
+    param(
+        $Task,
+        [string]$HubBase,
+        [string]$AgentId,
+        [string]$AgentToken
+    )
+    $remotePath = if ($Task.PSObject.Properties["remote_path"] -and $null -ne $Task.remote_path) { ([string]$Task.remote_path).Trim() } else { "" }
+    $fileId = if ($Task.PSObject.Properties["file_id"] -and $null -ne $Task.file_id) { ([string]$Task.file_id).Trim() } else { "" }
+    $dlToken = if ($Task.PSObject.Properties["download_token"] -and $null -ne $Task.download_token) { ([string]$Task.download_token).Trim() } else { "" }
+    $expectedSha = if ($Task.PSObject.Properties["sha256"] -and $null -ne $Task.sha256) { ([string]$Task.sha256).Trim().ToLowerInvariant() } else { "" }
+    $timeoutSec = 120
+    if ($Task.PSObject.Properties["timeout_seconds"] -and $null -ne $Task.timeout_seconds) {
+        try { $timeoutSec = [int]$Task.timeout_seconds } catch {}
+    }
+    $timeoutSec = [Math]::Max(10, [Math]::Min(600, $timeoutSec))
+
+    if (-not $remotePath) { return @{ ok = $false; error = "remote_path is required" } }
+    if (-not $fileId -or -not $dlToken) { return @{ ok = $false; error = "file_id and download_token are required" } }
+
+    $tmpPath = ""
+    $sha = $null
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine((Get-Location).Path, $remotePath))
+        $parent = [System.IO.Path]::GetDirectoryName($fullPath)
+        if ($parent) {
+            $null = [System.IO.Directory]::CreateDirectory($parent)
+        }
+        $randHex = ([guid]::NewGuid().ToString("N")).Substring(0, 8)
+        $tmpName = "." + [System.IO.Path]::GetFileName($fullPath) + ".ops-tmp.$PID.$randHex"
+        $tmpPath = if ($parent) { Join-Path $parent $tmpName } else { $tmpName }
+
+        $encId = [System.Uri]::EscapeDataString($AgentId)
+        $encFid = [System.Uri]::EscapeDataString($fileId)
+        $encTok = [System.Uri]::EscapeDataString($dlToken)
+        $url = "$HubBase/api/agent/file?id=$encId&file_id=$encFid&token=$encTok"
+
+        $req = [System.Net.HttpWebRequest]::Create($url)
+        $req.Method = "GET"
+        $req.UserAgent = $USER_AGENT
+        $req.Timeout = $timeoutSec * 1000
+        $req.ReadWriteTimeout = $timeoutSec * 1000
+        $req.KeepAlive = $false
+        if ($Insecure -and $null -ne $script:InsecureCallback) {
+            try { $req.ServerCertificateValidationCallback = $script:InsecureCallback } catch {}
+        }
+        if ($AgentToken) {
+            $req.Headers["Authorization"] = "Bearer $AgentToken"
+        }
+
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        [long]$totalBytes = 0
+        $resp = $req.GetResponse()
+        try {
+            $status = [int]$resp.StatusCode
+            if ($status -ne 200) {
+                return @{ ok = $false; error = "hub download failed with HTTP $status" }
+            }
+            $respStream = $resp.GetResponseStream()
+            $fs = [System.IO.File]::Open($tmpPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            try {
+                $buf = New-Object byte[] 65536
+                while ($true) {
+                    $read = $respStream.Read($buf, 0, $buf.Length)
+                    if ($read -le 0) { break }
+                    $null = $sha.TransformBlock($buf, 0, $read, $buf, 0)
+                    $fs.Write($buf, 0, $read)
+                    $totalBytes += $read
+                }
+                $null = $sha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+            } finally {
+                $fs.Dispose()
+                if ($null -ne $respStream) { $respStream.Dispose() }
+            }
+        } finally {
+            $resp.Dispose()
+        }
+
+        $actualSha = ([System.BitConverter]::ToString($sha.Hash) -replace "-", "").ToLowerInvariant()
+        if ($expectedSha -and $actualSha -ne $expectedSha) {
+            return @{ ok = $false; error = "sha256 mismatch: expected $expectedSha, got $actualSha" }
+        }
+        if (Test-Path -LiteralPath $fullPath) {
+            [System.IO.File]::Delete($fullPath)
+        }
+        [System.IO.File]::Move($tmpPath, $fullPath)
+        $tmpPath = ""
+        return @{
+            ok            = $true
+            remote_path   = $remotePath
+            bytes_written = $totalBytes
+            sha256        = $actualSha
+        }
+    } catch [System.Net.WebException] {
+        $webResp = $_.Exception.Response
+        if ($null -ne $webResp) {
+            try {
+                $status = [int]$webResp.StatusCode
+                $errBody = ""
+                $s = $webResp.GetResponseStream()
+                if ($null -ne $s) {
+                    $r = New-Object System.IO.StreamReader($s, $UTF8_NO_BOM)
+                    try { $errBody = $r.ReadToEnd().Trim() } finally { $r.Dispose() }
+                }
+                return @{ ok = $false; error = "HTTP ${status}: $(if ($errBody) { $errBody } else { $_.Exception.Message })" }
+            } finally {
+                $webResp.Dispose()
+            }
+        }
+        return @{ ok = $false; error = $_.Exception.Message }
+    } catch {
+        return @{ ok = $false; error = $_.Exception.Message }
+    } finally {
+        if ($null -ne $sha) { $sha.Dispose() }
+        if ($tmpPath -and (Test-Path -LiteralPath $tmpPath)) {
+            try { [System.IO.File]::Delete($tmpPath) } catch {}
+        }
+    }
+}
+
+function Invoke-PushFileTask {
+    param(
+        $Task,
+        [string]$HubBase,
+        [string]$AgentId,
+        [string]$AgentToken
+    )
+    $remotePath = if ($Task.PSObject.Properties["remote_path"] -and $null -ne $Task.remote_path) { ([string]$Task.remote_path).Trim() } else { "" }
+    $grantId = if ($Task.PSObject.Properties["grant_id"] -and $null -ne $Task.grant_id) { ([string]$Task.grant_id).Trim() } else { "" }
+    $upToken = if ($Task.PSObject.Properties["upload_token"] -and $null -ne $Task.upload_token) { ([string]$Task.upload_token).Trim() } else { "" }
+    $timeoutSec = 120
+    if ($Task.PSObject.Properties["timeout_seconds"] -and $null -ne $Task.timeout_seconds) {
+        try { $timeoutSec = [int]$Task.timeout_seconds } catch {}
+    }
+    $timeoutSec = [Math]::Max(10, [Math]::Min(600, $timeoutSec))
+    [long]$maxBytes = 0
+    if ($Task.PSObject.Properties["max_bytes"] -and $null -ne $Task.max_bytes) {
+        try { $maxBytes = [long]$Task.max_bytes } catch {}
+    }
+
+    if (-not $remotePath) { return @{ ok = $false; error = "remote_path is required" } }
+    if (-not $grantId -or -not $upToken) { return @{ ok = $false; error = "grant_id and upload_token are required" } }
+
+    $sha = $null
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine((Get-Location).Path, $remotePath))
+        if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+            return @{ ok = $false; error = "file not found: $remotePath" }
+        }
+        $fi = New-Object System.IO.FileInfo($fullPath)
+        [long]$fileSize = $fi.Length
+        if ($maxBytes -gt 0 -and $fileSize -gt $maxBytes) {
+            return @{ ok = $false; error = "file too large ($fileSize bytes, limit $maxBytes bytes)" }
+        }
+
+        $encId = [System.Uri]::EscapeDataString($AgentId)
+        $encGid = [System.Uri]::EscapeDataString($grantId)
+        $encTok = [System.Uri]::EscapeDataString($upToken)
+        $url = "$HubBase/api/agent/upload_file?id=$encId&grant_id=$encGid&token=$encTok"
+
+        $req = [System.Net.HttpWebRequest]::Create($url)
+        $req.Method = "POST"
+        $req.ContentType = "application/octet-stream"
+        $req.ContentLength = $fileSize
+        $req.Accept = "application/json"
+        $req.UserAgent = $USER_AGENT
+        $req.Timeout = $timeoutSec * 1000
+        $req.ReadWriteTimeout = $timeoutSec * 1000
+        $req.AllowWriteStreamBuffering = $false
+        $req.KeepAlive = $false
+        if ($Insecure -and $null -ne $script:InsecureCallback) {
+            try { $req.ServerCertificateValidationCallback = $script:InsecureCallback } catch {}
+        }
+        if ($AgentToken) {
+            $req.Headers["Authorization"] = "Bearer $AgentToken"
+        }
+
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        [long]$totalSent = 0
+        $reqStream = $req.GetRequestStream()
+        $fs = [System.IO.File]::Open($fullPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $buf = New-Object byte[] 65536
+            while ($true) {
+                $read = $fs.Read($buf, 0, $buf.Length)
+                if ($read -le 0) { break }
+                $null = $sha.TransformBlock($buf, 0, $read, $buf, 0)
+                $reqStream.Write($buf, 0, $read)
+                $totalSent += $read
+            }
+            $null = $sha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+        } finally {
+            $fs.Dispose()
+            $reqStream.Dispose()
+        }
+
+        $resp = $req.GetResponse()
+        $raw = ""
+        $status = 0
+        try {
+            $status = [int]$resp.StatusCode
+            $s = $resp.GetResponseStream()
+            if ($null -ne $s) {
+                $r = New-Object System.IO.StreamReader($s, $UTF8_NO_BOM)
+                try { $raw = $r.ReadToEnd().Trim() } finally { $r.Dispose() }
+            }
+        } finally {
+            $resp.Dispose()
+        }
+
+        $parsed = $null
+        if (-not [string]::IsNullOrWhiteSpace($raw)) {
+            try { $parsed = $raw | ConvertFrom-Json } catch { $parsed = $null }
+        }
+        if ($status -ne 200 -or $null -eq $parsed -or -not $parsed.ok) {
+            $errMsg = Extract-ErrorMessage -RespObj $parsed -RawErr $raw
+            return @{ ok = $false; error = "HTTP ${status}: $errMsg" }
+        }
+
+        $actualSha = ([System.BitConverter]::ToString($sha.Hash) -replace "-", "").ToLowerInvariant()
+        $hubSha = if ($parsed.PSObject.Properties["sha256"] -and $null -ne $parsed.sha256) { ([string]$parsed.sha256).Trim().ToLowerInvariant() } else { "" }
+        if ($hubSha -and $hubSha -ne $actualSha) {
+            return @{ ok = $false; error = "sha256 mismatch: local $actualSha, hub $hubSha" }
+        }
+        return @{
+            ok          = $true
+            remote_path = $remotePath
+            bytes_sent  = $totalSent
+            sha256      = $actualSha
+        }
+    } catch [System.Net.WebException] {
+        $webResp = $_.Exception.Response
+        if ($null -ne $webResp) {
+            try {
+                $status = [int]$webResp.StatusCode
+                $errBody = ""
+                $s = $webResp.GetResponseStream()
+                if ($null -ne $s) {
+                    $r = New-Object System.IO.StreamReader($s, $UTF8_NO_BOM)
+                    try { $errBody = $r.ReadToEnd().Trim() } finally { $r.Dispose() }
+                }
+                return @{ ok = $false; error = "HTTP ${status}: $(if ($errBody) { $errBody } else { $_.Exception.Message })" }
+            } finally {
+                $webResp.Dispose()
+            }
+        }
+        return @{ ok = $false; error = $_.Exception.Message }
+    } catch {
+        return @{ ok = $false; error = $_.Exception.Message }
+    } finally {
+        if ($null -ne $sha) { $sha.Dispose() }
+    }
+}
+
 function Remove-AgentWorkdir {
     param([string]$DirPath)
     if (-not $DirPath) { return }
@@ -636,6 +890,10 @@ try {
             $result = Invoke-ReadFileTask -Task $task
         } elseif ($action -eq "upload_file") {
             $result = Invoke-UploadFileTask -Task $task
+        } elseif ($action -eq "fetch_file") {
+            $result = Invoke-FetchFileTask -Task $task -HubBase $hubBase -AgentId $agentId -AgentToken $agentToken
+        } elseif ($action -eq "push_file") {
+            $result = Invoke-PushFileTask -Task $task -HubBase $hubBase -AgentId $agentId -AgentToken $agentToken
         } else {
             $result = @{ ok = $false; error = "unsupported action: $action" }
         }

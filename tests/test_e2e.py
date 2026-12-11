@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import ssl
@@ -211,6 +212,7 @@ class OpsMcpHubE2ETest(unittest.TestCase):
                 "read_file",
                 "upload_file",
                 "upload_local_file",
+                "download_remote_file",
                 "push_staged_file",
                 "disconnect_target",
                 "list_join_codes",
@@ -466,7 +468,7 @@ class OpsMcpHubE2ETest(unittest.TestCase):
             self.assertEqual(ev2, "event: message")
             msg_json = json.loads(data2[len("data: "):])
             self.assertEqual(msg_json["id"], 11)
-            self.assertEqual(len(msg_json["result"]["tools"]), 12)
+            self.assertEqual(len(msg_json["result"]["tools"]), 13)
 
         # Stdio bridge flow
         bridge_input = (
@@ -1551,9 +1553,9 @@ with socket.create_connection((host, port), timeout=timeout_s) as sock:
         args_rw = hub.parse_args(["--readwrite"])
         self.assertTrue(args_rw.readwrite)
 
-        # MCP tools remain exactly 12 and never expose mode switching to AI
+        # MCP tools remain exactly 13 and never expose mode switching to AI
         tool_names = {t["name"] for t in hub.MCP_TOOLS}
-        self.assertEqual(len(hub.MCP_TOOLS), 12)
+        self.assertEqual(len(hub.MCP_TOOLS), 13)
         self.assertFalse(any("mode" in n or "readonly" in n for n in tool_names))
 
         # 2. validate_readonly_command allow/deny matrix
@@ -3929,6 +3931,473 @@ sys.exit(0)
         self.assertIn("SIZE_BYTES=12345\n", line_str)
         self.assertIn("CHMOD=0644\n", line_str)
         self.assertIn("TIMEOUT=180\n", line_str)
+
+        # Verify line protocol formatting for agent.sh push_file
+        push_line_str = hub._format_task_line({
+            "task_id": "t_456",
+            "action": "push_file",
+            "grant_id": "upg_abc",
+            "upload_token": "tok_up",
+            "remote_path": "/var/log/app.log",
+            "max_bytes": 10485760,
+            "timeout_seconds": 150,
+        })
+        self.assertIn("ACTION=push_file\n", push_line_str)
+        self.assertIn("GRANT_ID=upg_abc\n", push_line_str)
+        self.assertIn("UPLOAD_TOKEN=tok_up\n", push_line_str)
+        self.assertIn("MAX_BYTES=10485760\n", push_line_str)
+        self.assertIn("TIMEOUT=150\n", push_line_str)
+
+        # Direct HTTP MCP call to download_remote_file returns guidance error
+        dl_direct = self._tool_call(
+            "download_remote_file",
+            {"target": "any", "remote_path": "/tmp/x"},
+        )
+        self.assertTrue(dl_direct["isError"])
+        self.assertIn("mcp_stdio_bridge.py", dl_direct["data"]["error"])
+
+    def _run_bridge_requests(
+        self,
+        requests: list[dict],
+        extra_args: list[str] | None = None,
+        timeout: int = 60,
+    ) -> list[dict]:
+        stdin_text = "".join(json.dumps(req, ensure_ascii=False) + "\n" for req in requests)
+        cmd = [
+            sys.executable,
+            str(ROOT_DIR / "mcp_stdio_bridge.py"),
+            "--url",
+            f"{self.base_url}/mcp",
+            "--token",
+            self.admin_token,
+        ]
+        if extra_args:
+            cmd.extend(extra_args)
+        proc = subprocess.run(
+            cmd,
+            input=stdin_text.encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        decoded = proc.stdout.decode("utf-8")
+        return [json.loads(ln) for ln in decoded.strip().splitlines() if ln.strip()]
+
+    def test_stdio_bridge_context_optimizations_e2e(self) -> None:
+        self._spawn_agent("agents/agent.py", [sys.executable], "bridge-opt-target")
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-e2e-bridge-opt-"))
+        self.temp_dirs.append(tmp_dir)
+        out_dir = tmp_dir / "spilled"
+
+        # Prepare remote files:
+        # 1) small file containing literal ANSI escape sequences (must NOT be stripped by read_file)
+        ansi_file = tmp_dir / "ansi_code.py"
+        ansi_content = 'COLOR = "\\x1b[31mRED\\x1b[0m"\nRAW_ESC = "\x1b[32mGREEN\x1b[0m"\n'
+        ansi_file.write_text(ansi_content, encoding="utf-8", newline="\n")
+
+        # 2) big multi-line log file (>20KB) to trigger read_file auto-spill
+        big_log = tmp_dir / "big_app.log"
+        big_log_lines = [f"2026-12-11 INFO line={i:04d} payload={'x' * 80}" for i in range(1, 261)]
+        big_log.write_text("\n".join(big_log_lines) + "\n", encoding="utf-8")
+
+        # 3) helper python script for exec_cmd to emit ANSI + CRLF + CR progress bar, big multiline, and giant single-line
+        emit_script = tmp_dir / "emit.py"
+        emit_script.write_text(
+            "import sys\n"
+            "mode = sys.argv[1]\n"
+            "if mode == 'noise':\n"
+            "    sys.stdout.write('\\x1b[32mOK\\x1b[0m\\r\\nstep 10%\\rstep 50%\\rstep 100% done\\r\\n')\n"
+            "    sys.stderr.write('\\x1b[33mwarn msg\\x1b[0m\\n')\n"
+            "elif mode == 'big':\n"
+            "    for i in range(1, 221):\n"
+            "        sys.stdout.write(f'OUT_LINE_{i:04d} ' + ('A' * 70) + '\\n')\n"
+            "elif mode == 'singleline':\n"
+            "    sys.stdout.write('START_' + ('Z' * 12000) + '_END')\n",
+            encoding="utf-8",
+        )
+
+        py_exe = sys.executable.replace("\\", "/")
+        emit_path = str(emit_script).replace("\\", "/")
+        cmd_noise = f'"{py_exe}" "{emit_path}" noise' if os.name != "nt" else f'& "{sys.executable}" "{emit_script}" noise'
+        cmd_big = f'"{py_exe}" "{emit_path}" big' if os.name != "nt" else f'& "{sys.executable}" "{emit_script}" big'
+        cmd_single = f'"{py_exe}" "{emit_path}" singleline' if os.name != "nt" else f'& "{sys.executable}" "{emit_script}" singleline'
+
+        resps = self._run_bridge_requests(
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_targets", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "exec_cmd", "arguments": {"target": "bridge-opt-target", "cmd": cmd_noise}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "exec_cmd", "arguments": {"target": "bridge-opt-target", "cmd": cmd_big}}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "exec_cmd", "arguments": {"target": "bridge-opt-target", "cmd": cmd_single}}},
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "read_file", "arguments": {"target": "bridge-opt-target", "path": str(ansi_file)}}},
+                {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "read_file", "arguments": {"target": "bridge-opt-target", "path": str(big_log), "tail_lines": 500}}},
+            ],
+            extra_args=["--output-dir", str(out_dir)],
+        )
+        by_id = {r["id"]: r for r in resps}
+
+        # 1) initialize instructions updated
+        self.assertIn("download_remote_file", by_id[1]["result"]["instructions"])
+
+        # 2) tools/list hides push_staged_file by default, keeps download_remote_file
+        tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
+        self.assertNotIn("push_staged_file", tool_names)
+        self.assertIn("download_remote_file", tool_names)
+        self.assertIn("upload_local_file", tool_names)
+        self.assertEqual(len(tool_names), 12)
+
+        # 3) list_targets returns compact JSON (no indent newlines) and preserves semantic falsy/zero values
+        lt_text = by_id[3]["result"]["content"][0]["text"]
+        self.assertNotIn("\n  ", lt_text)
+        lt_data = json.loads(lt_text)
+        self.assertEqual(lt_data["count"], 1)
+        self.assertIn("readonly_mode", lt_data)
+        self.assertIs(lt_data["readonly_mode"], False)
+
+        # 4) exec_cmd unescaped plain text + ANSI stripped + CRLF preserved + CR progress collapsed
+        noise_text = by_id[4]["result"]["content"][0]["text"]
+        self.assertTrue(noise_text.startswith("[exec_cmd target=bridge-opt-target ok=true exit=0]"))
+        self.assertNotIn("\x1b[", noise_text)
+        self.assertIn("OK\n", noise_text)
+        self.assertIn("step 100% done", noise_text)
+        self.assertNotIn("step 10%", noise_text)
+        self.assertIn("--- stderr ---\nwarn msg", noise_text)
+
+        # 5) exec_cmd big multiline output auto-spills to disk with head+tail summary
+        big_text = by_id[5]["result"]["content"][0]["text"]
+        self.assertIn("spilled=true", big_text)
+        self.assertIn("OUT_LINE_0001", big_text)
+        self.assertIn("OUT_LINE_0220", big_text)
+        self.assertNotIn("OUT_LINE_0100", big_text)
+        m_big = re.search(r"saved_to=([^\]]+)\]", big_text)
+        self.assertIsNotNone(m_big, big_text)
+        spilled_big_path = Path(m_big.group(1))
+        self.assertTrue(spilled_big_path.is_file())
+        spilled_big_content = spilled_big_path.read_text(encoding="utf-8")
+        self.assertIn("OUT_LINE_0100", spilled_big_content)
+        self.assertIn("OUT_LINE_0220", spilled_big_content)
+
+        # 6) exec_cmd giant single-line output is strictly bounded in context and fully spilled
+        single_text = by_id[6]["result"]["content"][0]["text"]
+        self.assertIn("spilled=true", single_text)
+        self.assertLess(len(single_text), 4000)
+        self.assertIn("START_", single_text)
+        self.assertIn("_END", single_text)
+        m_single = re.search(r"saved_to=([^\]]+)\]", single_text)
+        self.assertIsNotNone(m_single, single_text)
+        self.assertEqual(len(Path(m_single.group(1)).read_text(encoding="utf-8")), 6 + 12000 + 4)
+
+        # 7) read_file unescapes JSON to plain text WITHOUT stripping literal ANSI escape bytes
+        rf_ansi_text = by_id[7]["result"]["content"][0]["text"]
+        self.assertTrue(rf_ansi_text.startswith("[read_file target=bridge-opt-target "))
+        self.assertIn("\x1b[32mGREEN\x1b[0m", rf_ansi_text)
+
+        # 8) read_file oversized content auto-spills to disk
+        rf_big_text = by_id[8]["result"]["content"][0]["text"]
+        self.assertIn("spilled=true", rf_big_text)
+        self.assertIn("line=0001", rf_big_text)
+        self.assertIn("line=0260", rf_big_text)
+        self.assertNotIn("line=0120", rf_big_text)
+        m_rf = re.search(r"saved_to=([^\]]+)\]", rf_big_text)
+        self.assertIsNotNone(m_rf, rf_big_text)
+        self.assertIn("line=0120", Path(m_rf.group(1)).read_text(encoding="utf-8"))
+
+        # 9) --all-tools exposes push_staged_file; --raw restores raw Hub indented JSON
+        raw_resps = self._run_bridge_requests(
+            [
+                {"jsonrpc": "2.0", "id": 10, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "read_file", "arguments": {"target": "bridge-opt-target", "path": str(ansi_file)}}},
+            ],
+            extra_args=["--all-tools", "--raw"],
+        )
+        raw_by_id = {r["id"]: r for r in raw_resps}
+        self.assertEqual(len(raw_by_id[10]["result"]["tools"]), 13)
+        self.assertIn("push_staged_file", [t["name"] for t in raw_by_id[10]["result"]["tools"]])
+        raw_rf = json.loads(raw_by_id[11]["result"]["content"][0]["text"])
+        self.assertTrue(raw_rf["ok"])
+        self.assertEqual(raw_rf["content"], ansi_content)
+
+    def test_download_remote_file_e2e_and_readonly_allowed(self) -> None:
+        self._spawn_agent("agents/agent.py", [sys.executable], "dl-py-target")
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-e2e-dl-"))
+        self.temp_dirs.append(tmp_dir)
+        dl_dir = tmp_dir / "auto-downloads"
+
+        # Binary + UTF-8 remote source file (512KB)
+        remote_src = tmp_dir / "remote_dump.bin"
+        blob = os.urandom(512 * 1024) + b"\x00BINARY_END_OK"
+        remote_src.write_bytes(blob)
+        expected_sha = hashlib.sha256(blob).hexdigest()
+
+        # Enable READONLY mode: download_remote_file MUST still succeed!
+        self.state.set_mode(readonly=True)
+        local_explicit = tmp_dir / "pulled_explicit.bin"
+        existing_dir = tmp_dir / "dir-dest"
+        existing_dir.mkdir(parents=True, exist_ok=True)
+
+        resps = self._run_bridge_requests(
+            [
+                # 1) explicit local_path download in readonly mode
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "download_remote_file",
+                        "arguments": {
+                            "target": "dl-py-target",
+                            "remote_path": str(remote_src),
+                            "local_path": str(local_explicit),
+                        },
+                    },
+                },
+                # 2) overwrite=False protection when file already exists
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "download_remote_file",
+                        "arguments": {
+                            "target": "dl-py-target",
+                            "remote_path": str(remote_src),
+                            "local_path": str(local_explicit),
+                        },
+                    },
+                },
+                # 3) overwrite=True succeeds
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "download_remote_file",
+                        "arguments": {
+                            "target": "dl-py-target",
+                            "remote_path": str(remote_src),
+                            "local_path": str(local_explicit),
+                            "overwrite": True,
+                        },
+                    },
+                },
+                # 4) omit local_path -> auto-save into --download-dir
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "download_remote_file",
+                        "arguments": {
+                            "target": "dl-py-target",
+                            "remote_path": str(remote_src),
+                        },
+                    },
+                },
+                # 5) local_path is an existing directory -> append remote basename
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "download_remote_file",
+                        "arguments": {
+                            "target": "dl-py-target",
+                            "remote_path": str(remote_src),
+                            "local_path": str(existing_dir),
+                        },
+                    },
+                },
+                # 6) missing remote file returns clean error
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "download_remote_file",
+                        "arguments": {
+                            "target": "dl-py-target",
+                            "remote_path": str(tmp_dir / "no_such_file.bin"),
+                            "local_path": str(tmp_dir / "never_created.bin"),
+                        },
+                    },
+                },
+            ],
+            extra_args=["--download-dir", str(dl_dir)],
+        )
+        by_id = {r["id"]: r for r in resps}
+
+        # Check 1
+        self.assertFalse(by_id[1]["result"]["isError"], by_id[1])
+        d1 = json.loads(by_id[1]["result"]["content"][0]["text"])
+        self.assertTrue(d1["ok"])
+        self.assertEqual(d1["bytes_downloaded"], len(blob))
+        self.assertEqual(d1["sha256"], expected_sha)
+        self.assertEqual(local_explicit.read_bytes(), blob)
+
+        # Check 2 (overwrite protection)
+        self.assertTrue(by_id[2]["result"]["isError"])
+        d2 = json.loads(by_id[2]["result"]["content"][0]["text"])
+        self.assertIn("already exists", d2["error"])
+
+        # Check 3 (overwrite=True)
+        self.assertFalse(by_id[3]["result"]["isError"], by_id[3])
+        d3 = json.loads(by_id[3]["result"]["content"][0]["text"])
+        self.assertEqual(d3["sha256"], expected_sha)
+
+        # Check 4 (auto-save in download_dir)
+        self.assertFalse(by_id[4]["result"]["isError"], by_id[4])
+        d4 = json.loads(by_id[4]["result"]["content"][0]["text"])
+        auto_saved = Path(d4["local_path"])
+        self.assertEqual(auto_saved.parent.resolve(), dl_dir.resolve())
+        self.assertEqual(auto_saved.read_bytes(), blob)
+
+        # Check 5 (directory target)
+        self.assertFalse(by_id[5]["result"]["isError"], by_id[5])
+        d5 = json.loads(by_id[5]["result"]["content"][0]["text"])
+        self.assertEqual(Path(d5["local_path"]).resolve(), (existing_dir / "remote_dump.bin").resolve())
+        self.assertEqual((existing_dir / "remote_dump.bin").read_bytes(), blob)
+
+        # Check 6 (missing remote file)
+        self.assertTrue(by_id[6]["result"]["isError"])
+        self.assertFalse((tmp_dir / "never_created.bin").exists())
+
+        # Verify Hub staging dir has no leaked files after downloads
+        self.assertEqual(len(self.state.staged_files), 0)
+        self.assertEqual(len(self.state.upload_grants), 0)
+
+        # Also test Node agent push_file if node is available
+        node_bin = shutil.which("node")
+        if node_bin:
+            self._spawn_agent("agents/agent.mjs", [node_bin], "dl-node-target")
+            node_out = tmp_dir / "from_node.bin"
+            node_resps = self._run_bridge_requests(
+                [{
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "download_remote_file",
+                        "arguments": {
+                            "target": "dl-node-target",
+                            "remote_path": str(remote_src),
+                            "local_path": str(node_out),
+                        },
+                    },
+                }]
+            )
+            self.assertFalse(node_resps[0]["result"]["isError"], node_resps[0])
+            self.assertEqual(node_out.read_bytes(), blob)
+
+        # Also test PowerShell agent (fetch_file + push_file) on Windows if powershell is available
+        if os.name == "nt":
+            ps_bin = shutil.which("powershell") or shutil.which("pwsh")
+            if ps_bin:
+                self.state.set_mode(readonly=False)
+                ps_code = self._tool_call("create_join_command", {"name": "dl-ps-target", "ttl_minutes": 10})["data"]["code"]
+                ps_proc = subprocess.Popen(
+                    [
+                        ps_bin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(ROOT_DIR / "agents" / "agent.ps1"),
+                        "-Hub", self.base_url,
+                        "-Code", ps_code,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                self.spawned_procs.append(ps_proc)
+                self._wait_for_target("dl-ps-target", timeout_s=15.0)
+                ps_uploaded = tmp_dir / "ps_uploaded.bin"
+                ps_downloaded = tmp_dir / "ps_downloaded.bin"
+                ps_resps = self._run_bridge_requests(
+                    [
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 31,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "upload_local_file",
+                                "arguments": {
+                                    "target": "dl-ps-target",
+                                    "local_path": str(remote_src),
+                                    "remote_path": str(ps_uploaded),
+                                },
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 32,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "download_remote_file",
+                                "arguments": {
+                                    "target": "dl-ps-target",
+                                    "remote_path": str(ps_uploaded),
+                                    "local_path": str(ps_downloaded),
+                                },
+                            },
+                        },
+                    ],
+                    timeout=90,
+                )
+                self.assertFalse(ps_resps[0]["result"]["isError"], ps_resps[0])
+                self.assertEqual(ps_uploaded.read_bytes(), blob)
+                self.assertFalse(ps_resps[1]["result"]["isError"], ps_resps[1])
+                self.assertEqual(ps_downloaded.read_bytes(), blob)
+
+        # Also test POSIX sh agent push_file if sh is available
+        sh_bin = self._find_posix_sh()
+        if sh_bin:
+            self.state.set_mode(readonly=True)
+            sh_code = self._tool_call("create_join_command", {"name": "dl-sh-target", "ttl_minutes": 10})["data"]["code"]
+            sh_dir_posix = self._to_posix_path(Path(sh_bin).parent)
+            sh_proc = subprocess.Popen(
+                [
+                    sh_bin,
+                    "-c",
+                    'export PATH="$1:/usr/bin:/bin:$PATH"; shift; exec "$@"',
+                    "sh",
+                    sh_dir_posix,
+                    sh_bin,
+                    self._to_posix_path(ROOT_DIR / "agents" / "agent.sh"),
+                    "--hub",
+                    self.base_url,
+                    "--code",
+                    sh_code,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.spawned_procs.append(sh_proc)
+            self._wait_for_target("dl-sh-target", timeout_s=15.0)
+            sh_out = tmp_dir / "from_sh.bin"
+            sh_resps = self._run_bridge_requests(
+                [{
+                    "jsonrpc": "2.0",
+                    "id": 41,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "download_remote_file",
+                        "arguments": {
+                            "target": "dl-sh-target",
+                            "remote_path": self._to_posix_path(remote_src),
+                            "local_path": str(sh_out),
+                        },
+                    },
+                }],
+                timeout=60,
+            )
+            self.assertFalse(sh_resps[0]["result"]["isError"], sh_resps[0])
+            self.assertEqual(sh_out.read_bytes(), blob)
 
 
 if __name__ == "__main__":

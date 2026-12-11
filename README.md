@@ -203,12 +203,13 @@ docker compose -f deploy/docker-compose.cf-tunnel.yml --profile quick up -d ops-
 ## 第二步：配置本地 Antigravity 与 WorkBuddy（只需配一次）
 
 1. **Antigravity**：参考 [antigravity_mcp.json](configs/antigravity_mcp.json)
-   - 推荐直接用 `ops-hub-http`（Streamable HTTP：`https://你的域名或IP/mcp` + `Authorization: Bearer <TOKEN>`）；
-   - 如果客户端版本只支持 Stdio，改用 `ops-hub-stdio`，通过本地 `mcp_stdio_bridge.py` 转发。
+   - **强烈推荐使用 `ops-hub-stdio`**（通过本地 `mcp_stdio_bridge.py` 转发）：自动解锁 4 项本地省上下文优化——超大 `exec_cmd`/`read_file` 输出自动落盘（仅返头尾摘要与本地路径）、去 JSON 转义并清洗 `exec_cmd` 终端 ANSI/进度条噪声、`tools/list` 隐藏冗余工具（如 `push_staged_file`），以及零上下文双向流式传输（`upload_local_file` / `download_remote_file`）；
+   - 如无本地 Python 环境，也可改用 Streamable HTTP 直连（`serverUrl: https://你的域名或IP/mcp` + `Authorization: Bearer <TOKEN>`）。
 2. **WorkBuddy**：参考 [workbuddy_mcp.json](configs/workbuddy_mcp.json)
-   - 同时支持 Streamable HTTP（`/mcp`）、Legacy SSE（`/sse?token=<TOKEN>`）与 Stdio 桥接。
+   - 同样推荐仅配置 `ops-hub-stdio`；如确需直连，可改用 Streamable HTTP（`/mcp`）或 Legacy SSE（`/sse?token=<TOKEN>`）。
 
-> 注意：把两份配置里你不需要的那一种传输方式删掉即可，避免同一个 Hub 挂载重复工具。
+> **重要**：客户端里只保留 **一种** 接入方式（推荐仅留 `ops-hub-stdio`），切勿同时挂载 `ops-hub-http` 与 `ops-hub-stdio`，否则会重复占用双倍工具 Schema 上下文。
+> Bridge 可选参数：`--spill-bytes <N>`（覆盖落盘阈值，`0` 为关闭；默认 `exec_cmd` 8KB / `read_file` 12KB）、`--output-dir <DIR>`、`--download-dir <DIR>`、`--all-tools`（显示全部工具）、`--raw`（关闭重写与落盘，原样透传 Hub JSON）。
 
 ---
 
@@ -236,7 +237,9 @@ docker compose -f deploy/docker-compose.cf-tunnel.yml --profile quick up -d ops-
    - `list_targets`：查看当前在线目标
    - `exec_cmd`：执行排查命令（Linux 使用 `/bin/sh`，Windows 使用 PowerShell；默认 32KB 输出截断、30s 超时）
    - `read_file`：按 `tail_lines` / 行号 / `grep` 查看日志
-   - `upload_file`：上传临时诊断脚本或热修配置
+   - `upload_file`：上传小体积文本/配置/诊断脚本
+   - `upload_local_file`：通过本地 Bridge 带外流式上传大文件或二进制文件到目标（SHA-256 校验 + 原子替换，不占 LLM 上下文）
+   - `download_remote_file`：通过本地 Bridge 带外流式拉取远端大日志/配置/dump 到本地磁盘（SHA-256 校验，只读模式下允许，不占 LLM 上下文）
    - `renew_join_code`：为未使用且未撤销的接入码续期（默认每次延长 30 分钟，支持已过期的闲置接入码复活）
    - `check_hub_update`：检查 GitHub Release 是否有新版本
    - `disconnect_target`：排障结束，一键让远端 Agent 退出并删除临时 `ops-agent-*` 目录

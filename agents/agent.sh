@@ -604,6 +604,49 @@ EOF
       fi
       ;;
 
+    push_file)
+      GRANT_ID=$(kv_get "$POLL_OUT" "GRANT_ID")
+      UP_TOKEN=$(kv_get "$POLL_OUT" "UPLOAD_TOKEN")
+      RPATH_B64=$(kv_get "$POLL_OUT" "REMOTE_PATH_B64")
+      MAX_BYTES_VAL=$(kv_get "$POLL_OUT" "MAX_BYTES")
+      PUSH_TO=$(kv_get "$POLL_OUT" "TIMEOUT")
+      [ -z "$PUSH_TO" ] && PUSH_TO=120
+      RPATH=$(b64_decode_str "$RPATH_B64")
+      if [ -z "$RPATH" ] || [ -z "$GRANT_ID" ] || [ -z "$UP_TOKEN" ]; then
+        OK_FLAG=0
+        EXIT_CODE=1
+        ERR_MSG="remote_path, grant_id, and upload_token are required"
+      elif [ ! -f "$RPATH" ]; then
+        OK_FLAG=0
+        EXIT_CODE=1
+        ERR_MSG="file not found: $RPATH"
+      else
+        FILE_SIZE=$(wc -c < "$RPATH" 2>/dev/null | tr -d ' ')
+        [ -z "$FILE_SIZE" ] && FILE_SIZE=0
+        if [ -n "$MAX_BYTES_VAL" ] && [ "$MAX_BYTES_VAL" -gt 0 ] 2>/dev/null && [ "$FILE_SIZE" -gt "$MAX_BYTES_VAL" ] 2>/dev/null; then
+          OK_FLAG=0
+          EXIT_CODE=1
+          ERR_MSG="file too large (${FILE_SIZE} bytes, limit ${MAX_BYTES_VAL} bytes)"
+        else
+          UP_RESP="${TMP_DIR}/push_resp.txt"
+          UP_URL="${HUB}/api/agent/upload_file?id=${AGENT_ID}&grant_id=${GRANT_ID}&token=${UP_TOKEN}"
+          UP_CODE=$(http_req POST "$UP_URL" "$UP_RESP" "$RPATH" "$AGENT_TOKEN" "$PUSH_TO")
+          if [ "$UP_CODE" = "200" ]; then
+            printf 'pushed %s (%s bytes)' "$RPATH" "$FILE_SIZE" > "$OUT_FILE"
+          else
+            OK_FLAG=0
+            EXIT_CODE=1
+            UP_DETAIL=$(tr '\r\n' ' ' < "$UP_RESP" 2>/dev/null | cut -c1-240)
+            if [ -n "$UP_DETAIL" ]; then
+              ERR_MSG="upload failed with HTTP ${UP_CODE}: ${UP_DETAIL}"
+            else
+              ERR_MSG="upload failed with HTTP ${UP_CODE}"
+            fi
+          fi
+        fi
+      fi
+      ;;
+
     *)
       OK_FLAG=0
       EXIT_CODE=1
