@@ -7,6 +7,7 @@ import argparse
 import ast
 import base64
 from collections import deque
+import gzip
 import hashlib
 import hmac
 from http import HTTPStatus
@@ -54,6 +55,8 @@ MAX_PROFILE_DEPTH = 16
 MAX_TARGET_LOGS_PER_HOST = 200
 MAX_TARGET_LOG_HOSTS = 500
 MAX_AUDIT_TEXT_CHARS = 16384
+MAX_INLINE_GUARD_PROFILE_BYTES = 4096
+GZIP_MIN_BYTES = 1024
 ADMIN_PASSWORD_MIN_LEN = 6
 ADMIN_PASSWORD_MAX_LEN = 128
 ADMIN_PASSWORD_PBKDF2_ITERS = 200_000
@@ -2731,6 +2734,7 @@ class HubState:
         self.target_profiles: dict[str, dict[str, Any]] = {}
         self.target_logs: dict[str, deque[dict[str, Any]]] = {}
         self.session_read_profiles: dict[str, set[str]] = {}
+        self.session_profile_hinted: dict[str, set[str]] = {}
         self.agents: dict[str, AgentRecord] = {}
         self.mcp_sessions: dict[str, dict[str, Any]] = {}
         self.sse_sessions: dict[str, queue.Queue[tuple[str, str]]] = {}
@@ -3625,18 +3629,44 @@ class HubState:
                 return ""
             return _summarize_profile_data(prof.get("data") or {})
 
+    def get_profile_data_by_key(self, host_key: str) -> dict[str, Any] | None:
+        with self.lock:
+            prof = self.target_profiles.get(host_key)
+            if not prof or not isinstance(prof.get("data"), dict) or not prof["data"]:
+                return None
+            return json.loads(json.dumps(prof["data"], ensure_ascii=False))
+
     def _session_bucket_key(self, session_id: str) -> str:
         sid = (session_id or "").strip()
         return sid if sid else "__default__"
 
     def reset_session_profile_reads(self, session_id: str) -> None:
         with self.lock:
-            self.session_read_profiles[self._session_bucket_key(session_id)] = set()
+            bucket = self._session_bucket_key(session_id)
+            self.session_read_profiles[bucket] = set()
+            self.session_profile_hinted[bucket] = set()
             while len(self.session_read_profiles) > 500:
                 oldest = next(iter(self.session_read_profiles))
                 if oldest == "__default__":
                     break
                 del self.session_read_profiles[oldest]
+            while len(self.session_profile_hinted) > 500:
+                oldest = next(iter(self.session_profile_hinted))
+                if oldest == "__default__":
+                    break
+                del self.session_profile_hinted[oldest]
+
+    def mark_session_profile_hinted(self, session_id: str, host_key: str) -> bool:
+        """Record profile_hint for (session_id, host_key); return True only on the first time."""
+        if not host_key:
+            return False
+        with self.lock:
+            bucket = self._session_bucket_key(session_id)
+            s = self.session_profile_hinted.setdefault(bucket, set())
+            if host_key in s:
+                return False
+            s.add(host_key)
+            return True
 
     def mark_session_profile_read(self, session_id: str, host_key: str) -> None:
         if not host_key:
@@ -4898,6 +4928,14 @@ MCP_TOOLS = [
                     "description": "Maximum combined stdout/stderr bytes returned (default 32768).",
                     "default": 32768,
                 },
+                "grep": {
+                    "type": "string",
+                    "description": "Optional substring filter applied to stdout/stderr lines on the remote target before returning.",
+                },
+                "tail_lines": {
+                    "type": "integer",
+                    "description": "Optional number of trailing lines to keep from stdout/stderr on the remote target (1-5000).",
+                },
             },
             "required": ["target", "cmd"],
             "additionalProperties": False,
@@ -4926,6 +4964,31 @@ MCP_TOOLS = [
                 },
             },
             "required": ["target", "path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "patch_file",
+        "description": "Apply a targeted exact-text replacement to a remote text/config file on a connected target without rewriting the whole file (atomic replace; blocked in readonly mode).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Logical target name or agent_id."},
+                "remote_path": {"type": "string", "description": "Path to the existing text file on the target."},
+                "old_text": {"type": "string", "description": "Exact existing text to replace (must be non-empty and unique unless replace_all=true)."},
+                "new_text": {"type": "string", "description": "Replacement text (empty string deletes old_text)."},
+                "replace_all": {
+                    "type": "boolean",
+                    "description": "Replace all occurrences of old_text instead of requiring a single unique match (default false).",
+                    "default": False,
+                },
+                "create_backup": {
+                    "type": "boolean",
+                    "description": "Write a .bak backup copy alongside remote_path before replacing (default false).",
+                    "default": False,
+                },
+            },
+            "required": ["target", "remote_path", "old_text", "new_text"],
             "additionalProperties": False,
         },
     },
@@ -5243,7 +5306,12 @@ def _check_profile_guard(
     source: str,
     action: str,
 ) -> dict[str, Any] | None:
-    """Require MCP sessions to read a target's existing profile once before mutating actions."""
+    """Require MCP sessions to read a target's existing profile once before mutating actions.
+
+    When the saved profile fits within MAX_INLINE_GUARD_PROFILE_BYTES, inline it directly in the
+    guard response and mark the profile as read for this session so the LLM can review the rules
+    and retry without spending an extra get_target_profile round-trip.
+    """
     if source != "mcp":
         return None
     hk = compute_profile_key(ag.hostname, ag.name)
@@ -5252,6 +5320,30 @@ def _check_profile_guard(
     if state.has_session_read_profile(session_id, hk):
         return None
     summary = state.get_profile_summary_by_key(hk)
+    prof_data = state.get_profile_data_by_key(hk)
+    inlined_profile: dict[str, Any] | None = None
+    if prof_data is not None:
+        encoded = json.dumps(prof_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="replace")
+        if len(encoded) <= MAX_INLINE_GUARD_PROFILE_BYTES:
+            inlined_profile = prof_data
+
+    if inlined_profile is not None:
+        state.mark_session_profile_read(session_id, hk)
+        return {
+            "ok": False,
+            "profile_guard_blocked": True,
+            "profile_auto_marked_read": True,
+            "target": ag.name,
+            "agent_id": ag.agent_id,
+            "host_key": hk,
+            "profile": inlined_profile,
+            "profile_summary": summary,
+            "error": (
+                f"[PROFILE GUARD] Target '{ag.name}' has a saved environment profile (attached in 'profile' below and marked read for this session). "
+                f"Review deployment/restart rules before retrying {action} (or call get_target_profile if needed)."
+            ),
+        }
+
     return {
         "ok": False,
         "profile_guard_blocked": True,
@@ -5265,6 +5357,97 @@ def _check_profile_guard(
             + (f" Summary: {summary}" if summary else "")
         ),
     }
+
+
+def _apply_exec_output_filters(text: str, grep_text: str, tail_lines: int | None) -> str:
+    if not text or (not grep_text and tail_lines is None):
+        return text
+    lines = text.splitlines(keepends=True)
+    if grep_text:
+        lines = [ln for ln in lines if grep_text in ln]
+    if tail_lines is not None and tail_lines > 0 and len(lines) > tail_lines:
+        lines = lines[-tail_lines:]
+    return "".join(lines)
+
+
+def _hub_fallback_patch_file(
+    state: HubState,
+    ag: AgentRecord,
+    remote_path: str,
+    old_text: str,
+    new_text: str,
+    replace_all: bool,
+    create_backup: bool,
+) -> dict[str, Any]:
+    """Fallback patch_file via read_file -> replace in Hub -> upload_file for sh/legacy agents.
+
+    The full file stays strictly between Agent and Hub and never enters LLM context.
+    """
+    read_res = state.dispatch_task(
+        ag,
+        "read_file",
+        {
+            "path": remote_path,
+            "start_line": 1,
+            "end_line": 1_000_000,
+            "max_bytes": 262144,
+        },
+        wait_timeout=25.0,
+    )
+    if not read_res.get("ok"):
+        return {"ok": False, "error": str(read_res.get("error") or f"failed to read {remote_path}")}
+    if read_res.get("truncated"):
+        return {
+            "ok": False,
+            "error": (
+                f"file '{remote_path}' exceeds 256KB fallback limit for patch_file on '{ag.runtime}' agent; "
+                "use download_remote_file + local edit + upload_local_file instead"
+            ),
+        }
+    content = read_res.get("content")
+    if content is None and isinstance(read_res.get("stdout"), str):
+        content = read_res["stdout"]
+    content_str = str(content or "")
+
+    count = content_str.count(old_text)
+    if count == 0:
+        return {"ok": False, "error": f"old_text not found in {remote_path}"}
+    if count > 1 and not replace_all:
+        return {
+            "ok": False,
+            "error": f"old_text matched {count} times in {remote_path}; provide more context or set replace_all=true",
+        }
+
+    if create_backup:
+        bak_res = state.dispatch_task(
+            ag,
+            "upload_file",
+            {"remote_path": f"{remote_path}.bak", "content": content_str, "is_base64": False, "chmod": ""},
+            wait_timeout=25.0,
+        )
+        if not bak_res.get("ok"):
+            return {"ok": False, "error": f"failed to write backup {remote_path}.bak: {bak_res.get('error', '')}"}
+
+    updated = content_str.replace(old_text, new_text) if replace_all else content_str.replace(old_text, new_text, 1)
+    replacements = count if replace_all else 1
+    up_res = state.dispatch_task(
+        ag,
+        "upload_file",
+        {"remote_path": remote_path, "content": updated, "is_base64": False, "chmod": ""},
+        wait_timeout=25.0,
+    )
+    if not up_res.get("ok"):
+        return {"ok": False, "error": str(up_res.get("error") or f"failed to write {remote_path}")}
+    out: dict[str, Any] = {
+        "ok": True,
+        "remote_path": remote_path,
+        "replacements": replacements,
+        "bytes_written": len(updated.encode("utf-8", errors="replace")),
+        "fallback": True,
+    }
+    if create_backup:
+        out["backup_path"] = f"{remote_path}.bak"
+    return out
 
 
 def call_mcp_tool(
@@ -5387,17 +5570,37 @@ def call_mcp_tool(
 
         timeout_s = max(1, min(120, int(args.get("timeout_seconds", 30))))
         max_bytes = max(512, min(262144, int(args.get("max_bytes", 32768))))
+        grep_text = str(args.get("grep") or "")
+        tail_lines_val: int | None = None
+        if args.get("tail_lines") is not None:
+            try:
+                tail_lines_val = max(1, min(5000, int(args["tail_lines"])))
+            except (TypeError, ValueError):
+                return _tool_result({"ok": False, "error": "tail_lines must be an integer"}, is_error=True)
+        task_payload: dict[str, Any] = {
+            "cmd": cmd,
+            "timeout_seconds": timeout_s,
+            "cwd": cwd,
+            "max_bytes": max_bytes,
+        }
+        if grep_text:
+            task_payload["grep"] = grep_text
+            req_meta["grep"] = grep_text
+        if tail_lines_val is not None:
+            task_payload["tail_lines"] = tail_lines_val
+            req_meta["tail_lines"] = tail_lines_val
         res = state.dispatch_task(
             ag,
             "exec_cmd",
-            {
-                "cmd": cmd,
-                "timeout_seconds": timeout_s,
-                "cwd": cwd,
-                "max_bytes": max_bytes,
-            },
+            task_payload,
             wait_timeout=timeout_s + 10.0,
         )
+        if (grep_text or tail_lines_val is not None) and not res.get("filtered"):
+            if isinstance(res.get("stdout"), str) and res["stdout"]:
+                res["stdout"] = _apply_exec_output_filters(res["stdout"], grep_text, tail_lines_val)
+            if isinstance(res.get("stderr"), str) and res["stderr"]:
+                res["stderr"] = _apply_exec_output_filters(res["stderr"], grep_text, tail_lines_val)
+            res["filtered"] = True
         is_err = not bool(res.get("ok", False))
         state.record_target_log(
             host_key=hk,
@@ -5419,11 +5622,10 @@ def call_mcp_tool(
         )
         out_payload: dict[str, Any] = {"target": ag.name, "agent_id": ag.agent_id, **res}
         if source == "mcp" and not is_err and not state.has_target_profile(hk):
-            out_payload["profile_hint"] = (
-                "No environment profile saved for this target yet. After discovering project paths, "
-                "deployment/process manager (e.g. Baota/systemd/docker/pm2), dependencies, or restart caveats, "
-                "call upsert_target_profile to record them for future sessions."
-            )
+            if state.mark_session_profile_hinted(session_id, hk):
+                out_payload["profile_hint"] = (
+                    "No profile saved for this target yet; call upsert_target_profile once you discover key paths, process manager, or restart rules."
+                )
         return _tool_result(out_payload, is_error=is_err)
 
     if name == "read_file":
@@ -5450,6 +5652,10 @@ def call_mcp_tool(
             payload["grep"] = str(args["grep"])
 
         res = state.dispatch_task(ag, "read_file", payload, wait_timeout=25.0)
+        if "content" not in res and isinstance(res.get("stdout"), str):
+            res["content"] = res["stdout"]
+        if "path" not in res:
+            res["path"] = path
         is_err = not bool(res.get("ok", False))
         hk = compute_profile_key(ag.hostname, ag.name)
         state.record_target_log(
@@ -5474,6 +5680,108 @@ def call_mcp_tool(
                 "content": _truncate_audit_text(res.get("content", "")),
                 "error": _truncate_audit_text(res.get("error", "")),
                 "truncated": bool(res.get("truncated", False)),
+            },
+        )
+        return _tool_result({"target": ag.name, "agent_id": ag.agent_id, **res}, is_error=is_err)
+
+    if name == "patch_file":
+        t0 = time.time()
+        target = str(args.get("target") or "")
+        remote_path = str(args.get("remote_path") or "").strip()
+        old_text = args.get("old_text")
+        new_text = args.get("new_text")
+        replace_all = _parse_bool_value(args.get("replace_all", False))
+        create_backup = _parse_bool_value(args.get("create_backup", False))
+        old_str = str(old_text) if old_text is not None else ""
+        new_str = str(new_text) if new_text is not None else ""
+        req_meta = {
+            "remote_path": remote_path,
+            "old_bytes": len(old_str.encode("utf-8", errors="replace")),
+            "new_bytes": len(new_str.encode("utf-8", errors="replace")),
+            "replace_all": replace_all,
+            "create_backup": create_backup,
+        }
+        ag, err = state.resolve_target(target)
+        hk = compute_profile_key(ag.hostname, ag.name) if ag is not None else ""
+
+        if state.readonly:
+            ro_err = "[READONLY MODE] patch_file is disabled while Hub is in readonly mode. Switch Hub to read-write mode in Web Console first."
+            if ag is not None:
+                state.record_target_log(
+                    host_key=hk,
+                    target=ag.name,
+                    agent_id=ag.agent_id,
+                    source=source,
+                    action="patch_file",
+                    ok=False,
+                    status="readonly_blocked",
+                    duration_ms=int((time.time() - t0) * 1000),
+                    request=req_meta,
+                    response={"error": ro_err},
+                )
+            return _tool_result(
+                {"ok": False, "readonly_blocked": True, "error": ro_err},
+                is_error=True,
+            )
+        if not remote_path:
+            return _tool_result({"ok": False, "error": "remote_path is required"}, is_error=True)
+        if not old_str:
+            return _tool_result({"ok": False, "error": "old_text must be non-empty"}, is_error=True)
+        if err or ag is None:
+            return _tool_result({"ok": False, "error": err}, is_error=True)
+
+        guard_err = _check_profile_guard(state, ag, session_id, source, "patch_file")
+        if guard_err is not None:
+            state.record_target_log(
+                host_key=hk,
+                target=ag.name,
+                agent_id=ag.agent_id,
+                source=source,
+                action="patch_file",
+                ok=False,
+                status="profile_guard_blocked",
+                duration_ms=int((time.time() - t0) * 1000),
+                request=req_meta,
+                response={"error": guard_err["error"]},
+            )
+            return _tool_result(guard_err, is_error=True)
+
+        if ag.runtime == "sh":
+            res = _hub_fallback_patch_file(state, ag, remote_path, old_str, new_str, replace_all, create_backup)
+        else:
+            res = state.dispatch_task(
+                ag,
+                "patch_file",
+                {
+                    "remote_path": remote_path,
+                    "old_text": old_str,
+                    "new_text": new_str,
+                    "replace_all": replace_all,
+                    "create_backup": create_backup,
+                },
+                wait_timeout=25.0,
+            )
+            err_low = str(res.get("error") or "").lower()
+            if not res.get("ok") and ("unknown action" in err_low or "unsupported action" in err_low):
+                res = _hub_fallback_patch_file(state, ag, remote_path, old_str, new_str, replace_all, create_backup)
+
+        is_err = not bool(res.get("ok", False))
+        state.record_target_log(
+            host_key=hk,
+            target=ag.name,
+            agent_id=ag.agent_id,
+            source=source,
+            action="patch_file",
+            ok=not is_err,
+            status="ok" if not is_err else "error",
+            duration_ms=int((time.time() - t0) * 1000),
+            request=req_meta,
+            response={
+                "remote_path": res.get("remote_path", remote_path),
+                "replacements": res.get("replacements"),
+                "bytes_written": res.get("bytes_written"),
+                "backup_path": res.get("backup_path", ""),
+                "error": _truncate_audit_text(res.get("error", "")),
             },
         )
         return _tool_result({"target": ag.name, "agent_id": ag.agent_id, **res}, is_error=is_err)
@@ -5786,12 +6094,337 @@ def call_mcp_tool(
     return _tool_result({"ok": False, "error": f"unknown tool: {name}"}, is_error=True)
 
 
+_COMPACT_ANSI_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[@-Z\\-_]"
+)
+_COMPACT_PS_CLIXML_PROGRESS_RE = re.compile(
+    r'<Objs\s+[^>]*xmlns="http://schemas\.microsoft\.com/powershell/2004/04"[^>]*>'
+    r'(?:\s*<Obj\s+S="progress"[\s\S]*?</Obj>\s*)+'
+    r'</Objs>'
+)
+
+_HUB_COMPACT_TOOL_DESCRIPTIONS: dict[str, str] = {
+    "create_join_command": "Generate temporary or permanent join code and Linux/Windows one-line commands.",
+    "list_targets": "List targets (os, status, has_profile/profile_summary).",
+    "exec_cmd": "Run shell command on target (Linux /bin/sh or Windows PowerShell; supports remote grep/tail_lines; check profile before writes).",
+    "read_file": "Read remote file by tail_lines, start_line/end_line, or grep.",
+    "patch_file": "Targeted exact-text edit on remote text file (atomic; preferred over upload_file for small edits).",
+    "upload_file": "Write/overwrite small remote text/config file (use patch_file for small edits, upload_local_file for large/binary).",
+    "upload_local_file": "Stream local file to target with SHA-256 verify (zero context overhead; Bridge only).",
+    "download_remote_file": "Stream remote file to local disk with SHA-256 verify (readonly ok; Bridge only).",
+    "push_staged_file": "Push Hub-staged file_id to target with SHA-256 verify.",
+    "get_target_profile": "Read target's saved environment profile (paths, panel/process manager, restart rules; readonly ok).",
+    "upsert_target_profile": "Save or deep-merge free-form JSON host profile (null deletes key; readonly ok).",
+    "delete_target_profile": "Delete profile keys (dot-paths) or entire profile (readonly ok).",
+    "rename_target": "Rename online target (remembers hostname alias across reconnects).",
+    "disconnect_target": "Stop remote agent and clean up temp dir.",
+    "list_join_codes": "List join codes with status, uses, TTL, and targets.",
+    "revoke_join_code": "Revoke join code immediately (optionally disconnect targets).",
+    "renew_join_code": "Extend unused temporary join code TTL (+30m default).",
+    "check_hub_update": "Check GitHub Releases for newer Hub version.",
+}
+
+_HUB_COMPACT_PARAM_DESCRIPTIONS: dict[str, str] = {
+    "target": "Target name, agent_id, or unique IP.",
+    "cmd": "Shell command.",
+    "cwd": "Working directory.",
+    "timeout_seconds": "Timeout seconds.",
+    "max_bytes": "Max output bytes.",
+    "grep": "Substring line filter.",
+    "tail_lines": "Last N lines.",
+    "path": "Remote file path.",
+    "remote_path": "Remote destination path.",
+    "local_path": "Local file path.",
+    "start_line": "1-based start line.",
+    "end_line": "1-based end line.",
+    "old_text": "Exact text to replace (non-empty).",
+    "new_text": "Replacement text.",
+    "replace_all": "Replace all matches.",
+    "create_backup": "Save .bak before write.",
+    "content": "UTF-8 or base64 content.",
+    "is_base64": "True if content is base64.",
+    "chmod": "Octal mode e.g. '0755'.",
+    "overwrite": "Overwrite existing local file.",
+    "file_id": "Staged file_id.",
+    "keep_staged": "Keep staged file after push.",
+    "new_name": "New target name.",
+    "remember": "Persist hostname alias.",
+    "include_offline": "Include offline targets.",
+    "include_inactive": "Include used/expired/revoked codes.",
+    "status": "Filter: active|used|expired|revoked.",
+    "code": "Join code.",
+    "disconnect_targets": "Also disconnect targets using this code.",
+    "extend_minutes": "Minutes to add.",
+    "name": "Optional target name override.",
+    "permanent": "Long-lived code (no TTL/idle/use limit).",
+    "ttl_minutes": "Validity minutes (0=never).",
+    "idle_minutes": "Agent idle auto-exit minutes (0=disable).",
+    "max_uses": "Max registrations (0=unlimited).",
+    "data": "Free-form JSON object.",
+    "mode": "merge (null deletes key) or replace.",
+    "keys": "Top-level keys or dot-paths to delete.",
+    "include_releases": "Include recent release tags.",
+    "tag": "Specific release tag.",
+}
+
+
+def _hub_apply_backspaces(line: str) -> str:
+    if "\x08" not in line:
+        return line
+    buf: list[str] = []
+    for ch in line:
+        if ch == "\x08":
+            if buf:
+                buf.pop()
+        else:
+            buf.append(ch)
+    return "".join(buf)
+
+
+def _hub_clean_terminal_output(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = text.replace("\r\n", "\n")
+    cleaned = _COMPACT_ANSI_RE.sub("", cleaned)
+    if "#< CLIXML" in cleaned and _COMPACT_PS_CLIXML_PROGRESS_RE.search(cleaned):
+        cleaned = _COMPACT_PS_CLIXML_PROGRESS_RE.sub("", cleaned)
+        cleaned = re.sub(r"(?m)^#< CLIXML\s*\n?", "", cleaned)
+
+    normalized_lines: list[str] = []
+    for line in cleaned.split("\n"):
+        if "\r" in line:
+            kept = ""
+            for part in reversed(line.split("\r")):
+                if part != "":
+                    kept = part
+                    break
+            line = kept
+        if "\x08" in line:
+            line = _hub_apply_backspaces(line)
+        normalized_lines.append(line.rstrip(" \t"))
+
+    # Collapse 3+ consecutive empty lines into 1 empty line, and fold 4+ consecutive identical lines
+    out_lines: list[str] = []
+    blank_run = 0
+    idx = 0
+    n_lines = len(normalized_lines)
+    while idx < n_lines:
+        ln = normalized_lines[idx]
+        if ln == "":
+            blank_run += 1
+            if blank_run <= 1:
+                out_lines.append("")
+            idx += 1
+            continue
+        blank_run = 0
+        run_end = idx + 1
+        while run_end < n_lines and normalized_lines[run_end] == ln:
+            run_end += 1
+        run_len = run_end - idx
+        if run_len >= 4:
+            out_lines.append(ln)
+            out_lines.append(f"... [repeated {run_len - 1} more times]")
+        else:
+            for _ in range(run_len):
+                out_lines.append(ln)
+        idx = run_end
+    return "\n".join(out_lines)
+
+
+def _hub_prune_empty(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _hub_prune_empty(v) for k, v in obj.items() if v is not None and v != ""}
+    if isinstance(obj, list):
+        return [_hub_prune_empty(item) for item in obj]
+    return obj
+
+
+def _hub_compact_json(data: Any) -> str:
+    return json.dumps(_hub_prune_empty(data), ensure_ascii=False, separators=(",", ":"))
+
+
+def _hub_format_compact_tool_text(tool_name: str, data: dict[str, Any]) -> str:
+    if tool_name == "exec_cmd":
+        stdout_raw = str(data.get("stdout") or "")
+        stderr_raw = str(data.get("stderr") or "")
+        ok = bool(data.get("ok", False))
+        if not ok and not stdout_raw and not stderr_raw:
+            return _hub_compact_json(data)
+        stdout = _hub_clean_terminal_output(stdout_raw)
+        stderr = _hub_clean_terminal_output(stderr_raw)
+        if stdout and stderr:
+            body = f"{stdout.rstrip(chr(10))}\n--- stderr ---\n{stderr}"
+        elif stdout:
+            body = stdout
+        elif stderr:
+            body = f"--- stderr ---\n{stderr}"
+        else:
+            body = ""
+        meta = ["exec_cmd"]
+        if data.get("target"):
+            meta.append(f"target={data['target']}")
+        meta.append(f"ok={'true' if ok else 'false'}")
+        if data.get("exit_code") is not None:
+            meta.append(f"exit={data['exit_code']}")
+        if data.get("truncated"):
+            meta.append("truncated=true")
+        if data.get("error"):
+            meta.append(f"error={str(data['error']).replace(chr(10), ' ')}")
+        hint = str(data.get("profile_hint") or "").strip()
+        hint_suffix = f"\n[hint: {hint}]" if hint else ""
+        header = f"[{' '.join(meta)}]"
+        rendered = f"{header}\n{body}" if body else header
+        return f"{rendered}{hint_suffix}"
+
+    if tool_name == "read_file":
+        ok = bool(data.get("ok", False))
+        if not ok and "content" not in data:
+            return _hub_compact_json(data)
+        content = str(data.get("content") or "")
+        meta = ["read_file"]
+        if data.get("target"):
+            meta.append(f"target={data['target']}")
+        if data.get("path"):
+            meta.append(f"path={data['path']}")
+        start_ln = data.get("start_line")
+        end_ln = data.get("end_line")
+        ret_ln = data.get("returned_lines")
+        tot_ln = data.get("total_lines")
+        if start_ln is not None and end_ln is not None and tot_ln is not None:
+            meta.append(f"lines={start_ln}-{end_ln}/{tot_ln}")
+        elif ret_ln is not None and tot_ln is not None:
+            meta.append(f"lines={ret_ln}/{tot_ln}")
+        if data.get("truncated"):
+            meta.append("truncated=true")
+        if data.get("error"):
+            meta.append(f"error={str(data['error']).replace(chr(10), ' ')}")
+        header = f"[{' '.join(meta)}]"
+        return f"{header}\n{content}" if content else header
+
+    if tool_name == "list_targets":
+        targets = data.get("targets")
+        if not isinstance(targets, list):
+            return _hub_compact_json(data)
+        ro = bool(data.get("readonly_mode", False))
+        hdr = [f"targets count={data.get('count', len(targets))}", f"readonly={'true' if ro else 'false'}"]
+        rem = data.get("readwrite_remaining_seconds")
+        if not ro and isinstance(rem, (int, float)) and rem > 0:
+            hdr.append(f"rw_rem={int(rem)}s")
+        lines = [f"[{' '.join(hdr)}]"]
+        for t in targets:
+            if not isinstance(t, dict):
+                continue
+            parts = [
+                str(t.get("name") or ""),
+                str(t.get("status") or ""),
+                f"{t.get('os') or ''}/{t.get('arch') or ''}".strip("/"),
+            ]
+            usr = str(t.get("user") or "")
+            rip = str(t.get("remote_ip") or "")
+            if usr or rip:
+                parts.append(f"{usr}@{rip}".strip("@"))
+            if t.get("cwd"):
+                parts.append(f"cwd={t['cwd']}")
+            if t.get("has_profile"):
+                ps = str(t.get("profile_summary") or "")
+                parts.append(f"profile={ps}" if ps else "profile=yes")
+            lines.append(" | ".join(p for p in parts if p))
+        return "\n".join(lines)
+
+    if tool_name in ("create_join_command", "renew_join_code") and isinstance(data.get("commands"), dict):
+        cmds = data["commands"]
+        hdr = [tool_name, f"code={data.get('code', '')}"]
+        if data.get("permanent"):
+            hdr.append("permanent=true")
+        elif data.get("ttl_minutes") is not None:
+            hdr.append(f"ttl={data['ttl_minutes']}m")
+        if data.get("name_override"):
+            hdr.append(f"name={data['name_override']}")
+        lines = [f"[{' '.join(hdr)}]"]
+        for key in ("wget", "curl", "powershell"):
+            if cmds.get(key):
+                lines.append(f"{key}: {cmds[key]}")
+        return "\n".join(lines)
+
+    if tool_name == "get_target_profile" and data.get("ok"):
+        hdr = ["profile", f"target={data.get('target', '')}", f"exists={'true' if data.get('exists') else 'false'}"]
+        if not data.get("exists"):
+            return f"[{' '.join(hdr)}]"
+        return f"[{' '.join(hdr)}]\n{_hub_compact_json(data.get('data') or {})}"
+
+    return _hub_compact_json(data)
+
+
+def _compact_mcp_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in tools:
+        cloned = dict(item)
+        name = str(item.get("name") or "")
+        if name in _HUB_COMPACT_TOOL_DESCRIPTIONS:
+            cloned["description"] = _HUB_COMPACT_TOOL_DESCRIPTIONS[name]
+        schema = item.get("inputSchema")
+        if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
+            new_schema = dict(schema)
+            new_props: dict[str, Any] = {}
+            for pname, pdef in schema["properties"].items():
+                if isinstance(pdef, dict):
+                    pcopy = dict(pdef)
+                    if pname in _HUB_COMPACT_PARAM_DESCRIPTIONS:
+                        pcopy["description"] = _HUB_COMPACT_PARAM_DESCRIPTIONS[pname]
+                    new_props[pname] = pcopy
+                else:
+                    new_props[pname] = pdef
+            new_schema["properties"] = new_props
+            cloned["inputSchema"] = new_schema
+        out.append(cloned)
+    return out
+
+
+def _compact_instructions(readonly: bool) -> str:
+    base = (
+        "Ops MCP Hub manages remote Linux/TKE/Windows targets via outbound agents. "
+        "Check list_targets (os: Linux /bin/sh vs Windows PowerShell; has_profile). "
+        "Always review saved target profiles before writes/restarts and update profiles via upsert_target_profile when discovering deployment details. "
+        "Prefer patch_file for small text edits, upload_local_file/download_remote_file for large/binary files, "
+        "and combine read-only probes or use grep/tail_lines to minimize round-trips and context."
+    )
+    if readonly:
+        return base + " [READONLY MODE: only read-only exec_cmd/read_file/download_remote_file/profile tools allowed; switch mode in Web Console]"
+    return base
+
+
+def _compact_tool_result(tool_name: str, result: dict[str, Any]) -> dict[str, Any]:
+    content = result.get("content")
+    if not isinstance(content, list) or not content:
+        return result
+    first = content[0]
+    if not isinstance(first, dict) or first.get("type") != "text":
+        return result
+    raw_text = first.get("text")
+    if not isinstance(raw_text, str):
+        return result
+    try:
+        data = json.loads(raw_text)
+    except Exception:
+        return result
+    if not isinstance(data, dict):
+        return result
+    new_first = dict(first)
+    new_first["text"] = _hub_format_compact_tool_text(tool_name, data)
+    new_res = dict(result)
+    new_res["content"] = [new_first, *content[1:]]
+    return new_res
+
+
 def handle_jsonrpc(
     state: HubState,
     msg: dict[str, Any],
     hub_url: str,
     protocol_version: str = PROTOCOL_VERSION_STREAMABLE,
     session_id: str = "",
+    compact: bool = False,
 ) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 request or notification and return response or None."""
     method = msg.get("method")
@@ -5815,6 +6448,25 @@ def handle_jsonrpc(
         state.reset_session_profile_reads(session_id)
         client_proto = params.get("protocolVersion") or protocol_version
         chosen_proto = client_proto if client_proto in (PROTOCOL_VERSION_STREAMABLE, PROTOCOL_VERSION_SSE, "2025-06-18") else protocol_version
+        instructions_text = (
+            _compact_instructions(state.readonly)
+            if compact
+            else (
+                "Ops MCP Hub manages remote TKE containers, Linux servers, and Windows machines via outbound agents. "
+                "Use create_join_command to generate one-line Linux (wget/curl) and Windows (PowerShell) join commands, "
+                "list_join_codes/renew_join_code/revoke_join_code to inspect, extend (+30m), or revoke join codes, "
+                "list_targets to inspect online targets (check 'os' for Linux /bin/sh vs Windows PowerShell, and 'has_profile'/'profile_summary' for saved environment notes; target accepts logical name, agent_id, or unique remote IP), "
+                "get_target_profile/upsert_target_profile/delete_target_profile to read and maintain free-form per-host environment profiles (project paths, deployment panel/process manager such as Baota/systemd/docker/pm2, dependencies, restart rules, and caveats; ALWAYS call get_target_profile before write/restart commands when has_profile=true, and call upsert_target_profile after discovering or changing host/project deployment details), "
+                "rename_target to assign short memorable names to online hosts (remembered across reconnects), "
+                "exec_cmd/read_file/patch_file/upload_file/upload_local_file/download_remote_file to troubleshoot or deploy, check_hub_update to check GitHub Releases, "
+                "and disconnect_target when finished."
+                + (
+                    " [READONLY MODE: only read-only diagnostic commands are allowed in exec_cmd and patch_file/upload_file are disabled; profile tools remain available; mode can only be switched in Web Console]"
+                    if state.readonly
+                    else ""
+                )
+            )
+        )
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -5827,21 +6479,7 @@ def handle_jsonrpc(
                     "name": SERVER_NAME,
                     "version": SERVER_VERSION,
                 },
-                "instructions": (
-                    "Ops MCP Hub manages remote TKE containers, Linux servers, and Windows machines via outbound agents. "
-                    "Use create_join_command to generate one-line Linux (wget/curl) and Windows (PowerShell) join commands, "
-                    "list_join_codes/renew_join_code/revoke_join_code to inspect, extend (+30m), or revoke join codes, "
-                    "list_targets to inspect online targets (check 'os' for Linux /bin/sh vs Windows PowerShell, and 'has_profile'/'profile_summary' for saved environment notes; target accepts logical name, agent_id, or unique remote IP), "
-                    "get_target_profile/upsert_target_profile/delete_target_profile to read and maintain free-form per-host environment profiles (project paths, deployment panel/process manager such as Baota/systemd/docker/pm2, dependencies, restart rules, and caveats; ALWAYS call get_target_profile before write/restart commands when has_profile=true, and call upsert_target_profile after discovering or changing host/project deployment details), "
-                    "rename_target to assign short memorable names to online hosts (remembered across reconnects), "
-                    "exec_cmd/read_file/upload_file/upload_local_file/download_remote_file to troubleshoot or deploy, check_hub_update to check GitHub Releases, "
-                    "and disconnect_target when finished."
-                    + (
-                        " [READONLY MODE: only read-only diagnostic commands are allowed in exec_cmd and upload_file is disabled; profile tools remain available; mode can only be switched in Web Console]"
-                        if state.readonly
-                        else ""
-                    )
-                ),
+                "instructions": instructions_text,
             },
         }
 
@@ -5849,7 +6487,8 @@ def handle_jsonrpc(
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+        tools_payload = _compact_mcp_tools(MCP_TOOLS) if compact else MCP_TOOLS
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools_payload}}
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "")
@@ -5861,6 +6500,8 @@ def handle_jsonrpc(
                 "error": {"code": -32602, "message": "arguments must be an object"},
             }
         result = call_mcp_tool(state, tool_name, arguments, hub_url, session_id=session_id, source="mcp")
+        if compact:
+            result = _compact_tool_result(tool_name, result)
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
     if method in ("resources/list", "resources/templates/list"):
@@ -5888,6 +6529,10 @@ def _format_task_line(task: dict[str, Any]) -> str:
         lines.append(f"MAX_BYTES={int(task.get('max_bytes', 32768))}")
         lines.append(f"CWD_B64={_b64_encode(str(task.get('cwd') or ''))}")
         lines.append(f"CMD_B64={_b64_encode(str(task.get('cmd') or ''))}")
+        if task.get("grep"):
+            lines.append(f"GREP_B64={_b64_encode(str(task.get('grep') or ''))}")
+        if task.get("tail_lines") is not None:
+            lines.append(f"TAIL_LINES={int(task.get('tail_lines') or 0)}")
     elif task["action"] == "read_file":
         lines.append(f"PATH_B64={_b64_encode(str(task.get('path') or ''))}")
         lines.append(f"TAIL_LINES={int(task.get('tail_lines', 200))}")
@@ -5996,7 +6641,25 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             return b""
         if length > max_bytes:
             raise ValueError("request body too large")
-        return self.rfile.read(length)
+        raw = self.rfile.read(length)
+        if (self.headers.get("Content-Encoding") or "").strip().lower() == "gzip":
+            try:
+                raw = gzip.decompress(raw)
+            except Exception as exc:
+                raise ValueError(f"invalid gzip body: {exc}") from exc
+            if len(raw) > max_bytes:
+                raise ValueError("decompressed request body too large")
+        return raw
+
+    def _is_compact_request(self, qs: dict[str, list[str]] | None = None) -> bool:
+        hdr = (self.headers.get("X-Ops-Compact") or "").strip().lower()
+        if hdr in ("1", "true", "yes", "on"):
+            return True
+        if qs:
+            qval = (qs.get("compact") or [""])[0].strip().lower()
+            if qval in ("1", "true", "yes", "on"):
+                return True
+        return False
 
     def _send_bytes(
         self,
@@ -6006,13 +6669,28 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         try:
+            headers_out = dict(extra_headers or {})
+            has_ce = any(k.lower() == "content-encoding" for k in headers_out)
+            accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
+            compressible_ct = content_type.startswith(("application/json", "text/")) and not content_type.startswith("text/event-stream")
+            if (
+                not has_ce
+                and body
+                and len(body) >= GZIP_MIN_BYTES
+                and compressible_ct
+                and "gzip" in accept_enc
+            ):
+                compressed = gzip.compress(body, compresslevel=5)
+                if len(compressed) < len(body):
+                    body = compressed
+                    headers_out["Content-Encoding"] = "gzip"
+                    headers_out["Vary"] = "Accept-Encoding"
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            if extra_headers:
-                for k, v in extra_headers.items():
-                    self.send_header(k, v)
+            for k, v in headers_out.items():
+                self.send_header(k, v)
             self.end_headers()
             if body:
                 self.wfile.write(body)
@@ -6354,6 +7032,10 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             self._handle_admin_tool("upload_file")
             return
 
+        if path == "/api/admin/patch_file":
+            self._handle_admin_tool("patch_file")
+            return
+
         if path == "/api/admin/stage_file":
             self._handle_admin_stage_file(qs)
             return
@@ -6367,7 +7049,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/mcp":
-            self._handle_mcp_post()
+            self._handle_mcp_post(qs)
             return
 
         if path == "/messages":
@@ -7189,7 +7871,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         self.state.submit_task_result(ag, task_id, result)
         self._send_json(200, {"ok": True})
 
-    def _handle_mcp_post(self) -> None:
+    def _handle_mcp_post(self, qs: dict[str, list[str]] | None = None) -> None:
         if not self._is_admin_authorized(allow_session=False):
             self._send_json(401, {"error": "unauthorized"})
             return
@@ -7205,6 +7887,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
 
         hub_url = self._public_hub_url()
         session_id = self.headers.get("Mcp-Session-Id", "").strip()
+        compact = self._is_compact_request(qs)
         extra_headers: dict[str, str] = {}
 
         if isinstance(payload, list):
@@ -7216,7 +7899,14 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
                         with self.state.lock:
                             self.state.mcp_sessions[session_id] = {"created_at": time.time()}
                         extra_headers["Mcp-Session-Id"] = session_id
-                    resp = handle_jsonrpc(self.state, item, hub_url, PROTOCOL_VERSION_STREAMABLE, session_id=session_id)
+                    resp = handle_jsonrpc(
+                        self.state,
+                        item,
+                        hub_url,
+                        PROTOCOL_VERSION_STREAMABLE,
+                        session_id=session_id,
+                        compact=compact,
+                    )
                     if resp is not None:
                         responses.append(resp)
             if not responses:
@@ -7237,7 +7927,14 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         elif session_id:
             extra_headers["Mcp-Session-Id"] = session_id
 
-        resp = handle_jsonrpc(self.state, payload, hub_url, PROTOCOL_VERSION_STREAMABLE, session_id=session_id)
+        resp = handle_jsonrpc(
+            self.state,
+            payload,
+            hub_url,
+            PROTOCOL_VERSION_STREAMABLE,
+            session_id=session_id,
+            compact=compact,
+        )
         if resp is None:
             self._send_bytes(202, b"", "application/json", extra_headers)
             return
@@ -7257,6 +7954,8 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         endpoint_url = f"/messages?session_id={session_id}"
         if token_param:
             endpoint_url += f"&token={token_param}"
+        if self._is_compact_request(qs):
+            endpoint_url += "&compact=1"
 
         try:
             self.send_response(200)
@@ -7304,14 +8003,15 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             return
 
         hub_url = self._public_hub_url()
+        compact = self._is_compact_request(qs)
         if isinstance(payload, dict):
-            resp = handle_jsonrpc(self.state, payload, hub_url, PROTOCOL_VERSION_SSE, session_id=session_id)
+            resp = handle_jsonrpc(self.state, payload, hub_url, PROTOCOL_VERSION_SSE, session_id=session_id, compact=compact)
             if resp is not None:
                 ev_queue.put(("message", json.dumps(resp, ensure_ascii=False)))
         elif isinstance(payload, list):
             for item in payload:
                 if isinstance(item, dict):
-                    resp = handle_jsonrpc(self.state, item, hub_url, PROTOCOL_VERSION_SSE, session_id=session_id)
+                    resp = handle_jsonrpc(self.state, item, hub_url, PROTOCOL_VERSION_SSE, session_id=session_id, compact=compact)
                     if resp is not None:
                         ev_queue.put(("message", json.dumps(resp, ensure_ascii=False)))
 

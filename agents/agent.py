@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import getpass
+import gzip
 import hashlib
 import http.client
 import json
@@ -71,19 +72,28 @@ def _http_json(
 ) -> tuple[int, dict | None, str]:
     headers = {
         "Accept": "application/json",
+        "Accept-Encoding": "gzip",
         "User-Agent": USER_AGENT,
     }
     data: bytes | None = None
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
+        if len(data) >= 2048:
+            compressed = gzip.compress(data, compresslevel=5)
+            if len(compressed) < len(data):
+                data = compressed
+                headers["Content-Encoding"] = "gzip"
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw_bytes = resp.read()
+            if (resp.headers.get("Content-Encoding") or "").strip().lower() == "gzip" and raw_bytes:
+                raw_bytes = gzip.decompress(raw_bytes)
+            raw = raw_bytes.decode("utf-8", errors="replace")
             if not raw:
                 return resp.status, None, ""
             try:
@@ -91,7 +101,13 @@ def _http_json(
             except Exception:
                 return resp.status, None, raw
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+        raw_bytes = exc.read()
+        if (exc.headers.get("Content-Encoding") or "").strip().lower() == "gzip" and raw_bytes:
+            try:
+                raw_bytes = gzip.decompress(raw_bytes)
+            except Exception:
+                pass
+        raw = raw_bytes.decode("utf-8", errors="replace")
         parsed = None
         try:
             parsed = json.loads(raw) if raw else None
@@ -191,11 +207,29 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _filter_text_lines(text: str, grep_text: str, tail_lines: int | None) -> str:
+    if not text or (not grep_text and tail_lines is None):
+        return text
+    lines = text.splitlines(keepends=True)
+    if grep_text:
+        lines = [ln for ln in lines if grep_text in ln]
+    if tail_lines is not None and tail_lines > 0 and len(lines) > tail_lines:
+        lines = lines[-tail_lines:]
+    return "".join(lines)
+
+
 def _exec_cmd(task: dict) -> dict:
     cmd = str(task.get("cmd") or "")
     timeout_s = max(1, min(120, int(task.get("timeout_seconds", 30))))
     max_bytes = max(512, min(262144, int(task.get("max_bytes", 32768))))
     cwd = str(task.get("cwd") or "").strip() or None
+    grep_text = str(task.get("grep") or "")
+    tail_lines: int | None = None
+    if task.get("tail_lines") is not None:
+        try:
+            tail_lines = max(1, min(5000, int(task["tail_lines"])))
+        except (TypeError, ValueError):
+            tail_lines = None
 
     if cwd and not os.path.isdir(cwd):
         return {"ok": False, "exit_code": 1, "error": f"cwd does not exist: {cwd}"}
@@ -214,17 +248,25 @@ def _exec_cmd(task: dict) -> dict:
     try:
         proc = subprocess.Popen(shell_cmd, **popen_kwargs)
         stdout_bytes, stderr_bytes = proc.communicate(timeout=timeout_s)
+        filtered = False
+        if grep_text or tail_lines is not None:
+            stdout_bytes = _filter_text_lines(_decode_bytes(stdout_bytes or b""), grep_text, tail_lines).encode("utf-8", errors="replace")
+            stderr_bytes = _filter_text_lines(_decode_bytes(stderr_bytes or b""), grep_text, tail_lines).encode("utf-8", errors="replace")
+            filtered = True
         half = max(256, max_bytes // 2)
         out_str, out_trunc = _truncate_bytes(stdout_bytes or b"", max_bytes)
         remaining = max(256, max_bytes - len(out_str.encode("utf-8", errors="replace")))
         err_str, err_trunc = _truncate_bytes(stderr_bytes or b"", min(half, remaining) if out_trunc else remaining)
-        return {
+        res = {
             "ok": proc.returncode == 0,
             "exit_code": proc.returncode,
             "stdout": out_str,
             "stderr": err_str,
             "truncated": out_trunc or err_trunc,
         }
+        if filtered:
+            res["filtered"] = True
+        return res
     except subprocess.TimeoutExpired:
         out_bytes = b""
         err_bytes = b""
@@ -269,15 +311,20 @@ def _read_file(task: dict) -> dict:
         return {"ok": False, "error": str(exc)}
 
     total_lines = len(lines)
+    numbered = list(enumerate(lines, start=1))
     if start_line is not None or end_line is not None:
         s_idx = max(1, int(start_line or 1)) - 1
         e_idx = int(end_line) if end_line is not None else total_lines
-        selected = lines[s_idx:e_idx]
+        selected_pairs = numbered[s_idx:e_idx]
         if grep_text:
-            selected = [ln for ln in selected if grep_text in ln]
+            selected_pairs = [(ln_no, ln) for ln_no, ln in selected_pairs if grep_text in ln]
     else:
-        filtered = [ln for ln in lines if grep_text in ln] if grep_text else lines
-        selected = filtered[-tail_lines:]
+        filtered = [(ln_no, ln) for ln_no, ln in numbered if grep_text in ln] if grep_text else numbered
+        selected_pairs = filtered[-tail_lines:]
+
+    selected = [ln for _, ln in selected_pairs]
+    ret_start = selected_pairs[0][0] if selected_pairs else None
+    ret_end = selected_pairs[-1][0] if selected_pairs else None
 
     joined = "".join(selected)
     raw_bytes = joined.encode("utf-8", errors="replace")
@@ -287,7 +334,7 @@ def _read_file(task: dict) -> dict:
     else:
         content = joined
 
-    return {
+    out: dict = {
         "ok": True,
         "path": path,
         "total_lines": total_lines,
@@ -295,6 +342,79 @@ def _read_file(task: dict) -> dict:
         "truncated": truncated,
         "content": content,
     }
+    if ret_start is not None and ret_end is not None:
+        out["start_line"] = ret_start
+        out["end_line"] = ret_end
+    return out
+
+
+def _patch_file(task: dict) -> dict:
+    remote_path = str(task.get("remote_path") or "").strip()
+    if not remote_path:
+        return {"ok": False, "error": "remote_path is required"}
+    if not os.path.isfile(remote_path):
+        return {"ok": False, "error": f"file not found: {remote_path}"}
+    old_text = str(task.get("old_text") or "")
+    new_text = str(task.get("new_text") or "")
+    replace_all = bool(task.get("replace_all", False))
+    create_backup = bool(task.get("create_backup", False))
+    if not old_text:
+        return {"ok": False, "error": "old_text must be non-empty"}
+
+    tmp_path = ""
+    try:
+        orig_mode = os.stat(remote_path).st_mode & 0o7777
+        with open(remote_path, "rb") as fh:
+            orig_bytes = fh.read()
+        content = _decode_bytes(orig_bytes)
+        count = content.count(old_text)
+        if count == 0:
+            return {"ok": False, "error": f"old_text not found in {remote_path}"}
+        if count > 1 and not replace_all:
+            return {
+                "ok": False,
+                "error": f"old_text matched {count} times in {remote_path}; provide more context or set replace_all=true",
+            }
+        updated = content.replace(old_text, new_text) if replace_all else content.replace(old_text, new_text, 1)
+        replacements = count if replace_all else 1
+        new_bytes = updated.encode("utf-8")
+
+        backup_path = ""
+        if create_backup:
+            backup_path = f"{remote_path}.bak"
+            with open(backup_path, "wb") as bfh:
+                bfh.write(orig_bytes)
+
+        abs_target = os.path.abspath(remote_path)
+        parent = os.path.dirname(abs_target) or "."
+        tmp_path = os.path.join(parent, f".{os.path.basename(abs_target)}.ops-patch.{os.getpid()}.{secrets.token_hex(4)}")
+        with open(tmp_path, "wb") as tfh:
+            tfh.write(new_bytes)
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_path, orig_mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, abs_target)
+        tmp_path = ""
+
+        out: dict = {
+            "ok": True,
+            "remote_path": remote_path,
+            "replacements": replacements,
+            "bytes_written": len(new_bytes),
+        }
+        if backup_path:
+            out["backup_path"] = backup_path
+        return out
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _upload_file(task: dict) -> dict:
@@ -662,6 +782,8 @@ def main(argv: list[str] | None = None) -> int:
                 result = _exec_cmd(task)
             elif action == "read_file":
                 result = _read_file(task)
+            elif action == "patch_file":
+                result = _patch_file(task)
             elif action == "upload_file":
                 result = _upload_file(task)
             elif action == "fetch_file":

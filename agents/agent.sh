@@ -426,6 +426,8 @@ EOF
       MAX_BYTES=$(kv_get "$POLL_OUT" "MAX_BYTES")
       CWD_B64=$(kv_get "$POLL_OUT" "CWD_B64")
       CMD_B64=$(kv_get "$POLL_OUT" "CMD_B64")
+      GREP_B64=$(kv_get "$POLL_OUT" "GREP_B64")
+      TAIL_N=$(kv_get "$POLL_OUT" "TAIL_LINES")
       [ -z "$TIMEOUT_S" ] && TIMEOUT_S=30
       [ -z "$MAX_BYTES" ] && MAX_BYTES=32768
       if [ "$HTTP_TOOL" = "wget" ] && [ "$WGET_POST_MODE" = "post-data" ] && [ "$MAX_BYTES" -gt 22500 ]; then
@@ -434,6 +436,7 @@ EOF
 
       CMD_STR=$(b64_decode_str "$CMD_B64")
       CWD_STR=$(b64_decode_str "$CWD_B64")
+      GREP_STR=$(b64_decode_str "$GREP_B64")
       CMD_SCRIPT="${TMP_DIR}/run_cmd.sh"
       printf '%s\n' "$CMD_STR" > "$CMD_SCRIPT"
 
@@ -449,6 +452,18 @@ EOF
         fi
         [ "$EXIT_CODE" -ne 0 ] && OK_FLAG=0
         [ "$EXIT_CODE" -eq 124 ] && ERR_MSG="command timed out after ${TIMEOUT_S}s"
+        if [ -n "$GREP_STR" ]; then
+          grep -F "$GREP_STR" "$OUT_FILE" > "${OUT_FILE}.g" 2>/dev/null || true
+          mv "${OUT_FILE}.g" "$OUT_FILE"
+          grep -F "$GREP_STR" "$ERR_FILE" > "${ERR_FILE}.g" 2>/dev/null || true
+          mv "${ERR_FILE}.g" "$ERR_FILE"
+        fi
+        if [ "${TAIL_N:-0}" -gt 0 ]; then
+          tail -n "$TAIL_N" "$OUT_FILE" > "${OUT_FILE}.tl" 2>/dev/null || true
+          mv "${OUT_FILE}.tl" "$OUT_FILE"
+          tail -n "$TAIL_N" "$ERR_FILE" > "${ERR_FILE}.tl" 2>/dev/null || true
+          mv "${ERR_FILE}.tl" "$ERR_FILE"
+        fi
       fi
 
       OUT_SZ=$(wc -c < "$OUT_FILE" 2>/dev/null | tr -d ' ')

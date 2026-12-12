@@ -120,6 +120,7 @@ function Invoke-HubJson {
         $req = [System.Net.HttpWebRequest]::Create($Url)
         $req.Method = $Method
         $req.Accept = "application/json"
+        $req.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip
         $req.UserAgent = $USER_AGENT
         $req.Timeout = $TimeoutSec * 1000
         $req.ReadWriteTimeout = $TimeoutSec * 1000
@@ -136,6 +137,24 @@ function Invoke-HubJson {
             $jsonStr = $Payload | ConvertTo-Json -Depth 10 -Compress
             $bodyBytes = $UTF8_NO_BOM.GetBytes($jsonStr)
             $req.ContentType = "application/json; charset=utf-8"
+            if ($bodyBytes.Length -ge 2048) {
+                $gzMs = New-Object System.IO.MemoryStream
+                try {
+                    $gzStream = New-Object System.IO.Compression.GZipStream($gzMs, [System.IO.Compression.CompressionMode]::Compress, $true)
+                    try {
+                        $gzStream.Write($bodyBytes, 0, $bodyBytes.Length)
+                    } finally {
+                        $gzStream.Dispose()
+                    }
+                    $compressedBytes = $gzMs.ToArray()
+                    if ($compressedBytes.Length -lt $bodyBytes.Length) {
+                        $bodyBytes = $compressedBytes
+                        $req.Headers["Content-Encoding"] = "gzip"
+                    }
+                } finally {
+                    $gzMs.Dispose()
+                }
+            }
             $req.ContentLength = $bodyBytes.Length
             $reqStream = $req.GetRequestStream()
             try {
@@ -262,6 +281,40 @@ function Stop-ProcessTree {
     } catch {}
 }
 
+function Filter-TextLines {
+    param([string]$Text, [string]$GrepText, $TailLines)
+    if ([string]::IsNullOrEmpty($Text) -or ([string]::IsNullOrEmpty($GrepText) -and $null -eq $TailLines)) {
+        return $Text
+    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $pos = 0
+    while ($pos -lt $Text.Length) {
+        $nl = $Text.IndexOf([char]10, $pos)
+        if ($nl -lt 0) {
+            $lines.Add($Text.Substring($pos))
+            break
+        } else {
+            $lines.Add($Text.Substring($pos, $nl - $pos + 1))
+            $pos = $nl + 1
+        }
+    }
+    $kept = New-Object System.Collections.Generic.List[string]
+    foreach ($ln in $lines) {
+        if ([string]::IsNullOrEmpty($GrepText) -or $ln.Contains($GrepText)) {
+            $kept.Add($ln)
+        }
+    }
+    if ($null -ne $TailLines -and [int]$TailLines -gt 0 -and $kept.Count -gt [int]$TailLines) {
+        $startIdx = $kept.Count - [int]$TailLines
+        $sliced = New-Object System.Collections.Generic.List[string]
+        for ($i = $startIdx; $i -lt $kept.Count; $i++) {
+            $sliced.Add($kept[$i])
+        }
+        $kept = $sliced
+    }
+    return [string]::Join("", $kept.ToArray())
+}
+
 function Invoke-ExecCmdTask {
     param($Task)
     $cmd = if ($null -ne $Task.cmd) { [string]$Task.cmd } else { "" }
@@ -276,6 +329,12 @@ function Invoke-ExecCmdTask {
         try { $maxBytes = [int]$Task.max_bytes } catch {}
     }
     $maxBytes = [Math]::Max(512, [Math]::Min(262144, $maxBytes))
+
+    $grepText = if ($Task.PSObject.Properties["grep"] -and $null -ne $Task.grep) { [string]$Task.grep } else { "" }
+    $tailLines = $null
+    if ($Task.PSObject.Properties["tail_lines"] -and $null -ne $Task.tail_lines) {
+        try { $tailLines = [Math]::Max(1, [Math]::Min(5000, [int]$Task.tail_lines)) } catch {}
+    }
 
     $cwd = ""
     if ($Task.PSObject.Properties["cwd"] -and $null -ne $Task.cwd) {
@@ -345,20 +404,32 @@ function Invoke-ExecCmdTask {
         try { $null = $outTask.Wait(3000) } catch {}
         try { $null = $errTask.Wait(3000) } catch {}
 
+        $outRawBytes = $outMs.ToArray()
+        $errRawBytes = $errMs.ToArray()
+        $filteredFlag = $false
+        if (-not [string]::IsNullOrEmpty($grepText) -or $null -ne $tailLines) {
+            $outRawBytes = $UTF8_NO_BOM.GetBytes((Filter-TextLines -Text (Decode-SmartBytes $outRawBytes) -GrepText $grepText -TailLines $tailLines))
+            $errRawBytes = $UTF8_NO_BOM.GetBytes((Filter-TextLines -Text (Decode-SmartBytes $errRawBytes) -GrepText $grepText -TailLines $tailLines))
+            $filteredFlag = $true
+        }
         $half = [Math]::Max(256, [int][Math]::Floor($maxBytes / 2))
-        $outRes = Truncate-Bytes -Data $outMs.ToArray() -MaxBytes $maxBytes
+        $outRes = Truncate-Bytes -Data $outRawBytes -MaxBytes $maxBytes
         $outLen = $UTF8_NO_BOM.GetByteCount($outRes.Text)
         $rem = [Math]::Max(256, $maxBytes - $outLen)
         $errLimit = if ($outRes.Truncated) { [Math]::Min($half, $rem) } else { $rem }
-        $errRes = Truncate-Bytes -Data $errMs.ToArray() -MaxBytes $errLimit
+        $errRes = Truncate-Bytes -Data $errRawBytes -MaxBytes $errLimit
         $exitCode = [int]$proc.ExitCode
-        return @{
+        $resObj = @{
             ok        = ($exitCode -eq 0)
             exit_code = $exitCode
             stdout    = $outRes.Text
             stderr    = $errRes.Text
             truncated = ($outRes.Truncated -or $errRes.Truncated)
         }
+        if ($filteredFlag) {
+            $resObj["filtered"] = $true
+        }
+        return $resObj
     } catch {
         return @{ ok = $false; exit_code = 1; error = $_.Exception.Message }
     } finally {
@@ -421,6 +492,7 @@ function Invoke-ReadFileTask {
 
         $totalLines = $lines.Count
         $selected = New-Object System.Collections.Generic.List[string]
+        $selectedNums = New-Object System.Collections.Generic.List[int]
         if ($hasStart -or $hasEnd) {
             $sIdx = if ($hasStart -and $startLine -gt 1) { $startLine - 1 } else { 0 }
             $eIdx = if ($hasEnd) { [Math]::Min($totalLines, [Math]::Max(0, $endLine)) } else { $totalLines }
@@ -428,18 +500,23 @@ function Invoke-ReadFileTask {
                 $ln = $lines[$i]
                 if (-not $grepText -or $ln.Contains($grepText)) {
                     $selected.Add($ln)
+                    $selectedNums.Add($i + 1)
                 }
             }
         } else {
             $filtered = New-Object System.Collections.Generic.List[string]
-            foreach ($ln in $lines) {
+            $filteredNums = New-Object System.Collections.Generic.List[int]
+            for ($i = 0; $i -lt $totalLines; $i++) {
+                $ln = $lines[$i]
                 if (-not $grepText -or $ln.Contains($grepText)) {
                     $filtered.Add($ln)
+                    $filteredNums.Add($i + 1)
                 }
             }
             $takeStart = [Math]::Max(0, $filtered.Count - $tailLines)
             for ($i = $takeStart; $i -lt $filtered.Count; $i++) {
                 $selected.Add($filtered[$i])
+                $selectedNums.Add($filteredNums[$i])
             }
         }
 
@@ -452,7 +529,7 @@ function Invoke-ReadFileTask {
             $content = $joined
         }
 
-        return @{
+        $resObj = @{
             ok             = $true
             path           = $filePath
             total_lines    = $totalLines
@@ -460,8 +537,105 @@ function Invoke-ReadFileTask {
             truncated      = $truncated
             content        = $content
         }
+        if ($selectedNums.Count -gt 0) {
+            $resObj["start_line"] = $selectedNums[0]
+            $resObj["end_line"] = $selectedNums[$selectedNums.Count - 1]
+        }
+        return $resObj
     } catch {
         return @{ ok = $false; error = $_.Exception.Message }
+    }
+}
+
+function Invoke-PatchFileTask {
+    param($Task)
+    $remotePath = if ($Task.PSObject.Properties["remote_path"] -and $null -ne $Task.remote_path) { ([string]$Task.remote_path).Trim() } else { "" }
+    if (-not $remotePath) {
+        return @{ ok = $false; error = "remote_path is required" }
+    }
+    $oldText = if ($Task.PSObject.Properties["old_text"] -and $null -ne $Task.old_text) { [string]$Task.old_text } else { "" }
+    $newText = if ($Task.PSObject.Properties["new_text"] -and $null -ne $Task.new_text) { [string]$Task.new_text } else { "" }
+    $replaceAll = $false
+    if ($Task.PSObject.Properties["replace_all"] -and $null -ne $Task.replace_all) {
+        $replaceAll = [bool]$Task.replace_all
+    }
+    $createBackup = $false
+    if ($Task.PSObject.Properties["create_backup"] -and $null -ne $Task.create_backup) {
+        $createBackup = [bool]$Task.create_backup
+    }
+    if ([string]::IsNullOrEmpty($oldText)) {
+        return @{ ok = $false; error = "old_text must be non-empty" }
+    }
+
+    $tmpPath = ""
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine((Get-Location).Path, $remotePath))
+        if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+            return @{ ok = $false; error = "file not found: $remotePath" }
+        }
+        $origBytes = [System.IO.File]::ReadAllBytes($fullPath)
+        $content = Decode-SmartBytes $origBytes
+
+        $count = 0
+        $searchIdx = 0
+        $firstIdx = -1
+        while ($true) {
+            $found = $content.IndexOf($oldText, $searchIdx, [System.StringComparison]::Ordinal)
+            if ($found -lt 0) { break }
+            if ($firstIdx -lt 0) { $firstIdx = $found }
+            $count++
+            $searchIdx = $found + $oldText.Length
+        }
+        if ($count -eq 0) {
+            return @{ ok = $false; error = "old_text not found in $remotePath" }
+        }
+        if ($count -gt 1 -and -not $replaceAll) {
+            return @{ ok = $false; error = "old_text matched $count times in $remotePath; provide more context or set replace_all=true" }
+        }
+
+        if ($replaceAll) {
+            $updated = $content.Replace($oldText, $newText)
+            $replacements = $count
+        } else {
+            $updated = $content.Substring(0, $firstIdx) + $newText + $content.Substring($firstIdx + $oldText.Length)
+            $replacements = 1
+        }
+        $newBytes = $UTF8_NO_BOM.GetBytes($updated)
+
+        $backupPath = ""
+        if ($createBackup) {
+            $backupPath = "$remotePath.bak"
+            [System.IO.File]::WriteAllBytes("$fullPath.bak", $origBytes)
+        }
+
+        $parent = [System.IO.Path]::GetDirectoryName($fullPath)
+        $baseName = [System.IO.Path]::GetFileName($fullPath)
+        $randHex = ([guid]::NewGuid().ToString("N")).Substring(0, 8)
+        $tmpPath = [System.IO.Path]::Combine($parent, ".$baseName.ops-patch.$PID.$randHex")
+        [System.IO.File]::WriteAllBytes($tmpPath, $newBytes)
+        try {
+            [System.IO.File]::Replace($tmpPath, $fullPath, $null)
+        } catch {
+            Move-Item -LiteralPath $tmpPath -Destination $fullPath -Force
+        }
+        $tmpPath = ""
+
+        $out = @{
+            ok            = $true
+            remote_path   = $remotePath
+            replacements  = $replacements
+            bytes_written = $newBytes.Length
+        }
+        if ($backupPath) {
+            $out["backup_path"] = $backupPath
+        }
+        return $out
+    } catch {
+        return @{ ok = $false; error = $_.Exception.Message }
+    } finally {
+        if ($tmpPath -and (Test-Path -LiteralPath $tmpPath)) {
+            try { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue } catch {}
+        }
     }
 }
 
@@ -888,6 +1062,8 @@ try {
             $result = Invoke-ExecCmdTask -Task $task
         } elseif ($action -eq "read_file") {
             $result = Invoke-ReadFileTask -Task $task
+        } elseif ($action -eq "patch_file") {
+            $result = Invoke-PatchFileTask -Task $task
         } elseif ($action -eq "upload_file") {
             $result = Invoke-UploadFileTask -Task $task
         } elseif ($action -eq "fetch_file") {

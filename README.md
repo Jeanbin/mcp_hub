@@ -1,5 +1,7 @@
 # Ops MCP Hub
 
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) | **中文** | [English](README_en.md)
+
 面向 **TKE 临时容器 + Linux 服务器 + Windows 主机** 的零依赖运维接入中枢：在服务器上启动 `hub.py`，本地 **Antigravity / WorkBuddy** 固定连一次 MCP 即可；每次新容器、Linux 服务器或 Windows 主机需要排查时，只需贴一行命令，10 秒内自动完成注册上线，排障结束自动退出并清理临时工作目录。
 
 ## 目录结构
@@ -30,8 +32,11 @@ D:\tools\mcp_hub\
 ├── configs/
 │   ├── antigravity_mcp.json   # Antigravity MCP 配置模板
 │   └── workbuddy_mcp.json     # WorkBuddy MCP 配置模板
-└── tests/
-    └── test_e2e.py            # 本地端到端测试套件
+├── tests/
+│   └── test_e2e.py            # 本地端到端测试套件
+├── README.md                  # 中文说明文档
+├── README_en.md               # English documentation
+└── LICENSE                    # Apache License 2.0 开源协议
 ```
 
 ---
@@ -203,13 +208,13 @@ docker compose -f deploy/docker-compose.cf-tunnel.yml --profile quick up -d ops-
 ## 第二步：配置本地 Antigravity 与 WorkBuddy（只需配一次）
 
 1. **Antigravity**：参考 [antigravity_mcp.json](configs/antigravity_mcp.json)
-   - **强烈推荐使用 `ops-hub-stdio`**（通过本地 `mcp_stdio_bridge.py` 转发）：自动解锁 4 项本地省上下文优化——超大 `exec_cmd`/`read_file` 输出自动落盘（仅返头尾摘要与本地路径）、去 JSON 转义并清洗 `exec_cmd` 终端 ANSI/进度条噪声、`tools/list` 隐藏冗余工具（如 `push_staged_file`），以及零上下文双向流式传输（`upload_local_file` / `download_remote_file`）；
-   - 如无本地 Python 环境，也可改用 Streamable HTTP 直连（`serverUrl: https://你的域名或IP/mcp` + `Authorization: Bearer <TOKEN>`）。
+   - **强烈推荐使用 `ops-hub-stdio`**（通过本地 `mcp_stdio_bridge.py` 转发）：自动解锁多项省上下文优化——超大/超长单行 `exec_cmd`/`read_file` 输出自动落盘（仅返头尾摘要、错误行统计与本地路径）、全链路去 JSON 转义并深度清洗 `exec_cmd` 终端噪声（ANSI/退格/行尾空格/进度条/连续重复行）、精简参数级 Schema 与 `list_targets`/`create_join_command` 输出、透明 HTTP `gzip` 传输，以及零上下文双向流式传输（`upload_local_file` / `download_remote_file`）；
+   - 如无本地 Python 环境，也可改用 Streamable HTTP 直连（推荐加 `?compact=1` 或 Header `X-Ops-Compact: 1` 开启服务端去转义精简：`serverUrl: https://你的域名或IP/mcp?compact=1` + `Authorization: Bearer <TOKEN>`）。
 2. **WorkBuddy**：参考 [workbuddy_mcp.json](configs/workbuddy_mcp.json)
-   - 同样推荐仅配置 `ops-hub-stdio`；如确需直连，可改用 Streamable HTTP（`/mcp`）或 Legacy SSE（`/sse?token=<TOKEN>`）。
+   - 同样推荐仅配置 `ops-hub-stdio`；如确需直连，可改用 Streamable HTTP（`/mcp?compact=1`）或 Legacy SSE（`/sse?token=<TOKEN>&compact=1`）。
 
 > **重要**：客户端里只保留 **一种** 接入方式（推荐仅留 `ops-hub-stdio`），切勿同时挂载 `ops-hub-http` 与 `ops-hub-stdio`，否则会重复占用双倍工具 Schema 上下文。
-> Bridge 可选参数：`--spill-bytes <N>`（覆盖落盘阈值，`0` 为关闭；默认 `exec_cmd` 8KB / `read_file` 12KB）、`--output-dir <DIR>`、`--download-dir <DIR>`、`--all-tools`（显示全部工具）、`--raw`（关闭重写与落盘，原样透传 Hub JSON）。
+> Bridge 可选参数：`--spill-bytes <N>`（覆盖落盘阈值，`0` 为关闭；默认 `exec_cmd` 6KB / `read_file` 10KB）、`--tools-profile core|full`（`core` 仅暴露 9 个高频运维工具，进一步降低每轮 Schema 占用）、`--output-dir <DIR>`、`--download-dir <DIR>`、`--all-tools`（显示全部工具）、`--raw`（关闭重写与落盘，原样透传 Hub JSON）。
 
 ---
 
@@ -236,9 +241,10 @@ docker compose -f deploy/docker-compose.cf-tunnel.yml --profile quick up -d ops-
 3. 直接让 Antigravity / WorkBuddy 开始排障或部署：
    - `list_targets`：查看当前在线目标（所有操作工具的 `target` 参数支持逻辑名、`agent_id` 或唯一来源 IP）
    - `rename_target`：在线修改目标逻辑名称（无需断开重连，只读模式允许，自动记住主机名别名并在重连/重启后沿用；Web 控制台目标行也提供一键「改名」按钮）
-   - `exec_cmd`：执行排查命令（Linux 使用 `/bin/sh`，Windows 使用 PowerShell；默认 32KB 输出截断、30s 超时）
-   - `read_file`：按 `tail_lines` / 行号 / `grep` 查看日志
-   - `upload_file`：上传小体积文本/配置/诊断脚本
+   - `exec_cmd`：执行排查命令（Linux 使用 `/bin/sh`，Windows 使用 PowerShell；支持远端 `grep` / `tail_lines` 前置过滤，默认 32KB 截断、30s 超时）
+   - `read_file`：按 `tail_lines` / 行号 / `grep` 查看日志（返回精确起止行号）
+   - `patch_file`：局部精确文本替换修改远端文本/配置文件（原子写入、支持可选 `.bak` 备份、比 `upload_file` 省 95%+ 输出 Token）
+   - `upload_file`：上传/覆写小体积文本/配置/诊断脚本
    - `upload_local_file`：通过本地 Bridge 带外流式上传大文件或二进制文件到目标（SHA-256 校验 + 原子替换，不占 LLM 上下文）
    - `download_remote_file`：通过本地 Bridge 带外流式拉取远端大日志/配置/dump 到本地磁盘（SHA-256 校验，只读模式下允许，不占 LLM 上下文）
    - `renew_join_code`：为未使用且未撤销的接入码续期（默认每次延长 30 分钟，支持已过期的闲置接入码复活）
@@ -293,3 +299,9 @@ docker compose -f deploy/docker-compose.cf-tunnel.yml --profile quick up -d ops-
 ```bash
 python -m unittest tests/test_e2e.py -v
 ```
+
+---
+
+## 开源协议
+
+本项目基于 [Apache License 2.0](LICENSE) 开源。

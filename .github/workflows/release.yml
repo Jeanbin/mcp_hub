@@ -276,6 +276,7 @@ jobs:
               "hub.py",
               "mcp_stdio_bridge.py",
               "README.md",
+              "README_en.md",
               "LICENSE",
               "web/index.html",
               "agents/join.sh",
@@ -385,11 +386,11 @@ jobs:
           )
 
           buckets = [
-              ("feat", "### Features", []),
-              ("fix", "### Bug Fixes", []),
-              ("improve", "### Improvements", []),
-              ("docs", "### Documentation", []),
-              ("other", "### Maintenance & Other", []),
+              ("feat", "### ✨ 新功能 / Features", []),
+              ("fix", "### 🐛 问题修复 / Bug Fixes", []),
+              ("improve", "### ⚡ 优化改进 / Improvements", []),
+              ("docs", "### 📚 文档更新 / Documentation", []),
+              ("other", "### 🔧 维护与其他 / Maintenance & Other", []),
           ]
           bucket_map = {key: items for key, _, items in buckets}
           cc_re = re.compile(r"^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$")
@@ -444,7 +445,7 @@ jobs:
                           entry_lines.append(f"  - {bline_s}")
               bucket_map[bkey].append("\n".join(entry_lines))
 
-          out_lines = [f"## What's Changed in {tag}", ""]
+          out_lines = [f"## 更新说明 / What's Changed in {tag}", ""]
           has_entries = False
           for _, title, items in buckets:
               if not items:
@@ -455,11 +456,18 @@ jobs:
               out_lines.append("")
 
           if not has_entries:
-              out_lines.append("- Maintenance release with no user-facing commit entries.")
+              out_lines.append("- 常规维护版本。 / Maintenance release with no user-facing commit entries.")
               out_lines.append("")
 
+          out_lines.extend([
+              "### 🚀 升级方式 / How to Upgrade",
+              "- **Web 控制台 / Web Console**：进入「系统更新」标签页点击「一键更新并重启」 / Open **System Update** tab and click **Update & Restart**.",
+              "- **CLI 一键更新 / One-Line CLI**：`curl -fsSL https://raw.githubusercontent.com/Jeanbin/mcp_hub/main/deploy/update_server.sh | bash`",
+              "",
+          ])
+
           if prev_tag:
-              out_lines.append(f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{tag}")
+              out_lines.append(f"**完整变更对比 / Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{tag}")
 
           notes_path = pathlib.Path("dist/RELEASE_NOTES.md")
           notes_path.parent.mkdir(parents=True, exist_ok=True)

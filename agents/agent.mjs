@@ -6,6 +6,7 @@ import http from "http";
 import https from "https";
 import os from "os";
 import path from "path";
+import zlib from "zlib";
 
 const USER_AGENT = "ops-agent/1.0";
 let stopRequested = false;
@@ -55,13 +56,21 @@ function httpJson(urlStr, { method = "GET", payload = null, token = "", timeoutM
   return new Promise((resolve) => {
     const u = new URL(urlStr);
     const mod = u.protocol === "https:" ? https : http;
-    const body = payload !== null ? Buffer.from(JSON.stringify(payload), "utf8") : null;
+    let body = payload !== null ? Buffer.from(JSON.stringify(payload), "utf8") : null;
     const headers = {
       Accept: "application/json",
+      "Accept-Encoding": "gzip",
       "User-Agent": USER_AGENT,
     };
     if (body) {
       headers["Content-Type"] = "application/json; charset=utf-8";
+      if (body.length >= 2048) {
+        const compressed = zlib.gzipSync(body, { level: 5 });
+        if (compressed.length < body.length) {
+          body = compressed;
+          headers["Content-Encoding"] = "gzip";
+        }
+      }
       headers["Content-Length"] = String(body.length);
     }
     if (token) {
@@ -85,7 +94,11 @@ function httpJson(urlStr, { method = "GET", payload = null, token = "", timeoutM
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => {
-        const raw = Buffer.concat(chunks).toString("utf8");
+        let buf = Buffer.concat(chunks);
+        if (String(res.headers["content-encoding"] || "").toLowerCase() === "gzip" && buf.length > 0) {
+          try { buf = zlib.gunzipSync(buf); } catch (_) {}
+        }
+        const raw = buf.toString("utf8");
         let parsed = null;
         if (raw) {
           try { parsed = JSON.parse(raw); } catch (_) { parsed = null; }
@@ -181,12 +194,27 @@ function killProcessTree(pid) {
   }
 }
 
+function filterTextLines(text, grepText, tailLines) {
+  if (!text || (!grepText && (tailLines === null || tailLines === undefined))) return text;
+  let lines = text.split(/(?<=\n)/);
+  if (grepText) lines = lines.filter((ln) => ln.includes(grepText));
+  if (tailLines !== null && tailLines !== undefined && tailLines > 0 && lines.length > tailLines) {
+    lines = lines.slice(-tailLines);
+  }
+  return lines.join("");
+}
+
 function execCmd(task) {
   return new Promise((resolve) => {
     const cmd = String(task.cmd || "");
     const timeoutSec = Math.max(1, Math.min(120, parseInt(task.timeout_seconds || 30, 10)));
     const maxBytes = Math.max(512, Math.min(262144, parseInt(task.max_bytes || 32768, 10)));
     const cwd = String(task.cwd || "").trim() || undefined;
+    const grepText = String(task.grep || "");
+    const tailLines =
+      task.tail_lines !== undefined && task.tail_lines !== null
+        ? Math.max(1, Math.min(5000, parseInt(task.tail_lines, 10) || 1))
+        : null;
 
     if (cwd && !fs.existsSync(cwd)) {
       resolve({ ok: false, exit_code: 1, error: `cwd does not exist: ${cwd}` });
@@ -287,18 +315,28 @@ function execCmd(task) {
         });
         return;
       }
-      const out = truncateBuf(outBuf, maxBytes);
+      let outBufFinal = outBuf;
+      let errBufFinal = errBuf;
+      let filtered = false;
+      if (grepText || tailLines !== null) {
+        outBufFinal = Buffer.from(filterTextLines(decodeSmartBytes(outBuf), grepText, tailLines), "utf8");
+        errBufFinal = Buffer.from(filterTextLines(decodeSmartBytes(errBuf), grepText, tailLines), "utf8");
+        filtered = true;
+      }
+      const out = truncateBuf(outBufFinal, maxBytes);
       const outLen = Buffer.byteLength(out.text, "utf8");
       const rem = Math.max(256, maxBytes - outLen);
-      const err = truncateBuf(errBuf, out.truncated ? Math.min(Math.floor(maxBytes / 2), rem) : rem);
+      const err = truncateBuf(errBufFinal, out.truncated ? Math.min(Math.floor(maxBytes / 2), rem) : rem);
       const exitCode = typeof code === "number" ? code : 1;
-      finish({
+      const resObj = {
         ok: exitCode === 0,
         exit_code: exitCode,
         stdout: out.text,
         stderr: err.text,
         truncated: capTruncated || out.truncated || err.truncated,
-      });
+      };
+      if (filtered) resObj.filtered = true;
+      finish(resObj);
     });
   });
 }
@@ -318,24 +356,26 @@ function readFileTask(task) {
 
   try {
     const raw = decodeSmartBytes(fs.readFileSync(filePath));
-    const lines = raw.split(/(?<=\n)/);
+    const lines = raw.length > 0 ? raw.split(/(?<=\n)/) : [];
     const totalLines = lines.length;
-    let selected;
+    const numbered = lines.map((ln, idx) => [idx + 1, ln]);
+    let selectedPairs;
     if (startLine !== null || endLine !== null) {
       const s = Math.max(1, startLine || 1) - 1;
       const e = endLine !== null ? endLine : totalLines;
-      selected = lines.slice(s, e);
-      if (grepText) selected = selected.filter((ln) => ln.includes(grepText));
+      selectedPairs = numbered.slice(s, e);
+      if (grepText) selectedPairs = selectedPairs.filter(([, ln]) => ln.includes(grepText));
     } else {
-      const filtered = grepText ? lines.filter((ln) => ln.includes(grepText)) : lines;
-      selected = filtered.slice(-tailLines);
+      const filtered = grepText ? numbered.filter(([, ln]) => ln.includes(grepText)) : numbered;
+      selectedPairs = filtered.slice(-tailLines);
     }
 
+    const selected = selectedPairs.map(([, ln]) => ln);
     const joined = selected.join("");
     const buf = Buffer.from(joined, "utf8");
     const truncated = buf.length > maxBytes;
     const content = truncated ? buf.subarray(buf.length - maxBytes).toString("utf8") : joined;
-    return {
+    const resObj = {
       ok: true,
       path: filePath,
       total_lines: totalLines,
@@ -343,8 +383,78 @@ function readFileTask(task) {
       truncated,
       content,
     };
+    if (selectedPairs.length > 0) {
+      resObj.start_line = selectedPairs[0][0];
+      resObj.end_line = selectedPairs[selectedPairs.length - 1][0];
+    }
+    return resObj;
   } catch (err) {
     return { ok: false, error: err.message };
+  }
+}
+
+function patchFileTask(task) {
+  const remotePath = String(task.remote_path || "").trim();
+  if (!remotePath) return { ok: false, error: "remote_path is required" };
+  if (!fs.existsSync(remotePath) || !fs.statSync(remotePath).isFile()) {
+    return { ok: false, error: `file not found: ${remotePath}` };
+  }
+  const oldText = String(task.old_text || "");
+  const newText = String(task.new_text || "");
+  const replaceAll = Boolean(task.replace_all);
+  const createBackup = Boolean(task.create_backup);
+  if (!oldText) return { ok: false, error: "old_text must be non-empty" };
+
+  let tmpPath = "";
+  try {
+    const origStat = fs.statSync(remotePath);
+    const origBuf = fs.readFileSync(remotePath);
+    const content = decodeSmartBytes(origBuf);
+    const parts = content.split(oldText);
+    const count = parts.length - 1;
+    if (count === 0) return { ok: false, error: `old_text not found in ${remotePath}` };
+    if (count > 1 && !replaceAll) {
+      return {
+        ok: false,
+        error: `old_text matched ${count} times in ${remotePath}; provide more context or set replace_all=true`,
+      };
+    }
+    const updated = replaceAll
+      ? parts.join(newText)
+      : parts[0] + newText + parts.slice(1).join(oldText);
+    const replacements = replaceAll ? count : 1;
+    const newBuf = Buffer.from(updated, "utf8");
+
+    let backupPath = "";
+    if (createBackup) {
+      backupPath = `${remotePath}.bak`;
+      fs.writeFileSync(backupPath, origBuf);
+    }
+
+    const absTarget = path.resolve(remotePath);
+    const parent = path.dirname(absTarget);
+    tmpPath = path.join(parent, `.${path.basename(absTarget)}.ops-patch.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
+    fs.writeFileSync(tmpPath, newBuf);
+    if (process.platform !== "win32") {
+      try { fs.chmodSync(tmpPath, origStat.mode & 0o7777); } catch (_) {}
+    }
+    fs.renameSync(tmpPath, absTarget);
+    tmpPath = "";
+
+    const out = {
+      ok: true,
+      remote_path: remotePath,
+      replacements,
+      bytes_written: newBuf.length,
+    };
+    if (backupPath) out.backup_path = backupPath;
+    return out;
+  } catch (err) {
+    return { ok: false, error: err.message };
+  } finally {
+    if (tmpPath && fs.existsSync(tmpPath)) {
+      try { fs.unlinkSync(tmpPath); } catch (_) {}
+    }
   }
 }
 
@@ -728,6 +838,8 @@ async function main() {
         result = await execCmd(task);
       } else if (action === "read_file") {
         result = readFileTask(task);
+      } else if (action === "patch_file") {
+        result = patchFileTask(task);
       } else if (action === "upload_file") {
         result = uploadFileTask(task);
       } else if (action === "fetch_file") {

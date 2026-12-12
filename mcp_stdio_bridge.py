@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime
+import gzip
 import hashlib
 import http.client
 import json
@@ -30,49 +31,103 @@ import urllib.request
 
 
 USER_AGENT = "ops-mcp-bridge/1.0"
-DEFAULT_EXEC_SPILL_BYTES = 8192
-DEFAULT_READ_SPILL_BYTES = 12288
+DEFAULT_EXEC_SPILL_BYTES = 6144
+DEFAULT_READ_SPILL_BYTES = 10240
 DEFAULT_SPILL_TTL_SECONDS = 86400
 DEFAULT_SPILL_MAX_FILES = 100
-DEFAULT_HEAD_LINES = 20
-DEFAULT_TAIL_LINES = 60
-DEFAULT_HEAD_MAX_BYTES = 2500
-DEFAULT_TAIL_MAX_BYTES = 4500
+DEFAULT_HEAD_LINES = 15
+DEFAULT_TAIL_LINES = 40
+DEFAULT_HEAD_MAX_BYTES = 1800
+DEFAULT_TAIL_MAX_BYTES = 3200
 DEFAULT_SINGLE_LINE_MAX_CHARS = 1000
+DEFAULT_SINGLE_LINE_SPILL_CHARS = 2000
 
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC sequences
     r"|\x1b\[[0-?]*[ -/]*[@-~]"           # CSI sequences
     r"|\x1b[@-Z\\-_]"                     # 2-byte ESC sequences
 )
+_PS_CLIXML_PROGRESS_RE = re.compile(
+    r'<Objs\s+[^>]*xmlns="http://schemas\.microsoft\.com/powershell/2004/04"[^>]*>'
+    r'(?:\s*<Obj\s+S="progress"[\s\S]*?</Obj>\s*)+'
+    r'</Objs>'
+)
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_ERROR_LINE_RE = re.compile(r"\b(?:ERROR|FATAL|CRITICAL|Traceback|Exception|panic)\b", re.IGNORECASE)
+
+_CORE_TOOL_NAMES: set[str] = {
+    "list_targets",
+    "exec_cmd",
+    "read_file",
+    "patch_file",
+    "upload_file",
+    "upload_local_file",
+    "download_remote_file",
+    "get_target_profile",
+    "upsert_target_profile",
+}
 
 _COMPACT_TOOL_DESCRIPTIONS: dict[str, str] = {
-    "create_join_command": (
-        "Generate a temporary or permanent join code and one-line Linux (wget/curl) "
-        "and Windows (PowerShell) commands to connect a target to this Hub."
-    ),
-    "list_targets": "List targets registered with the Hub (check 'os' for Linux vs Windows, and 'has_profile'/'profile_summary' for saved host notes).",
-    "exec_cmd": "Run a shell command on a target (Linux /bin/sh or Windows PowerShell; read target profile first before write/restart commands when has_profile=true).",
-    "read_file": "Read a target file with optional tail_lines, start_line/end_line, or grep filter.",
-    "upload_file": "Write a small text/config file to a target (use upload_local_file for large or binary files).",
-    "upload_local_file": (
-        "Stream-upload a local file directly to a target with SHA-256 verification and atomic replace "
-        "(zero context overhead; supports large/binary files)."
-    ),
-    "download_remote_file": (
-        "Stream-download a remote file from a target directly to local disk with SHA-256 verification "
-        "(zero context overhead; supports large logs/binaries; allowed in readonly mode)."
-    ),
-    "get_target_profile": "Read a target's saved free-form environment profile (paths, panel/process manager, dependencies, restart rules; allowed in readonly mode).",
-    "upsert_target_profile": "Save or deep-merge arbitrary JSON environment notes for a target host/container (no fixed schema; null deletes a key; allowed in readonly mode).",
-    "delete_target_profile": "Delete specific keys (dot-paths supported) or the entire saved environment profile for a target (allowed in readonly mode).",
-    "rename_target": "Rename an online target to a short name without disconnecting (remembers hostname alias across reconnects).",
-    "disconnect_target": "Stop the remote agent on a target and clean up its temporary ops-agent-* directory.",
-    "list_join_codes": "List join codes with status, usage count, TTL, and registered targets.",
-    "revoke_join_code": "Revoke an active join code immediately (optionally disconnecting its targets).",
-    "renew_join_code": "Extend an unused temporary join code's expiration (default +30 minutes).",
-    "check_hub_update": "Check GitHub Releases for a newer Ops MCP Hub version.",
+    "create_join_command": "Generate temporary/permanent join code and Linux (wget/curl) + Windows (PowerShell) commands.",
+    "list_targets": "List registered targets (os, status, cwd, has_profile/profile_summary).",
+    "exec_cmd": "Run shell command on target (Linux /bin/sh or Windows PowerShell; supports remote grep/tail_lines; read profile before writes).",
+    "read_file": "Read remote file by tail_lines, start_line/end_line, or grep.",
+    "patch_file": "Targeted exact-text edit on remote text file (atomic; preferred over upload_file for small edits).",
+    "upload_file": "Write/overwrite small remote text/config file (use patch_file for small edits, upload_local_file for large/binary).",
+    "upload_local_file": "Stream local file to target with SHA-256 verify (zero context overhead; large/binary).",
+    "download_remote_file": "Stream remote file to local disk with SHA-256 verify (zero context overhead; readonly ok).",
+    "get_target_profile": "Read target's saved host profile (paths, panel/process manager, restart rules; readonly ok).",
+    "upsert_target_profile": "Save or deep-merge free-form JSON host profile (null deletes key; readonly ok).",
+    "delete_target_profile": "Delete profile keys (dot-paths) or entire profile (readonly ok).",
+    "rename_target": "Rename online target (remembers hostname alias across reconnects).",
+    "disconnect_target": "Stop remote agent and clean up temp ops-agent-* dir.",
+    "list_join_codes": "List join codes with status, uses, TTL, and targets.",
+    "revoke_join_code": "Revoke join code immediately (optionally disconnect targets).",
+    "renew_join_code": "Extend unused temporary join code TTL (+30m default).",
+    "check_hub_update": "Check GitHub Releases for newer Hub version.",
+}
+
+_COMPACT_PARAM_DESCRIPTIONS: dict[str, str] = {
+    "target": "Target name, agent_id, or unique IP.",
+    "cmd": "Shell command.",
+    "cwd": "Working directory.",
+    "timeout_seconds": "Timeout seconds.",
+    "max_bytes": "Max output bytes.",
+    "grep": "Substring line filter.",
+    "tail_lines": "Last N lines.",
+    "path": "Remote file path.",
+    "remote_path": "Remote destination path.",
+    "local_path": "Local file path.",
+    "start_line": "1-based start line.",
+    "end_line": "1-based end line.",
+    "old_text": "Exact text to replace (non-empty).",
+    "new_text": "Replacement text.",
+    "replace_all": "Replace all matches.",
+    "create_backup": "Save .bak before write.",
+    "content": "UTF-8 or base64 content.",
+    "is_base64": "True if content is base64.",
+    "chmod": "Octal mode e.g. '0755'.",
+    "overwrite": "Overwrite existing local file.",
+    "file_id": "Staged file_id.",
+    "keep_staged": "Keep staged file after push.",
+    "new_name": "New target name.",
+    "remember": "Persist hostname alias.",
+    "include_offline": "Include offline targets.",
+    "include_inactive": "Include used/expired/revoked codes.",
+    "status": "Filter: active|used|expired|revoked.",
+    "code": "Join code.",
+    "disconnect_targets": "Also disconnect targets using this code.",
+    "extend_minutes": "Minutes to add.",
+    "name": "Optional target name override.",
+    "permanent": "Long-lived code (no TTL/idle/use limit).",
+    "ttl_minutes": "Validity minutes (0=never).",
+    "idle_minutes": "Agent idle auto-exit minutes (0=disable).",
+    "max_uses": "Max registrations (0=unlimited).",
+    "data": "Free-form JSON object.",
+    "mode": "merge (null deletes key) or replace.",
+    "keys": "Top-level keys or dot-paths to delete.",
+    "include_releases": "Include recent release tags.",
+    "tag": "Specific release tag.",
 }
 
 
@@ -84,6 +139,7 @@ class BridgeConfig:
     output_dir: str = ""
     download_dir: str = ""
     all_tools: bool = False
+    tools_profile: str = "full"
     spill_ttl_seconds: int = DEFAULT_SPILL_TTL_SECONDS
     spill_max_files: int = DEFAULT_SPILL_MAX_FILES
 
@@ -171,8 +227,21 @@ def _write_spilled_output(cfg: BridgeConfig, target: str, tool_name: str, text: 
     return full_path
 
 
+def _apply_backspaces(line: str) -> str:
+    if "\x08" not in line:
+        return line
+    buf: list[str] = []
+    for ch in line:
+        if ch == "\x08":
+            if buf:
+                buf.pop()
+        else:
+            buf.append(ch)
+    return "".join(buf)
+
+
 def _clean_terminal_output(text: str) -> str:
-    """Normalize CRLF, strip ANSI escape codes, and collapse CR progress-bar overwrites.
+    """Normalize CRLF, strip ANSI/BS/trailing spaces, collapse CR progress bars, blank runs, and repeated lines.
 
     ONLY apply to exec_cmd stdout/stderr; never apply to read_file content.
     """
@@ -180,22 +249,57 @@ def _clean_terminal_output(text: str) -> str:
         return ""
     cleaned = text.replace("\r\n", "\n")
     cleaned = _ANSI_ESCAPE_RE.sub("", cleaned)
-    if "\r" not in cleaned:
-        return cleaned
+    if "#< CLIXML" in cleaned and _PS_CLIXML_PROGRESS_RE.search(cleaned):
+        cleaned = _PS_CLIXML_PROGRESS_RE.sub("", cleaned)
+        cleaned = re.sub(r"(?m)^#< CLIXML\s*\n?", "", cleaned)
+
+    normalized_lines: list[str] = []
+    for line in cleaned.split("\n"):
+        if "\r" in line:
+            kept = ""
+            for part in reversed(line.split("\r")):
+                if part != "":
+                    kept = part
+                    break
+            line = kept
+        if "\x08" in line:
+            line = _apply_backspaces(line)
+        normalized_lines.append(line.rstrip(" \t"))
 
     out_lines: list[str] = []
-    for line in cleaned.split("\n"):
-        if "\r" not in line:
-            out_lines.append(line)
+    blank_run = 0
+    idx = 0
+    n_lines = len(normalized_lines)
+    while idx < n_lines:
+        ln = normalized_lines[idx]
+        if ln == "":
+            blank_run += 1
+            if blank_run <= 1:
+                out_lines.append("")
+            idx += 1
             continue
-        parts = line.split("\r")
-        kept = ""
-        for part in reversed(parts):
-            if part != "":
-                kept = part
-                break
-        out_lines.append(kept)
+        blank_run = 0
+        run_end = idx + 1
+        while run_end < n_lines and normalized_lines[run_end] == ln:
+            run_end += 1
+        run_len = run_end - idx
+        if run_len >= 4:
+            out_lines.append(ln)
+            out_lines.append(f"... [repeated {run_len - 1} more times]")
+        else:
+            for _ in range(run_len):
+                out_lines.append(ln)
+        idx = run_end
     return "\n".join(out_lines)
+
+
+def _has_oversized_single_line(text: str, threshold: int = DEFAULT_SINGLE_LINE_SPILL_CHARS) -> bool:
+    if not text or len(text) <= threshold:
+        return False
+    for line in text.splitlines():
+        if len(line) > threshold:
+            return True
+    return False
 
 
 def _prune_empty_fields(obj: object) -> object:
@@ -281,10 +385,13 @@ def _build_head_tail_summary(
     omitted_lines = max(0, total_lines - head_count - tail_count)
     shown_bytes = head_bytes + tail_bytes
     omitted_bytes = max(0, total_bytes - shown_bytes)
+    omitted_slice = lines[head_count: total_lines - tail_count] if omitted_lines > 0 else []
+    omitted_err_lines = sum(1 for ln in omitted_slice if _ERROR_LINE_RE.search(ln))
+    err_note = f", {omitted_err_lines} error lines" if omitted_err_lines > 0 else ""
 
     parts = [f"--- head ({head_count} lines) ---", "\n".join(kept_head)]
     parts.append(
-        f"--- omitted {omitted_lines} lines (~{omitted_bytes} bytes); full output saved to: {saved_path} ---"
+        f"--- omitted {omitted_lines} lines (~{omitted_bytes} bytes{err_note}); full output saved to: {saved_path} ---"
     )
     if kept_tail:
         parts.extend([f"--- tail ({tail_count} lines) ---", "\n".join(kept_tail)])
@@ -328,7 +435,7 @@ def _format_exec_cmd_text(data: dict, cfg: BridgeConfig) -> str:
     hint_suffix = f"\n[hint: {profile_hint}]" if profile_hint else ""
 
     body_bytes = len(body.encode("utf-8", errors="replace"))
-    if cfg.exec_spill_bytes > 0 and body_bytes > cfg.exec_spill_bytes:
+    if cfg.exec_spill_bytes > 0 and (body_bytes > cfg.exec_spill_bytes or _has_oversized_single_line(body)):
         try:
             saved_path = _write_spilled_output(cfg, target, "exec_cmd", body)
             total_lines = len(body.splitlines())
@@ -357,6 +464,8 @@ def _format_read_file_text(data: dict, cfg: BridgeConfig) -> str:
     content = str(data.get("content") or "")
     target = str(data.get("target") or "")
     file_path = str(data.get("path") or "")
+    start_line = data.get("start_line")
+    end_line = data.get("end_line")
     returned_lines = data.get("returned_lines")
     total_lines = data.get("total_lines")
 
@@ -365,7 +474,9 @@ def _format_read_file_text(data: dict, cfg: BridgeConfig) -> str:
         meta_parts.append(f"target={target}")
     if file_path:
         meta_parts.append(f"path={file_path}")
-    if returned_lines is not None and total_lines is not None:
+    if start_line is not None and end_line is not None and total_lines is not None:
+        meta_parts.append(f"lines={start_line}-{end_line}/{total_lines}")
+    elif returned_lines is not None and total_lines is not None:
         meta_parts.append(f"lines={returned_lines}/{total_lines}")
     if data.get("truncated"):
         meta_parts.append("truncated=true")
@@ -373,7 +484,7 @@ def _format_read_file_text(data: dict, cfg: BridgeConfig) -> str:
         meta_parts.append(f"error={str(data['error']).replace(chr(10), ' ')}")
 
     content_bytes = len(content.encode("utf-8", errors="replace"))
-    if cfg.read_spill_bytes > 0 and content_bytes > cfg.read_spill_bytes:
+    if cfg.read_spill_bytes > 0 and (content_bytes > cfg.read_spill_bytes or _has_oversized_single_line(content)):
         try:
             saved_path = _write_spilled_output(cfg, target, "read_file", content)
             meta_parts.extend([
@@ -388,6 +499,82 @@ def _format_read_file_text(data: dict, cfg: BridgeConfig) -> str:
 
     header = f"[{' '.join(meta_parts)}]"
     return f"{header}\n{content}" if content else header
+
+
+def _format_list_targets_text(data: dict) -> str:
+    targets = data.get("targets")
+    if not isinstance(targets, list):
+        return _serialize_json(data, raw=False)
+    ro = bool(data.get("readonly_mode", False))
+    count = data.get("count", len(targets))
+    hdr = [f"targets count={count}", f"readonly={'true' if ro else 'false'}"]
+    rem = data.get("readwrite_remaining_seconds")
+    if not ro and isinstance(rem, (int, float)) and rem > 0:
+        hdr.append(f"rw_rem={int(rem)}s")
+    lines = [f"[{' '.join(hdr)}]"]
+    for t in targets:
+        if not isinstance(t, dict):
+            continue
+        os_arch = f"{t.get('os') or ''}/{t.get('arch') or ''}".strip("/")
+        user_ip = f"{t.get('user') or ''}@{t.get('remote_ip') or ''}".strip("@")
+        parts = [
+            str(t.get("name") or ""),
+            str(t.get("status") or ""),
+            os_arch,
+            user_ip,
+        ]
+        if t.get("cwd"):
+            parts.append(f"cwd={t['cwd']}")
+        if t.get("has_profile"):
+            ps = str(t.get("profile_summary") or "")
+            parts.append(f"profile={ps}" if ps else "profile=yes")
+        lines.append(" | ".join(p for p in parts if p))
+    return "\n".join(lines)
+
+
+def _format_join_command_text(tool_name: str, data: dict) -> str:
+    cmds = data.get("commands")
+    if not isinstance(cmds, dict):
+        return _serialize_json(data, raw=False)
+    hdr = [tool_name, f"code={data.get('code', '')}"]
+    if data.get("permanent"):
+        hdr.append("permanent=true")
+    elif data.get("ttl_minutes") is not None:
+        hdr.append(f"ttl={data['ttl_minutes']}m")
+    if data.get("name_override"):
+        hdr.append(f"name={data['name_override']}")
+    lines = [f"[{' '.join(hdr)}]"]
+    for key in ("wget", "curl", "powershell"):
+        if cmds.get(key):
+            lines.append(f"{key}: {cmds[key]}")
+    return "\n".join(lines)
+
+
+def _format_list_join_codes_text(data: dict) -> str:
+    codes = data.get("codes")
+    if not isinstance(codes, list):
+        return _serialize_json(data, raw=False)
+    pruned_codes: list[dict] = []
+    for item in codes:
+        if not isinstance(item, dict):
+            continue
+        c = dict(item)
+        if c.get("status") != "active":
+            c.pop("commands", None)
+        pruned_codes.append(c)
+    compact_data = dict(data)
+    compact_data["codes"] = pruned_codes
+    return _serialize_json(compact_data, raw=False)
+
+
+def _format_target_profile_text(data: dict) -> str:
+    if not data.get("ok"):
+        return _serialize_json(data, raw=False)
+    exists = bool(data.get("exists", False))
+    hdr = ["profile", f"target={data.get('target', '')}", f"exists={'true' if exists else 'false'}"]
+    if not exists:
+        return f"[{' '.join(hdr)}]"
+    return f"[{' '.join(hdr)}]\n{_serialize_json(data.get('data') or {}, raw=False)}"
 
 
 def _transform_tool_call_response(tool_name: str, resp: dict, cfg: BridgeConfig) -> dict:
@@ -416,6 +603,14 @@ def _transform_tool_call_response(tool_name: str, resp: dict, cfg: BridgeConfig)
         new_text = _format_exec_cmd_text(data, cfg)
     elif tool_name == "read_file":
         new_text = _format_read_file_text(data, cfg)
+    elif tool_name == "list_targets":
+        new_text = _format_list_targets_text(data)
+    elif tool_name in ("create_join_command", "renew_join_code"):
+        new_text = _format_join_command_text(tool_name, data)
+    elif tool_name == "list_join_codes":
+        new_text = _format_list_join_codes_text(data)
+    elif tool_name == "get_target_profile":
+        new_text = _format_target_profile_text(data)
     else:
         new_text = _serialize_json(data, raw=False)
 
@@ -443,11 +638,28 @@ def _transform_tools_list_response(resp: dict, cfg: BridgeConfig) -> dict:
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or "")
-        if not cfg.all_tools and name == "push_staged_file":
-            continue
+        if not cfg.all_tools:
+            if name == "push_staged_file":
+                continue
+            if cfg.tools_profile == "core" and name not in _CORE_TOOL_NAMES:
+                continue
         cloned = dict(item)
         if name in _COMPACT_TOOL_DESCRIPTIONS:
             cloned["description"] = _COMPACT_TOOL_DESCRIPTIONS[name]
+        schema = item.get("inputSchema")
+        if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
+            new_schema = dict(schema)
+            new_props: dict = {}
+            for pname, pdef in schema["properties"].items():
+                if isinstance(pdef, dict):
+                    pcopy = dict(pdef)
+                    if pname in _COMPACT_PARAM_DESCRIPTIONS:
+                        pcopy["description"] = _COMPACT_PARAM_DESCRIPTIONS[pname]
+                    new_props[pname] = pcopy
+                else:
+                    new_props[pname] = pdef
+            new_schema["properties"] = new_props
+            cloned["inputSchema"] = new_schema
         filtered.append(cloned)
 
     new_result = dict(result)
@@ -466,14 +678,20 @@ def _transform_initialize_response(resp: dict, cfg: BridgeConfig) -> dict:
     instructions = result.get("instructions")
     if not isinstance(instructions, str):
         return resp
-    extra = (
-        " Large exec_cmd/read_file outputs are saved locally with head/tail summaries; "
-        "use download_remote_file to pull large remote files directly to local disk."
+    readonly_note = ""
+    if "[READONLY MODE:" in instructions:
+        readonly_note = " [READONLY MODE: only read-only exec_cmd/read_file/download_remote_file/profile tools allowed; switch in Web Console]"
+    compact_instructions = (
+        "Ops MCP Hub manages remote Linux/TKE/Windows targets via outbound agents. "
+        "Check list_targets (os: Linux /bin/sh vs Windows PowerShell; has_profile). "
+        "Always review saved target profiles before writes/restarts and call upsert_target_profile after discovering deployment details. "
+        "Prefer patch_file for small edits, upload_local_file/download_remote_file for large/binary files, "
+        "and combine read-only probes or use grep/tail_lines to minimize turns. "
+        "Large exec_cmd/read_file outputs are saved locally with head/tail summaries."
+        + readonly_note
     )
-    if extra.strip() in instructions:
-        return resp
     new_result = dict(result)
-    new_result["instructions"] = instructions + extra
+    new_result["instructions"] = compact_instructions
     out = dict(resp)
     out["result"] = new_result
     return out
@@ -777,8 +995,14 @@ def _forward(
     headers = {
         "Content-Type": "application/json; charset=utf-8",
         "Accept": "application/json, text/event-stream",
+        "Accept-Encoding": "gzip",
         "User-Agent": USER_AGENT,
     }
+    if len(body) >= 2048:
+        compressed = gzip.compress(body, compresslevel=5)
+        if len(compressed) < len(body):
+            body = compressed
+            headers["Content-Encoding"] = "gzip"
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if session_id:
@@ -788,12 +1012,21 @@ def _forward(
     try:
         with urllib.request.urlopen(req, timeout=130, context=ssl_ctx) as resp:
             new_sid = resp.headers.get("Mcp-Session-Id") or session_id
-            raw = resp.read().decode("utf-8", errors="replace").strip()
+            raw_bytes = resp.read()
+            if (resp.headers.get("Content-Encoding") or "").strip().lower() == "gzip" and raw_bytes:
+                raw_bytes = gzip.decompress(raw_bytes)
+            raw = raw_bytes.decode("utf-8", errors="replace").strip()
             if resp.status == 202 or not raw:
                 return resp.status, None, new_sid
             return resp.status, json.loads(raw), new_sid
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace").strip()
+        raw_bytes = exc.read()
+        if (exc.headers.get("Content-Encoding") or "").strip().lower() == "gzip" and raw_bytes:
+            try:
+                raw_bytes = gzip.decompress(raw_bytes)
+            except Exception:
+                pass
+        raw = raw_bytes.decode("utf-8", errors="replace").strip()
         try:
             parsed = json.loads(raw) if raw else None
         except Exception:
@@ -840,6 +1073,12 @@ def main(argv: list[str] | None = None) -> int:
         default=_env_truthy("MCP_BRIDGE_ALL_TOOLS"),
         help="Expose all Hub tools in tools/list (do not hide push_staged_file).",
     )
+    parser.add_argument(
+        "--tools-profile",
+        choices=("full", "core"),
+        default=(os.environ.get("MCP_BRIDGE_TOOLS_PROFILE") or "full").strip().lower() or "full",
+        help="Tool set exposed in tools/list: 'full' (default, hides only push_staged_file) or 'core' (9 high-frequency ops tools).",
+    )
     args = parser.parse_args(argv)
 
     url = args.url.strip()
@@ -870,6 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
         output_dir=os.path.expanduser(args.output_dir),
         download_dir=os.path.expanduser(args.download_dir),
         all_tools=bool(args.all_tools),
+        tools_profile=str(args.tools_profile or "full"),
     )
 
     ssl_ctx = None

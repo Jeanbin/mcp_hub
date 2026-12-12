@@ -210,6 +210,7 @@ class OpsMcpHubE2ETest(unittest.TestCase):
                 "list_targets",
                 "exec_cmd",
                 "read_file",
+                "patch_file",
                 "upload_file",
                 "upload_local_file",
                 "download_remote_file",
@@ -472,7 +473,7 @@ class OpsMcpHubE2ETest(unittest.TestCase):
             self.assertEqual(ev2, "event: message")
             msg_json = json.loads(data2[len("data: "):])
             self.assertEqual(msg_json["id"], 11)
-            self.assertEqual(len(msg_json["result"]["tools"]), 17)
+            self.assertEqual(len(msg_json["result"]["tools"]), 18)
 
         # Stdio bridge flow
         bridge_input = (
@@ -499,8 +500,8 @@ class OpsMcpHubE2ETest(unittest.TestCase):
         self.assertEqual(len(out_lines), 2)
         self.assertEqual(out_lines[0]["id"], 1)
         self.assertEqual(out_lines[1]["id"], 2)
-        list_payload = json.loads(out_lines[1]["result"]["content"][0]["text"])
-        self.assertEqual(list_payload["count"], 0)
+        list_text = out_lines[1]["result"]["content"][0]["text"]
+        self.assertTrue(list_text.startswith("[targets count=0 "), list_text)
 
     def test_join_code_lifecycle_and_admin_web_api(self) -> None:
         # Web UI HTML endpoints
@@ -1559,7 +1560,7 @@ with socket.create_connection((host, port), timeout=timeout_s) as sock:
 
         # MCP tools remain exactly 17 and never expose mode switching to AI
         tool_names = {t["name"] for t in hub.MCP_TOOLS}
-        self.assertEqual(len(hub.MCP_TOOLS), 17)
+        self.assertEqual(len(hub.MCP_TOOLS), 18)
         self.assertFalse(any("mode" in n or "readonly" in n for n in tool_names))
 
         # 2. validate_readonly_command allow/deny matrix
@@ -4050,20 +4051,20 @@ sys.exit(0)
         tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
         self.assertNotIn("push_staged_file", tool_names)
         self.assertIn("download_remote_file", tool_names)
+        self.assertIn("patch_file", tool_names)
         self.assertIn("rename_target", tool_names)
         self.assertIn("upload_local_file", tool_names)
         self.assertIn("get_target_profile", tool_names)
         self.assertIn("upsert_target_profile", tool_names)
         self.assertIn("delete_target_profile", tool_names)
-        self.assertEqual(len(tool_names), 16)
+        self.assertEqual(len(tool_names), 17)
 
-        # 3) list_targets returns compact JSON (no indent newlines) and preserves semantic falsy/zero values
+        # 3) list_targets returns compact plain text summary without noisy timestamp/internal fields
         lt_text = by_id[3]["result"]["content"][0]["text"]
-        self.assertNotIn("\n  ", lt_text)
-        lt_data = json.loads(lt_text)
-        self.assertEqual(lt_data["count"], 1)
-        self.assertIn("readonly_mode", lt_data)
-        self.assertIs(lt_data["readonly_mode"], False)
+        self.assertTrue(lt_text.startswith("[targets count=1 readonly=false]"), lt_text)
+        self.assertIn("bridge-opt-target | online", lt_text)
+        self.assertNotIn("idle_expires_at", lt_text)
+        self.assertNotIn("last_seen_seconds_ago", lt_text)
 
         # 4) exec_cmd unescaped plain text + ANSI stripped + CRLF preserved + CR progress collapsed
         noise_text = by_id[4]["result"]["content"][0]["text"]
@@ -4122,7 +4123,7 @@ sys.exit(0)
             extra_args=["--all-tools", "--raw"],
         )
         raw_by_id = {r["id"]: r for r in raw_resps}
-        self.assertEqual(len(raw_by_id[10]["result"]["tools"]), 17)
+        self.assertEqual(len(raw_by_id[10]["result"]["tools"]), 18)
         self.assertIn("push_staged_file", [t["name"] for t in raw_by_id[10]["result"]["tools"]])
         raw_rf = json.loads(raw_by_id[11]["result"]["content"][0]["text"])
         self.assertTrue(raw_rf["ok"])
@@ -4638,7 +4639,7 @@ sys.exit(0)
         self.assertTrue(sid_a)
         self.assertIn("upsert_target_profile", init_a["result"]["instructions"])
 
-        # Before profile exists, exec_cmd succeeds and returns profile_hint
+        # Before profile exists, first exec_cmd succeeds and returns profile_hint; second exec_cmd in same session omits duplicate hint
         first_exec = self._tool_call(
             "exec_cmd",
             {"target": "bt-prod-host", "cmd": "echo probe_env_ok"},
@@ -4647,6 +4648,14 @@ sys.exit(0)
         self.assertFalse(first_exec["isError"], first_exec)
         self.assertIn("probe_env_ok", first_exec["data"]["stdout"])
         self.assertIn("upsert_target_profile", first_exec["data"].get("profile_hint", ""))
+
+        second_exec = self._tool_call(
+            "exec_cmd",
+            {"target": "bt-prod-host", "cmd": "echo probe_second_ok"},
+            session_id=sid_a,
+        )
+        self.assertFalse(second_exec["isError"], second_exec)
+        self.assertNotIn("profile_hint", second_exec["data"])
 
         # Switch to readonly mode and save free-form profile (must be allowed in readonly mode)
         self.state.set_mode(readonly=True)
@@ -4693,7 +4702,7 @@ sys.exit(0)
         self.assertIn("readonly_no_guard", ro_b["data"]["stdout"])
         self.assertNotIn("profile_hint", ro_b["data"])
 
-        # Write command in session B is blocked ONCE by profile guard before get_target_profile
+        # Write command in session B is blocked ONCE by profile guard; small profile is inlined and auto-marked read
         guard_file = tmp_dir / "guard_test.txt"
         write_cmd = (
             f'Set-Content -Path "{guard_file}" -Value "written"'
@@ -4707,24 +4716,12 @@ sys.exit(0)
         )
         self.assertTrue(blocked_b["isError"], blocked_b)
         self.assertTrue(blocked_b["data"].get("profile_guard_blocked"))
+        self.assertTrue(blocked_b["data"].get("profile_auto_marked_read"))
+        self.assertEqual(blocked_b["data"].get("profile", {}).get("panel"), "宝塔面板")
         self.assertIn("get_target_profile", blocked_b["data"]["error"])
         self.assertFalse(guard_file.exists())
 
-        # upload_file in session B is also blocked until profile is read
-        blocked_up = self._tool_call(
-            "upload_file",
-            {"target": "bt-prod-host", "remote_path": str(guard_file), "content": "abc"},
-            session_id=sid_b,
-        )
-        self.assertTrue(blocked_up["isError"], blocked_up)
-        self.assertTrue(blocked_up["data"].get("profile_guard_blocked"))
-
-        # Now session B reads the profile
-        got_prof = self._tool_call("get_target_profile", {"target": "bt-prod-host"}, session_id=sid_b)
-        self.assertFalse(got_prof["isError"], got_prof)
-        self.assertEqual(got_prof["data"]["data"]["panel"], "宝塔面板")
-
-        # After reading profile, write command succeeds in session B
+        # Retry in session B succeeds immediately without an extra get_target_profile round-trip
         allowed_b = self._tool_call(
             "exec_cmd",
             {"target": "bt-prod-host", "cmd": write_cmd},
@@ -4732,6 +4729,25 @@ sys.exit(0)
         )
         self.assertFalse(allowed_b["isError"], allowed_b)
         self.assertTrue(guard_file.is_file())
+
+        # Fresh session C: upload_file is also blocked until profile is read
+        st_init_c, hdrs_c, _ = self._mcp_call(
+            {"jsonrpc": "2.0", "id": 11, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+        )
+        self.assertEqual(st_init_c, 200)
+        sid_c = hdrs_c.get("Mcp-Session-Id") or hdrs_c.get("mcp-session-id") or ""
+        blocked_up = self._tool_call(
+            "upload_file",
+            {"target": "bt-prod-host", "remote_path": str(guard_file), "content": "abc"},
+            session_id=sid_c,
+        )
+        self.assertTrue(blocked_up["isError"], blocked_up)
+        self.assertTrue(blocked_up["data"].get("profile_guard_blocked"))
+
+        # Explicit get_target_profile still returns full profile
+        got_prof = self._tool_call("get_target_profile", {"target": "bt-prod-host"}, session_id=sid_c)
+        self.assertFalse(got_prof["isError"], got_prof)
+        self.assertEqual(got_prof["data"]["data"]["panel"], "宝塔面板")
 
         # Web Console /api/admin/exec is recorded with source='web' and never blocked by MCP session guard
         web_st, _, web_body = self._http(
@@ -5011,6 +5027,239 @@ sys.exit(0)
         self.assertIn("data-copy-target-name", ui_html)
         self.assertIn("/api/admin/auth/login", ui_html)
         self.assertIn("/api/admin/auth/password", ui_html)
+
+    def test_token_optimizations_phase1_to_phase4_e2e(self) -> None:
+        import gzip
+
+        self._spawn_agent("agents/agent.py", [sys.executable], "tok-opt-target")
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-e2e-tok-"))
+        self.temp_dirs.append(tmp_dir)
+        out_dir = tmp_dir / "spilled"
+
+        # 1) patch_file E2E (unique match, error cases, replace_all, create_backup, readonly block)
+        cfg_file = tmp_dir / "app.conf"
+        cfg_file.write_text("port = 8080\nworkers = 2\nmode = dev\nworkers = 2\n", encoding="utf-8", newline="\n")
+
+        # Readonly blocks patch_file
+        self.state.set_mode(readonly=True)
+        ro_patch = self._tool_call(
+            "patch_file",
+            {"target": "tok-opt-target", "remote_path": str(cfg_file), "old_text": "mode = dev", "new_text": "mode = prod"},
+        )
+        self.assertTrue(ro_patch["isError"], ro_patch)
+        self.assertTrue(ro_patch["data"].get("readonly_blocked"))
+        self.state.set_mode(readonly=False)
+
+        # Ambiguous match without replace_all fails safely
+        ambig = self._tool_call(
+            "patch_file",
+            {"target": "tok-opt-target", "remote_path": str(cfg_file), "old_text": "workers = 2", "new_text": "workers = 4"},
+        )
+        self.assertTrue(ambig["isError"], ambig)
+        self.assertIn("matched 2 times", ambig["data"]["error"])
+
+        # Missing text fails safely
+        missing = self._tool_call(
+            "patch_file",
+            {"target": "tok-opt-target", "remote_path": str(cfg_file), "old_text": "nonexistent_key", "new_text": "x"},
+        )
+        self.assertTrue(missing["isError"], missing)
+        self.assertIn("not found", missing["data"]["error"])
+
+        # Unique replacement with create_backup=True succeeds atomically
+        ok_patch = self._tool_call(
+            "patch_file",
+            {
+                "target": "tok-opt-target",
+                "remote_path": str(cfg_file),
+                "old_text": "mode = dev",
+                "new_text": "mode = prod",
+                "create_backup": True,
+            },
+        )
+        self.assertFalse(ok_patch["isError"], ok_patch)
+        self.assertEqual(ok_patch["data"]["replacements"], 1)
+        self.assertTrue(Path(f"{cfg_file}.bak").is_file())
+        self.assertIn("mode = prod", cfg_file.read_text(encoding="utf-8"))
+        self.assertIn("mode = dev", Path(f"{cfg_file}.bak").read_text(encoding="utf-8"))
+
+        # replace_all=True replaces both occurrences
+        all_patch = self._tool_call(
+            "patch_file",
+            {
+                "target": "tok-opt-target",
+                "remote_path": str(cfg_file),
+                "old_text": "workers = 2",
+                "new_text": "workers = 8",
+                "replace_all": True,
+            },
+        )
+        self.assertFalse(all_patch["isError"], all_patch)
+        self.assertEqual(all_patch["data"]["replacements"], 2)
+        self.assertEqual(cfg_file.read_text(encoding="utf-8").count("workers = 8"), 2)
+
+        # Hub-side fallback patch_file (used by agent.sh and legacy agents)
+        ag_rec, _ = self.state.resolve_target("tok-opt-target")
+        self.assertIsNotNone(ag_rec)
+        fb_res = hub._hub_fallback_patch_file(
+            self.state,
+            ag_rec,
+            str(cfg_file),
+            "port = 8080",
+            "port = 9090",
+            replace_all=False,
+            create_backup=False,
+        )
+        self.assertTrue(fb_res["ok"], fb_res)
+        self.assertTrue(fb_res.get("fallback"))
+        self.assertIn("port = 9090", cfg_file.read_text(encoding="utf-8"))
+
+        # 2) exec_cmd remote grep + tail_lines + enhanced terminal cleaning + oversized single-line spill + error line stats
+        noise_script = tmp_dir / "noise_emit.py"
+        noise_script.write_text(
+            "import sys\n"
+            "mode = sys.argv[1]\n"
+            "if mode == 'clean':\n"
+            "    sys.stdout.write('col1   col2          \\n')\n"
+            "    sys.stdout.write('abc\\x08X\\n\\n\\n\\n')\n"
+            "    for _ in range(6):\n"
+            "        sys.stdout.write('retry failed\\n')\n"
+            "    sys.stdout.write('done\\n')\n"
+            "elif mode == 'filter':\n"
+            "    for i in range(1, 51):\n"
+            "        lvl = 'ERROR' if i % 5 == 0 else 'INFO'\n"
+            "        sys.stdout.write(f'{lvl} item={i:02d}\\n')\n"
+            "elif mode == 'longline':\n"
+            "    sys.stdout.write('HEADER\\n' + ('M' * 2600) + '\\nFOOTER\\n')\n"
+            "elif mode == 'spillerr':\n"
+            "    for i in range(1, 181):\n"
+            "        tag = 'ERROR boom' if 40 <= i <= 42 else 'INFO ok'\n"
+            "        sys.stdout.write(f'L{i:03d} {tag} ' + ('x' * 55) + '\\n')\n",
+            encoding="utf-8",
+        )
+        py_exe = sys.executable.replace("\\", "/")
+        ns_path = str(noise_script).replace("\\", "/")
+        mk_cmd = lambda m: (f'& "{sys.executable}" "{noise_script}" {m}' if os.name == "nt" else f'"{py_exe}" "{ns_path}" {m}')
+
+        # Prepare numbered multi-line file for read_file start_line-end_line verification
+        lines_file = tmp_dir / "numbered.log"
+        lines_file.write_text("".join(f"line-{i:03d}\n" for i in range(1, 31)), encoding="utf-8")
+
+        bridge_resps = self._run_bridge_requests(
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "exec_cmd", "arguments": {"target": "tok-opt-target", "cmd": mk_cmd("clean")}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "exec_cmd", "arguments": {"target": "tok-opt-target", "cmd": mk_cmd("filter"), "grep": "ERROR", "tail_lines": 3}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "exec_cmd", "arguments": {"target": "tok-opt-target", "cmd": mk_cmd("longline")}}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "exec_cmd", "arguments": {"target": "tok-opt-target", "cmd": mk_cmd("spillerr")}}},
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "read_file", "arguments": {"target": "tok-opt-target", "path": str(lines_file), "start_line": 10, "end_line": 15}}},
+                {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "create_join_command", "arguments": {"name": "fmt-test"}}},
+            ],
+            extra_args=["--output-dir", str(out_dir)],
+        )
+        bmap = {r["id"]: r for r in bridge_resps}
+
+        # Compact parameter schema is significantly smaller than raw Hub schema
+        raw_tools_bytes = len(json.dumps(hub.MCP_TOOLS, ensure_ascii=False).encode("utf-8"))
+        compact_tools_bytes = len(json.dumps(bmap[2]["result"]["tools"], ensure_ascii=False).encode("utf-8"))
+        self.assertLess(compact_tools_bytes, int(raw_tools_bytes * 0.72))
+
+        # Cleaned exec_cmd: trailing spaces stripped, BS resolved, blank runs collapsed, 6 repeated lines folded
+        clean_text = bmap[3]["result"]["content"][0]["text"]
+        self.assertIn("col1   col2\n", clean_text)
+        self.assertNotIn("col2          ", clean_text)
+        self.assertIn("abX\n", clean_text)
+        self.assertNotIn("\n\n\n", clean_text)
+        self.assertIn("... [repeated 5 more times]", clean_text)
+
+        # Remote grep + tail_lines on exec_cmd
+        filt_text = bmap[4]["result"]["content"][0]["text"]
+        self.assertNotIn("INFO", filt_text)
+        self.assertIn("ERROR item=40", filt_text)
+        self.assertIn("ERROR item=50", filt_text)
+        self.assertNotIn("ERROR item=35", filt_text)
+
+        # Non-spilled total bytes (<6KB) with >2000-char single line triggers auto-spill
+        longline_text = bmap[5]["result"]["content"][0]["text"]
+        self.assertIn("spilled=true", longline_text)
+        self.assertIn("HEADER", longline_text)
+        self.assertIn("FOOTER", longline_text)
+
+        # Spilled output reports omitted error line count
+        spillerr_text = bmap[6]["result"]["content"][0]["text"]
+        self.assertIn("spilled=true", spillerr_text)
+        self.assertIn("3 error lines", spillerr_text)
+
+        # read_file reports exact start_line-end_line/total_lines
+        rf_range_text = bmap[7]["result"]["content"][0]["text"]
+        self.assertIn("lines=10-15/30", rf_range_text)
+        self.assertIn("line-010", rf_range_text)
+        self.assertIn("line-015", rf_range_text)
+
+        # create_join_command returns unescaped plain text commands
+        join_text = bmap[8]["result"]["content"][0]["text"]
+        self.assertTrue(join_text.startswith("[create_join_command code="), join_text)
+        self.assertIn("powershell: powershell -NoProfile", join_text)
+        self.assertNotIn('\\"', join_text)
+
+        # 3) Bridge --tools-profile core exposes only 9 core tools
+        core_resps = self._run_bridge_requests(
+            [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}],
+            extra_args=["--tools-profile", "core"],
+        )
+        core_names = {t["name"] for t in core_resps[0]["result"]["tools"]}
+        self.assertEqual(len(core_names), 9)
+        self.assertIn("patch_file", core_names)
+        self.assertNotIn("check_hub_update", core_names)
+        self.assertNotIn("list_join_codes", core_names)
+
+        # 4) Hub direct /mcp?compact=1 returns unescaped plain text + compact tools/list + gzip response/request
+        gz_req_payload = gzip.compress(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {"name": "exec_cmd", "arguments": {"target": "tok-opt-target", "cmd": mk_cmd("clean")}},
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+        )
+        st_c, hdrs_c, raw_c = self._http(
+            "/mcp?compact=1",
+            method="POST",
+            body=gz_req_payload,
+            headers={
+                "Authorization": f"Bearer {self.admin_token}",
+                "Content-Type": "application/json",
+                "Content-Encoding": "gzip",
+                "Accept-Encoding": "gzip",
+            },
+        )
+        self.assertEqual(st_c, 200)
+        if (hdrs_c.get("Content-Encoding") or hdrs_c.get("content-encoding") or "").lower() == "gzip":
+            raw_c = gzip.decompress(raw_c)
+        c_resp = json.loads(raw_c.decode("utf-8"))
+        c_text = c_resp["result"]["content"][0]["text"]
+        self.assertTrue(c_text.startswith("[exec_cmd target=tok-opt-target ok=true exit=0]"), c_text)
+        self.assertIn("... [repeated 5 more times]", c_text)
+
+        # Verify large /mcp tools/list response is gzip-compressed when client sends Accept-Encoding: gzip
+        st_gz, hdrs_gz, body_gz = self._http(
+            "/mcp",
+            method="POST",
+            body=json.dumps({"jsonrpc": "2.0", "id": 100, "method": "tools/list"}).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.admin_token}",
+                "Content-Type": "application/json",
+                "Accept-Encoding": "gzip",
+            },
+        )
+        self.assertEqual(st_gz, 200)
+        self.assertEqual((hdrs_gz.get("Content-Encoding") or hdrs_gz.get("content-encoding") or "").lower(), "gzip")
+        decompressed_tools = json.loads(gzip.decompress(body_gz).decode("utf-8"))
+        self.assertEqual(len(decompressed_tools["result"]["tools"]), 18)
 
 
 if __name__ == "__main__":
