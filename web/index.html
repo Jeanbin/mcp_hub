@@ -78,7 +78,75 @@
       margin-bottom: 12px;
     }
     .login-card h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; }
-    .login-card p { margin: 0 0 20px; color: var(--text-muted); font-size: 13px; }
+    .login-card p { margin: 0 0 18px; color: var(--text-muted); font-size: 13px; }
+    .login-mode-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      padding: 4px;
+      border-radius: 10px;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      margin-bottom: 16px;
+    }
+    .login-mode-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      border-radius: 7px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .login-mode-btn:hover { color: var(--text); }
+    .login-mode-btn.active {
+      background: rgba(99, 102, 241, 0.22);
+      border-color: rgba(99, 102, 241, 0.5);
+      color: #e0e7ff;
+    }
+    .input-with-toggle {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .input-with-toggle input {
+      padding-right: 62px;
+    }
+    .input-toggle-btn {
+      position: absolute;
+      right: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text-muted);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .input-toggle-btn:hover { color: var(--text); border-color: #475569; }
+    .login-hint-box {
+      margin-bottom: 14px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(245, 158, 11, 0.38);
+      background: rgba(245, 158, 11, 0.1);
+      color: #fde68a;
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .login-hint-link {
+      background: none;
+      border: none;
+      padding: 0;
+      color: #93c5fd;
+      text-decoration: underline;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+    }
 
     /* Form Controls */
     .field { display: flex; flex-direction: column; gap: 6px; }
@@ -324,6 +392,47 @@
     }
     .subtext { font-size: 12px; color: var(--text-muted); }
     .actions-cell { display: flex; gap: 6px; flex-wrap: wrap; }
+    .target-copy-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      line-height: 1.5;
+      margin-bottom: 3px;
+    }
+    .target-copy-row:last-child { margin-bottom: 0; }
+    .copy-inline-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: rgba(30, 41, 59, 0.72);
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1.3;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+    .copy-inline-btn:hover {
+      color: #e0e7ff;
+      border-color: var(--primary);
+      background: rgba(99, 102, 241, 0.2);
+    }
+    .copy-inline-btn svg {
+      width: 12px;
+      height: 12px;
+      flex-shrink: 0;
+    }
+    .security-form-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      align-items: end;
+    }
 
     /* Banner for newly created code */
     .cmd-banner {
@@ -523,6 +632,7 @@
     @media (max-width: 960px) {
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .form-grid { grid-template-columns: 1fr 1fr; }
+      .security-form-grid { grid-template-columns: 1fr; }
     }
     @media (max-width: 600px) {
       .kpi-grid { grid-template-columns: 1fr; }
@@ -537,11 +647,23 @@
     <div class="login-card">
       <div class="brand-badge">Ops MCP Hub</div>
       <h1>运维接入管理控制台</h1>
-      <p>请输入服务端的 <code>MCP_HUB_TOKEN</code> 登录，管理接入码、在线容器/服务器及快捷排查。</p>
+      <p>支持使用自定义管理密码或服务端 <code>MCP_HUB_TOKEN</code> 登录控制台。</p>
+      <div id="loginModeTabs" class="login-mode-tabs" role="tablist" aria-label="登录方式">
+        <button id="loginModePasswordBtn" type="button" class="login-mode-btn" data-login-mode="password" role="tab">管理密码登录</button>
+        <button id="loginModeTokenBtn" type="button" class="login-mode-btn active" data-login-mode="token" role="tab">MCP_HUB_TOKEN</button>
+      </div>
+      <div id="loginPasswordUnsetHint" class="login-hint-box hidden">
+        尚未配置自定义管理密码。请先
+        <button id="switchToTokenLoginBtn" type="button" class="login-hint-link">使用 MCP_HUB_TOKEN 登录</button>
+        后，在控制台「安全设置」中设置管理密码。
+      </div>
       <form id="loginForm">
         <div class="field" style="margin-bottom: 14px;">
-          <label for="tokenInput">Bearer Token</label>
-          <input id="tokenInput" type="password" placeholder="输入 MCP_HUB_TOKEN" autocomplete="current-password" required />
+          <label id="loginSecretLabel" for="tokenInput">MCP_HUB_TOKEN</label>
+          <div class="input-with-toggle">
+            <input id="tokenInput" type="password" placeholder="输入 MCP_HUB_TOKEN" autocomplete="current-password" required />
+            <button id="toggleLoginSecretBtn" type="button" class="input-toggle-btn">显示</button>
+          </div>
         </div>
         <button id="loginBtn" type="submit" class="btn btn-primary" style="width: 100%;">登录控制台</button>
         <div id="loginError" class="error-text hidden"></div>
@@ -567,6 +689,7 @@
             <option value="0">手动关闭（不自动回落）</option>
           </select>
           <button id="toggleModeBtn" type="button" class="btn btn-sm btn-emerald">开启读写</button>
+          <button id="securityTopBtn" type="button" class="btn btn-sm btn-ghost">管理密码</button>
           <button id="checkUpdateTopBtn" type="button" class="btn btn-sm btn-ghost">检查更新</button>
         </div>
         <div class="topbar-meta">
@@ -620,6 +743,9 @@
       <button class="tab-btn" data-tab="config">MCP 客户端配置</button>
       <button class="tab-btn" data-tab="tunnel">
         Cloudflare 隧道 <span id="tabTunnelBadge" class="tab-count">OFF</span>
+      </button>
+      <button class="tab-btn" data-tab="security">
+        安全设置 <span id="tabSecurityBadge" class="tab-count">未设密码</span>
       </button>
       <button class="tab-btn" data-tab="update">系统更新</button>
     </nav>
@@ -1002,7 +1128,85 @@
       </div>
     </section>
 
-    <!-- Tab 6: System Update -->
+    <!-- Tab 6: Security & Admin Password -->
+    <section id="tab-security" class="tab-panel hidden">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">控制台登录与管理密码设置</h2>
+            <div class="subtext">支持「自定义管理密码」与「MCP_HUB_TOKEN」两种方式登录 Web 控制台；管理密码以加盐 PBKDF2-SHA256 哈希保存，不存明文</div>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button id="revokeOtherSessionsBtn" type="button" class="btn btn-ghost">注销其他设备会话</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid" style="margin-bottom: 16px;">
+          <div class="kpi-card">
+            <div class="kpi-label">管理密码状态</div>
+            <div id="secPwStatusVal" class="kpi-value" style="font-size:20px; color:var(--text-muted);">未设置</div>
+            <div id="secPwSourceSub" class="kpi-sub">来源：-</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">当前登录方式</div>
+            <div id="secAuthMethodVal" class="kpi-value" style="font-size:20px; color:var(--sky);">-</div>
+            <div id="secAuthSessionSub" class="kpi-sub">-</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">密码配置持久化</div>
+            <div id="secPersistVal" class="kpi-value" style="font-size:20px;">-</div>
+            <div id="secUpdatedAtSub" class="kpi-sub">最近修改：-</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">活跃 Web 会话</div>
+            <div id="secActiveSessVal" class="kpi-value" style="font-size:20px; color:#a5b4fc;">0</div>
+            <div class="kpi-sub">修改密码时自动注销其他会话</div>
+          </div>
+        </div>
+
+        <div id="secBypassNotice" class="cmd-banner hidden" style="margin-top:0; margin-bottom:14px; border-color:rgba(56,189,248,0.4); background:rgba(56,189,248,0.08);">
+          <strong style="color:#7dd3fc;">当前通过 MCP_HUB_TOKEN 登录</strong>
+          <div class="subtext" style="margin-top:4px;">可直接设置或重置管理密码（忘记旧管理密码时，使用 MCP_HUB_TOKEN 登录即可直接重置）。</div>
+        </div>
+
+        <form id="adminPasswordForm">
+          <div class="security-form-grid">
+            <div id="secCurrentPwField" class="field hidden">
+              <label for="secCurrentPwInput">当前管理密码</label>
+              <input id="secCurrentPwInput" type="password" placeholder="输入当前管理密码" autocomplete="current-password" />
+            </div>
+            <div class="field">
+              <label for="secNewPwInput">新管理密码（至少 6 位）</label>
+              <input id="secNewPwInput" type="password" placeholder="输入新管理密码" minlength="6" maxlength="128" autocomplete="new-password" required />
+            </div>
+            <div class="field">
+              <label for="secConfirmPwInput">确认新管理密码</label>
+              <input id="secConfirmPwInput" type="password" placeholder="再次输入新管理密码" minlength="6" maxlength="128" autocomplete="new-password" required />
+            </div>
+          </div>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-top:14px;">
+            <div style="display:flex; gap:10px; flex-wrap:wrap;">
+              <button id="secSavePwBtn" type="submit" class="btn btn-primary">保存管理密码</button>
+              <button id="secClearPwBtn" type="button" class="btn btn-danger hidden">清除管理密码（仅保留 Token 登录）</button>
+            </div>
+            <span id="secFormHint" class="subtext">设置后即可在登录页切换「管理密码登录」，无需每次复制 MCP_HUB_TOKEN</span>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">双登录机制说明</h2>
+        </div>
+        <div class="subtext" style="display:flex; flex-direction:column; gap:6px; line-height:1.65;">
+          <div>1. <strong>Web 控制台登录</strong>：支持「自定义管理密码」和「<code>MCP_HUB_TOKEN</code>」两种方式，登录成功后服务端签发独立的 Web 会话令牌（7 天有效），不会把真实 <code>MCP_HUB_TOKEN</code> 明文长期暴露在浏览器本地存储中。</div>
+          <div>2. <strong>MCP 客户端鉴权</strong>：Antigravity / WorkBuddy 等 MCP 客户端仍固定使用 <code>MCP_HUB_TOKEN</code> 连接 <code>/mcp</code> 与 <code>/sse</code>，修改或清除管理密码不会影响已配置的 MCP 客户端。</div>
+          <div>3. <strong>环境变量初始化</strong>：也可在启动服务端时通过 <code>MCP_HUB_ADMIN_PASSWORD</code> 或 <code>--admin-password</code> 指定初始管理密码；在面板中修改后将优先使用面板保存的自定义密码并持久化到服务端。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 7: System Update -->
     <section id="tab-update" class="tab-panel hidden">
       <div class="card">
         <div class="card-header">
@@ -1145,8 +1349,13 @@
 
   <script>
     const TOKEN_KEY = "ops_mcp_hub_token";
+    const COPY_ICON_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`;
     const state = {
       token: localStorage.getItem(TOKEN_KEY) || "",
+      loginMode: "token",
+      authPublicStatus: { password_enabled: false, token_enabled: true, password_source: "none" },
+      authConfig: null,
+      revealedMcpToken: "",
       activeTab: "codes",
       codeFilter: "",
       codeCreateMode: "temp",
@@ -1260,11 +1469,108 @@
     function handleUnauthorized() {
       stopTimers();
       state.token = "";
+      state.revealedMcpToken = "";
+      state.authConfig = null;
       localStorage.removeItem(TOKEN_KEY);
+      if ($("revealTokenChk")) $("revealTokenChk").checked = false;
       $("appView").classList.add("hidden");
       $("loginView").classList.remove("hidden");
-      $("loginError").textContent = "认证失败，请重新输入有效的 MCP_HUB_TOKEN";
+      $("loginError").textContent = "登录凭证无效或已过期，请重新登录";
       $("loginError").classList.remove("hidden");
+      loadPublicAuthStatus(false);
+    }
+
+    function setLoginMode(mode) {
+      const next = mode === "password" ? "password" : "token";
+      state.loginMode = next;
+      $("loginModePasswordBtn").classList.toggle("active", next === "password");
+      $("loginModeTokenBtn").classList.toggle("active", next === "token");
+      const input = $("tokenInput");
+      if (next === "password") {
+        $("loginSecretLabel").textContent = "管理密码";
+        input.placeholder = "输入自定义管理密码";
+        input.autocomplete = "current-password";
+      } else {
+        $("loginSecretLabel").textContent = "MCP_HUB_TOKEN";
+        input.placeholder = "输入 MCP_HUB_TOKEN";
+        input.autocomplete = "off";
+      }
+      const pwEnabled = Boolean(state.authPublicStatus && state.authPublicStatus.password_enabled);
+      $("loginPasswordUnsetHint").classList.toggle("hidden", !(next === "password" && !pwEnabled));
+      $("loginError").classList.add("hidden");
+    }
+
+    async function loadPublicAuthStatus(autoSelectDefault = true) {
+      try {
+        const resp = await fetch("/api/auth/status", { cache: "no-store" });
+        if (resp.ok) {
+          const data = await resp.json();
+          state.authPublicStatus = data;
+          if (autoSelectDefault) {
+            setLoginMode(data.password_enabled ? "password" : "token");
+          } else {
+            setLoginMode(state.loginMode);
+          }
+          return data;
+        }
+      } catch {
+        // Fallback to default token mode
+      }
+      if (autoSelectDefault) setLoginMode("token");
+      return state.authPublicStatus;
+    }
+
+    function renderSecurityPanel() {
+      const cfg = state.authConfig || (state.overview && state.overview.auth);
+      if (!cfg) return;
+      const pwEnabled = Boolean(cfg.password_enabled);
+      const src = cfg.password_source || "none";
+      const authMethod = cfg.auth_method || "token";
+      const viaSession = Boolean(cfg.via_session);
+
+      const topBtn = $("securityTopBtn");
+      const tabBadge = $("tabSecurityBadge");
+      if (pwEnabled) {
+        topBtn.textContent = "管理密码";
+        topBtn.className = "btn btn-sm btn-ghost";
+        tabBadge.textContent = "已启用";
+      } else {
+        topBtn.textContent = "设置管理密码";
+        topBtn.className = "btn btn-sm btn-primary";
+        tabBadge.textContent = "未设密码";
+      }
+
+      $("secPwStatusVal").textContent = pwEnabled ? "已启用" : "未设置";
+      $("secPwStatusVal").style.color = pwEnabled ? "var(--emerald)" : "var(--amber)";
+      const srcMap = {
+        custom: "来源：面板自定义密码（PBKDF2-SHA256）",
+        env: "来源：环境变量 / 启动参数",
+        none: "来源：未配置，当前仅支持 MCP_HUB_TOKEN 登录"
+      };
+      $("secPwSourceSub").textContent = srcMap[src] || `来源：${src}`;
+
+      $("secAuthMethodVal").textContent = authMethod === "password" ? "管理密码" : "MCP_HUB_TOKEN";
+      $("secAuthSessionSub").textContent = viaSession ? "已签发独立 Web 会话令牌" : "直接使用 Bearer Token 访问";
+
+      $("secPersistVal").textContent = cfg.persisted ? "已持久化" : "仅内存";
+      $("secPersistVal").style.color = cfg.persisted ? "var(--emerald)" : "var(--amber)";
+      $("secUpdatedAtSub").textContent = cfg.password_updated_at
+        ? `最近修改：${formatTime(cfg.password_updated_at)}`
+        : (src === "env" ? "由服务端启动参数提供" : "尚未设置自定义密码");
+
+      const activeSess = Number(cfg.active_sessions || 0);
+      $("secActiveSessVal").textContent = String(activeSess);
+      $("revokeOtherSessionsBtn").disabled = activeSess <= (viaSession ? 1 : 0);
+
+      const needCurrentPw = pwEnabled && authMethod !== "token";
+      $("secCurrentPwField").classList.toggle("hidden", !needCurrentPw);
+      $("secCurrentPwInput").required = needCurrentPw;
+      $("secBypassNotice").classList.toggle("hidden", authMethod !== "token");
+      $("secSavePwBtn").textContent = pwEnabled ? "修改管理密码" : "设置管理密码";
+      $("secClearPwBtn").classList.toggle("hidden", !pwEnabled);
+      $("secFormHint").textContent = pwEnabled
+        ? "修改后将立即生效，并自动注销其他设备的 Web 会话（当前页面保持登录）"
+        : "设置后即可在登录页切换「管理密码登录」，无需每次复制 MCP_HUB_TOKEN";
     }
 
     function statusBadge(status) {
@@ -1350,6 +1656,10 @@
       $("shUpdateCmd").textContent = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/deploy/update_server.sh | bash`;
       $("cfInstallCmd").textContent = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/deploy/install.sh | bash`;
 
+      if (ov.auth) {
+        state.authConfig = ov.auth;
+        renderSecurityPanel();
+      }
       renderMcpConfigs();
     }
 
@@ -1380,7 +1690,7 @@
             ? `<div class="subtext">共 ${escapeHtml(regList.length)} 次接入（显示最近 5 条）</div>`
             : "";
           targetsHtml = shown.map((t) =>
-            `<div><strong>${escapeHtml(t.name)}</strong> <span class="subtext">(${escapeHtml(t.remote_ip || "-")})</span></div>`
+            `<div class="target-copy-row"><strong>${escapeHtml(t.name)}</strong> <span class="subtext">(${escapeHtml(t.remote_ip || "-")})</span><button type="button" class="copy-inline-btn" data-copy-target-name="${escapeHtml(t.name)}" title="复制目标名称到剪贴板">${COPY_ICON_SVG}<span>复制</span></button></div>`
           ).join("") + extraNote;
         }
 
@@ -1493,7 +1803,7 @@
           <tr>
             <td>${statusBadge(t.status)}</td>
             <td>
-              <div style="display:flex; align-items:center; flex-wrap:wrap; gap:4px;"><strong>${escapeHtml(t.name)}</strong>${profileBadge}</div>
+              <div class="target-copy-row"><strong>${escapeHtml(t.name)}</strong><button type="button" class="copy-inline-btn" data-copy-target-name="${escapeHtml(t.name)}" title="复制目标名称到剪贴板">${COPY_ICON_SVG}<span>复制</span></button>${profileBadge}</div>
               <div class="subtext mono">${escapeHtml(t.agent_id)}</div>
             </td>
             <td>
@@ -1590,7 +1900,8 @@
       const baseUrl = (ov && ov.public_url) ? ov.public_url : window.location.origin;
       const mcpUrl = `${baseUrl.replace(/\/+$/, "")}/mcp`;
       const showToken = $("revealTokenChk").checked;
-      const tok = showToken ? state.token : "********(勾选右上角显示明文)********";
+      const effectiveMcpTok = state.revealedMcpToken || (state.token && !state.token.startsWith("adm_") ? state.token : "");
+      const tok = showToken ? (effectiveMcpTok || "加载中...") : "********(勾选右上角显示明文)********";
 
       const agyStdio = {
         mcpServers: {
@@ -1814,20 +2125,57 @@
     }
 
     // Event bindings
+    document.querySelectorAll("#loginModeTabs [data-login-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setLoginMode(btn.dataset.loginMode);
+        $("tokenInput").focus();
+      });
+    });
+
+    $("switchToTokenLoginBtn").addEventListener("click", () => {
+      setLoginMode("token");
+      $("tokenInput").focus();
+    });
+
+    $("toggleLoginSecretBtn").addEventListener("click", () => {
+      const input = $("tokenInput");
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      $("toggleLoginSecretBtn").textContent = show ? "隐藏" : "显示";
+    });
+
     $("loginForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const tok = $("tokenInput").value.trim();
-      if (!tok) return;
+      const secret = $("tokenInput").value;
+      const trimmed = state.loginMode === "token" ? secret.trim() : secret;
+      if (!trimmed) return;
       $("loginBtn").disabled = true;
       $("loginError").classList.add("hidden");
-      state.token = tok;
       try {
-        await apiFetch("/api/admin/overview");
-        localStorage.setItem(TOKEN_KEY, tok);
+        const body = state.loginMode === "password"
+          ? { mode: "password", password: trimmed }
+          : { mode: "token", token: trimmed };
+        const resp = await fetch("/api/admin/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+        const text = await resp.text();
+        let data = {};
+        try { data = text ? JSON.parse(text) : {}; } catch { data = {}; }
+        if (!resp.ok || !data.ok || !data.access_token) {
+          throw new Error(data.error || `登录失败 (HTTP ${resp.status})`);
+        }
+        state.token = data.access_token;
+        state.revealedMcpToken = state.loginMode === "token" ? trimmed : "";
+        localStorage.setItem(TOKEN_KEY, state.token);
         $("tokenInput").value = "";
+        $("tokenInput").type = "password";
+        $("toggleLoginSecretBtn").textContent = "显示";
         await enterApp();
       } catch (err) {
         state.token = "";
+        state.revealedMcpToken = "";
         localStorage.removeItem(TOKEN_KEY);
         $("loginError").textContent = err.message || "登录失败";
         $("loginError").classList.remove("hidden");
@@ -1836,13 +2184,127 @@
       }
     });
 
-    $("logoutBtn").addEventListener("click", () => {
+    $("logoutBtn").addEventListener("click", async () => {
+      const oldTok = state.token;
       stopTimers();
       state.token = "";
+      state.revealedMcpToken = "";
+      state.authConfig = null;
       localStorage.removeItem(TOKEN_KEY);
+      if ($("revealTokenChk")) $("revealTokenChk").checked = false;
+      if (oldTok) {
+        fetch("/api/admin/auth/logout", {
+          method: "POST",
+          headers: { "Authorization": `Bearer ${oldTok}`, "Content-Type": "application/json" },
+          body: "{}"
+        }).catch(() => {});
+      }
       $("appView").classList.add("hidden");
       $("loginView").classList.remove("hidden");
       $("loginError").classList.add("hidden");
+      loadPublicAuthStatus(true);
+    });
+
+    $("securityTopBtn").addEventListener("click", () => switchTab("security"));
+
+    $("adminPasswordForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const curPw = $("secCurrentPwInput").value;
+      const newPw = $("secNewPwInput").value;
+      const confirmPw = $("secConfirmPwInput").value;
+      if (newPw.length < 6) {
+        toast("新管理密码长度不能少于 6 位", "err");
+        return;
+      }
+      if (newPw !== confirmPw) {
+        toast("两次输入的新管理密码不一致", "err");
+        return;
+      }
+      $("secSavePwBtn").disabled = true;
+      try {
+        const res = await apiFetch("/api/admin/auth/password", {
+          method: "POST",
+          body: JSON.stringify({
+            action: "set",
+            current_password: curPw,
+            new_password: newPw
+          })
+        });
+        if (res.access_token) {
+          state.token = res.access_token;
+          localStorage.setItem(TOKEN_KEY, state.token);
+        }
+        state.authConfig = res;
+        $("secCurrentPwInput").value = "";
+        $("secNewPwInput").value = "";
+        $("secConfirmPwInput").value = "";
+        renderSecurityPanel();
+        const revokedNote = res.revoked_other_sessions > 0 ? `，已注销其他 ${res.revoked_other_sessions} 个会话` : "";
+        toast(`管理密码已保存${revokedNote}`);
+        await refreshAll();
+      } catch (err) {
+        toast(`保存失败: ${err.message}`, "err");
+      } finally {
+        $("secSavePwBtn").disabled = false;
+      }
+    });
+
+    $("secClearPwBtn").addEventListener("click", async () => {
+      const cfg = state.authConfig || (state.overview && state.overview.auth) || {};
+      const needCur = Boolean(cfg.password_enabled && cfg.auth_method !== "token");
+      const curPw = $("secCurrentPwInput").value;
+      if (needCur && !curPw) {
+        toast("请先在上方输入「当前管理密码」再清除管理密码", "err");
+        $("secCurrentPwInput").focus();
+        return;
+      }
+      if (!confirm("确认清除管理密码？清除后将关闭管理密码登录，仅支持使用 MCP_HUB_TOKEN 登录控制台。")) {
+        return;
+      }
+      $("secClearPwBtn").disabled = true;
+      try {
+        const res = await apiFetch("/api/admin/auth/password", {
+          method: "POST",
+          body: JSON.stringify({
+            action: "clear",
+            current_password: curPw
+          })
+        });
+        $("secCurrentPwInput").value = "";
+        $("secNewPwInput").value = "";
+        $("secConfirmPwInput").value = "";
+        if (res.cleared_current_session) {
+          stopTimers();
+          state.token = "";
+          state.revealedMcpToken = "";
+          state.authConfig = null;
+          localStorage.removeItem(TOKEN_KEY);
+          $("appView").classList.add("hidden");
+          $("loginView").classList.remove("hidden");
+          await loadPublicAuthStatus(true);
+          toast("已清除管理密码，请使用 MCP_HUB_TOKEN 重新登录");
+          return;
+        }
+        state.authConfig = res;
+        renderSecurityPanel();
+        toast("已清除管理密码，当前仅保留 MCP_HUB_TOKEN 登录");
+        await refreshAll();
+      } catch (err) {
+        toast(`清除失败: ${err.message}`, "err");
+      } finally {
+        $("secClearPwBtn").disabled = false;
+      }
+    });
+
+    $("revokeOtherSessionsBtn").addEventListener("click", async () => {
+      if (!confirm("确认注销除当前页面外的其他所有 Web 控制台会话？")) return;
+      try {
+        const res = await apiFetch("/api/admin/auth/revoke_sessions", { method: "POST", body: "{}" });
+        toast(`已注销其他 ${res.revoked_count ?? 0} 个会话`);
+        await refreshAll();
+      } catch (err) {
+        toast(`操作失败: ${err.message}`, "err");
+      }
     });
 
     $("refreshNowBtn").addEventListener("click", () => {
@@ -2010,11 +2472,18 @@
     });
 
     $("codesTbody").addEventListener("click", async (e) => {
-      const wgetCode = e.target.dataset.copyWget;
-      const curlCode = e.target.dataset.copyCurl;
-      const psCode = e.target.dataset.copyPs;
-      const renewCode = e.target.dataset.renewCode;
-      const revCode = e.target.dataset.revokeCode;
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      const copyTargetName = btn.dataset.copyTargetName;
+      if (copyTargetName) {
+        copyText(copyTargetName, `目标名称 (${copyTargetName})`);
+        return;
+      }
+      const wgetCode = btn.dataset.copyWget;
+      const curlCode = btn.dataset.copyCurl;
+      const psCode = btn.dataset.copyPs;
+      const renewCode = btn.dataset.renewCode;
+      const revCode = btn.dataset.revokeCode;
       if (wgetCode || curlCode || psCode) {
         const code = wgetCode || curlCode || psCode;
         const item = (state.codesData.codes || []).find((x) => x.code === code);
@@ -2086,6 +2555,11 @@
     $("targetsTbody").addEventListener("click", async (e) => {
       const btn = e.target.closest("button");
       if (!btn) return;
+      const copyTargetName = btn.dataset.copyTargetName;
+      if (copyTargetName) {
+        copyText(copyTargetName, `目标名称 (${copyTargetName})`);
+        return;
+      }
       const opsTarget = btn.dataset.opsTarget;
       const opsMode = btn.dataset.opsMode;
       const viewLogsTarget = btn.dataset.viewLogs;
@@ -2324,7 +2798,19 @@
       }
     });
 
-    $("revealTokenChk").addEventListener("change", renderMcpConfigs);
+    $("revealTokenChk").addEventListener("change", async () => {
+      if ($("revealTokenChk").checked && !state.revealedMcpToken) {
+        renderMcpConfigs();
+        try {
+          const res = await apiFetch("/api/admin/auth/mcp_token");
+          state.revealedMcpToken = res.token || "";
+        } catch (err) {
+          $("revealTokenChk").checked = false;
+          toast(`获取 MCP_HUB_TOKEN 失败: ${err.message}`, "err");
+        }
+      }
+      renderMcpConfigs();
+    });
     $("copyAgyStdioBtn").addEventListener("click", () => copyText($("agyStdioPre").textContent, " Antigravity Stdio 配置"));
     $("copyAgyHttpBtn").addEventListener("click", () => copyText($("agyHttpPre").textContent, " Antigravity HTTP 配置"));
     $("copyWbBtn").addEventListener("click", () => copyText($("wbPre").textContent, " WorkBuddy 配置"));
@@ -2753,12 +3239,14 @@
       if (state.token) {
         try {
           await enterApp();
+          return;
         } catch {
           // handled by apiFetch 401 or show login
           $("appView").classList.add("hidden");
           $("loginView").classList.remove("hidden");
         }
       }
+      await loadPublicAuthStatus(true);
     })();
   </script>
 </body>

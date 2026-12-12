@@ -54,6 +54,14 @@ MAX_PROFILE_DEPTH = 16
 MAX_TARGET_LOGS_PER_HOST = 200
 MAX_TARGET_LOG_HOSTS = 500
 MAX_AUDIT_TEXT_CHARS = 16384
+ADMIN_PASSWORD_MIN_LEN = 6
+ADMIN_PASSWORD_MAX_LEN = 128
+ADMIN_PASSWORD_PBKDF2_ITERS = 200_000
+ADMIN_SESSION_TTL_SECONDS = 7 * 24 * 3600
+ADMIN_SESSION_MAX_COUNT = 64
+ADMIN_SESSION_PREFIX = "adm_"
+LOGIN_MAX_FAILURES = 10
+LOGIN_LOCKOUT_SECONDS = 60
 
 UPDATE_FILES = [
     "hub.py",
@@ -259,6 +267,39 @@ def _truncate_audit_text(text: Any, max_chars: int = MAX_AUDIT_TEXT_CHARS) -> st
         return s
     omitted = len(s) - max_chars
     return f"{s[:max_chars]}\n... (truncated {omitted} chars)"
+
+
+def _hash_admin_password(password: str, iterations: int = ADMIN_PASSWORD_PBKDF2_ITERS) -> dict[str, Any]:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return {
+        "algo": "pbkdf2_sha256",
+        "iterations": int(iterations),
+        "salt": salt.hex(),
+        "hash": dk.hex(),
+        "updated_at": time.time(),
+    }
+
+
+def _verify_admin_password_record(password: str, record: dict[str, Any] | None) -> bool:
+    if not password or not isinstance(record, dict):
+        return False
+    if record.get("algo") != "pbkdf2_sha256":
+        return False
+    try:
+        iterations = int(record.get("iterations") or 0)
+        salt = bytes.fromhex(str(record.get("salt") or ""))
+        expected = bytes.fromhex(str(record.get("hash") or ""))
+    except (TypeError, ValueError):
+        return False
+    if iterations < 10_000 or not salt or not expected:
+        return False
+    actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return hmac.compare_digest(actual, expected)
+
+
+def _hash_session_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
 def validate_command(cmd: str) -> str | None:
@@ -2657,6 +2698,8 @@ class HubState:
         tunnel_manager: CloudflareTunnelManager | None = None,
         codes_file: Path | str | None = None,
         profiles_file: Path | str | None = None,
+        admin_password: str = "",
+        auth_file: Path | str | None = None,
     ) -> None:
         self.token = token
         self.public_url = public_url.rstrip("/")
@@ -2676,6 +2719,12 @@ class HubState:
         self.install_dir = (install_dir or BASE_DIR).resolve()
         self.codes_file: Path | None = Path(codes_file).resolve() if codes_file else None
         self.profiles_file: Path | None = Path(profiles_file).resolve() if profiles_file else None
+        self.auth_file: Path | None = Path(auth_file).resolve() if auth_file else None
+        self._env_admin_password: str = (admin_password or "").strip()
+        self._custom_password_record: dict[str, Any] | None = None
+        self._custom_password_disabled: bool = False
+        self.admin_sessions: dict[str, dict[str, Any]] = {}
+        self._login_failures: dict[str, dict[str, Any]] = {}
         self.started_at = time.time()
         self.join_codes: dict[str, dict[str, Any]] = {}
         self.host_aliases: dict[str, str] = {}
@@ -2690,6 +2739,7 @@ class HubState:
         self.upload_grants: dict[str, dict[str, Any]] = {}
         self._load_persisted_codes()
         self._load_persisted_profiles()
+        self._load_persisted_auth()
 
     def set_tunnel_public_url(self, url: str) -> None:
         with self.lock:
@@ -2942,6 +2992,375 @@ class HubState:
             os.replace(tmp_path, self.profiles_file)
         except OSError as exc:
             sys.stderr.write(f"[{SERVER_NAME}] Warning: failed to persist target profiles to {self.profiles_file}: {exc}\n")
+
+    def _load_persisted_auth(self) -> None:
+        if self.auth_file is None or not self.auth_file.is_file():
+            return
+        try:
+            raw = json.loads(self.auth_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            sys.stderr.write(f"[{SERVER_NAME}] Warning: failed to load persisted auth config from {self.auth_file}: {exc}\n")
+            return
+        if not isinstance(raw, dict):
+            return
+        now = time.time()
+        with self.lock:
+            pw_rec = raw.get("password")
+            if isinstance(pw_rec, dict) and pw_rec.get("algo") == "pbkdf2_sha256" and pw_rec.get("salt") and pw_rec.get("hash"):
+                try:
+                    iters = int(pw_rec.get("iterations") or 0)
+                    bytes.fromhex(str(pw_rec["salt"]))
+                    bytes.fromhex(str(pw_rec["hash"]))
+                    if iters >= 10_000:
+                        self._custom_password_record = {
+                            "algo": "pbkdf2_sha256",
+                            "iterations": iters,
+                            "salt": str(pw_rec["salt"]),
+                            "hash": str(pw_rec["hash"]),
+                            "updated_at": float(pw_rec.get("updated_at") or now),
+                        }
+                except (TypeError, ValueError):
+                    pass
+            self._custom_password_disabled = bool(raw.get("password_disabled", False)) and self._custom_password_record is None
+
+            raw_sessions = raw.get("sessions")
+            if isinstance(raw_sessions, dict):
+                for shash, smeta in raw_sessions.items():
+                    if not isinstance(shash, str) or len(shash) != 64 or not isinstance(smeta, dict):
+                        continue
+                    try:
+                        exp = float(smeta.get("expires_at") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if exp <= now:
+                        continue
+                    am = str(smeta.get("auth_method") or "password").strip().lower()
+                    if am not in ("password", "token"):
+                        am = "password"
+                    self.admin_sessions[shash] = {
+                        "auth_method": am,
+                        "created_at": float(smeta.get("created_at") or now),
+                        "last_used_at": float(smeta.get("last_used_at") or now),
+                        "expires_at": exp,
+                    }
+                    if len(self.admin_sessions) >= ADMIN_SESSION_MAX_COUNT:
+                        break
+
+    def _save_persisted_auth_locked(self) -> None:
+        if self.auth_file is None:
+            return
+        self._cleanup_expired_admin_sessions_locked()
+        payload = json.dumps(
+            {
+                "version": 1,
+                "password": self._custom_password_record,
+                "password_disabled": bool(self._custom_password_disabled),
+                "sessions": self.admin_sessions,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ).encode("utf-8")
+        try:
+            self.auth_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.auth_file.with_name(f".{self.auth_file.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+            tmp_path.write_bytes(payload)
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+            os.replace(tmp_path, self.auth_file)
+        except OSError as exc:
+            sys.stderr.write(f"[{SERVER_NAME}] Warning: failed to persist auth config to {self.auth_file}: {exc}\n")
+
+    def _cleanup_expired_admin_sessions_locked(self, now: float | None = None) -> int:
+        ts = time.time() if now is None else now
+        expired = [k for k, v in self.admin_sessions.items() if float(v.get("expires_at") or 0) <= ts]
+        for k in expired:
+            self.admin_sessions.pop(k, None)
+        return len(expired)
+
+    def _password_source_locked(self) -> str:
+        if self._custom_password_record is not None:
+            return "custom"
+        if not self._custom_password_disabled and bool(self._env_admin_password):
+            return "env"
+        return "none"
+
+    def _verify_admin_password_locked(self, password: str) -> bool:
+        if not password:
+            return False
+        if self._custom_password_record is not None:
+            return _verify_admin_password_record(password, self._custom_password_record)
+        if not self._custom_password_disabled and self._env_admin_password:
+            return hmac.compare_digest(password, self._env_admin_password)
+        return False
+
+    def _issue_admin_session_locked(self, auth_method: str, now: float | None = None) -> tuple[str, str, float]:
+        ts = time.time() if now is None else now
+        self._cleanup_expired_admin_sessions_locked(ts)
+        while len(self.admin_sessions) >= ADMIN_SESSION_MAX_COUNT:
+            oldest_k = min(
+                self.admin_sessions.items(),
+                key=lambda kv: float(kv[1].get("last_used_at") or kv[1].get("created_at") or 0.0),
+            )[0]
+            self.admin_sessions.pop(oldest_k, None)
+        raw_token = f"{ADMIN_SESSION_PREFIX}{secrets.token_urlsafe(32)}"
+        sess_hash = _hash_session_token(raw_token)
+        exp = ts + ADMIN_SESSION_TTL_SECONDS
+        self.admin_sessions[sess_hash] = {
+            "auth_method": "token" if auth_method == "token" else "password",
+            "created_at": ts,
+            "last_used_at": ts,
+            "expires_at": exp,
+        }
+        return raw_token, sess_hash, exp
+
+    def get_public_auth_status(self) -> dict[str, Any]:
+        with self.lock:
+            src = self._password_source_locked()
+            return {
+                "ok": True,
+                "password_enabled": src != "none",
+                "token_enabled": True,
+                "password_source": src,
+            }
+
+    def get_admin_auth_config(self, auth_info: dict[str, Any] | None = None) -> dict[str, Any]:
+        with self.lock:
+            self._cleanup_expired_admin_sessions_locked()
+            src = self._password_source_locked()
+            updated_at = (
+                self._custom_password_record.get("updated_at")
+                if self._custom_password_record is not None
+                else None
+            )
+            res: dict[str, Any] = {
+                "ok": True,
+                "password_enabled": src != "none",
+                "password_source": src,
+                "password_updated_at": updated_at,
+                "active_sessions": len(self.admin_sessions),
+                "persisted": self.auth_file is not None,
+                "min_password_length": ADMIN_PASSWORD_MIN_LEN,
+            }
+            if auth_info:
+                res["auth_method"] = auth_info.get("auth_method", "token")
+                res["via_session"] = bool(auth_info.get("via_session", False))
+            return res
+
+    def authenticate_admin_credential(self, credential: str, allow_session: bool = True) -> dict[str, Any] | None:
+        tok = (credential or "").strip()
+        if not tok:
+            return None
+        if hmac.compare_digest(tok, self.token):
+            return {
+                "ok": True,
+                "auth_method": "token",
+                "via_session": False,
+                "session_hash": "",
+            }
+        if not allow_session or not tok.startswith(ADMIN_SESSION_PREFIX):
+            return None
+        now = time.time()
+        sess_hash = _hash_session_token(tok)
+        with self.lock:
+            self._cleanup_expired_admin_sessions_locked(now)
+            meta = self.admin_sessions.get(sess_hash)
+            if meta is None:
+                return None
+            prev_last = float(meta.get("last_used_at") or 0.0)
+            meta["last_used_at"] = now
+            # Sliding renewal (persist at most once per hour to avoid disk churn)
+            if now - prev_last >= 3600:
+                meta["expires_at"] = now + ADMIN_SESSION_TTL_SECONDS
+                self._save_persisted_auth_locked()
+            return {
+                "ok": True,
+                "auth_method": str(meta.get("auth_method") or "password"),
+                "via_session": True,
+                "session_hash": sess_hash,
+            }
+
+    def login_admin(
+        self,
+        mode: str = "",
+        password: str = "",
+        token: str = "",
+        client_ip: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        norm_mode = (mode or "").strip().lower()
+        if not norm_mode:
+            if token and not password:
+                norm_mode = "token"
+            elif password:
+                norm_mode = "password"
+            else:
+                norm_mode = "password"
+        if norm_mode not in ("password", "token"):
+            return 400, {"ok": False, "error": "mode must be 'password' or 'token'"}
+
+        now = time.time()
+        ip_key = (client_ip or "unknown").strip() or "unknown"
+        with self.lock:
+            fail_entry = self._login_failures.get(ip_key)
+            if fail_entry:
+                lock_until = float(fail_entry.get("locked_until") or 0.0)
+                if lock_until > now:
+                    retry_after = max(1, int(lock_until - now))
+                    return 429, {
+                        "ok": False,
+                        "error": f"too many failed login attempts, retry in {retry_after}s",
+                        "retry_after": retry_after,
+                    }
+                if lock_until and lock_until <= now:
+                    self._login_failures.pop(ip_key, None)
+
+            if norm_mode == "password":
+                if self._password_source_locked() == "none":
+                    return 400, {
+                        "ok": False,
+                        "error": "管理密码尚未配置，请先切换为 MCP_HUB_TOKEN 登录后在「安全设置」中配置管理密码",
+                    }
+                if not password or not self._verify_admin_password_locked(password):
+                    cnt = int((self._login_failures.get(ip_key) or {}).get("count") or 0) + 1
+                    locked_until = now + LOGIN_LOCKOUT_SECONDS if cnt >= LOGIN_MAX_FAILURES else 0.0
+                    self._login_failures[ip_key] = {"count": cnt, "locked_until": locked_until}
+                    return 401, {"ok": False, "error": "管理密码错误"}
+                self._login_failures.pop(ip_key, None)
+                raw_sess, _, exp = self._issue_admin_session_locked("password", now)
+                self._save_persisted_auth_locked()
+                return 200, {
+                    "ok": True,
+                    "auth_method": "password",
+                    "access_token": raw_sess,
+                    "expires_at": exp,
+                    "password_enabled": True,
+                }
+
+            # mode == "token"
+            cand_tok = (token or "").strip()
+            if not cand_tok or not hmac.compare_digest(cand_tok, self.token):
+                cnt = int((self._login_failures.get(ip_key) or {}).get("count") or 0) + 1
+                locked_until = now + LOGIN_LOCKOUT_SECONDS if cnt >= LOGIN_MAX_FAILURES else 0.0
+                self._login_failures[ip_key] = {"count": cnt, "locked_until": locked_until}
+                return 401, {"ok": False, "error": "MCP_HUB_TOKEN 无效"}
+            self._login_failures.pop(ip_key, None)
+            raw_sess, _, exp = self._issue_admin_session_locked("token", now)
+            self._save_persisted_auth_locked()
+            return 200, {
+                "ok": True,
+                "auth_method": "token",
+                "access_token": raw_sess,
+                "expires_at": exp,
+                "password_enabled": self._password_source_locked() != "none",
+            }
+
+    def logout_admin_session(self, session_hash: str) -> dict[str, Any]:
+        if not session_hash:
+            return {"ok": True, "revoked": False}
+        with self.lock:
+            existed = self.admin_sessions.pop(session_hash, None) is not None
+            if existed:
+                self._save_persisted_auth_locked()
+            return {"ok": True, "revoked": existed}
+
+    def revoke_other_admin_sessions(self, keep_session_hash: str = "") -> dict[str, Any]:
+        with self.lock:
+            to_remove = [k for k in self.admin_sessions.keys() if k != keep_session_hash]
+            for k in to_remove:
+                self.admin_sessions.pop(k, None)
+            if to_remove:
+                self._save_persisted_auth_locked()
+            return {
+                "ok": True,
+                "revoked_count": len(to_remove),
+                "active_sessions": len(self.admin_sessions),
+            }
+
+    def set_admin_password(
+        self,
+        new_password: str,
+        current_password: str = "",
+        auth_info: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        pw = str(new_password or "")
+        if not pw or not pw.strip():
+            return 400, {"ok": False, "error": "新管理密码不能为空"}
+        if len(pw) < ADMIN_PASSWORD_MIN_LEN:
+            return 400, {"ok": False, "error": f"新管理密码长度不能少于 {ADMIN_PASSWORD_MIN_LEN} 位"}
+        if len(pw) > ADMIN_PASSWORD_MAX_LEN:
+            return 400, {"ok": False, "error": f"新管理密码长度不能超过 {ADMIN_PASSWORD_MAX_LEN} 位"}
+
+        auth_method = (auth_info or {}).get("auth_method", "token")
+        via_session = bool((auth_info or {}).get("via_session", False))
+        bypass_current = auth_method == "token"
+
+        now = time.time()
+        with self.lock:
+            has_existing = self._password_source_locked() != "none"
+            if has_existing and not bypass_current:
+                if not current_password or not self._verify_admin_password_locked(current_password):
+                    return 400, {"ok": False, "error": "当前管理密码不正确"}
+
+            self._custom_password_record = _hash_admin_password(pw)
+            self._custom_password_disabled = False
+
+            # Rotate all existing sessions; issue a fresh session for current web user so they stay logged in
+            revoked_sessions = len(self.admin_sessions)
+            self.admin_sessions.clear()
+            new_access_token = ""
+            new_expires_at = None
+            new_session_hash = ""
+            if via_session:
+                new_access_token, new_session_hash, new_expires_at = self._issue_admin_session_locked(auth_method, now)
+                revoked_sessions = max(0, revoked_sessions - 1)
+            self._save_persisted_auth_locked()
+
+            updated_auth_info = {
+                "auth_method": auth_method,
+                "via_session": via_session,
+                "session_hash": new_session_hash,
+            }
+            resp = {
+                **self.get_admin_auth_config(updated_auth_info),
+                "revoked_other_sessions": revoked_sessions,
+            }
+            if new_access_token:
+                resp["access_token"] = new_access_token
+                resp["expires_at"] = new_expires_at
+            return 200, resp
+
+    def clear_admin_password(
+        self,
+        current_password: str = "",
+        auth_info: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        auth_method = (auth_info or {}).get("auth_method", "token")
+        via_session = bool((auth_info or {}).get("via_session", False))
+        cur_hash = str((auth_info or {}).get("session_hash") or "")
+        bypass_current = auth_method == "token"
+
+        with self.lock:
+            has_existing = self._password_source_locked() != "none"
+            if has_existing and not bypass_current:
+                if not current_password or not self._verify_admin_password_locked(current_password):
+                    return 400, {"ok": False, "error": "当前管理密码不正确"}
+
+            self._custom_password_record = None
+            self._custom_password_disabled = bool(self._env_admin_password)
+
+            # Revoke all password-based web sessions
+            pw_hashes = [k for k, v in self.admin_sessions.items() if v.get("auth_method") == "password"]
+            for k in pw_hashes:
+                self.admin_sessions.pop(k, None)
+            cleared_current = via_session and (cur_hash in pw_hashes)
+            self._save_persisted_auth_locked()
+            return 200, {
+                **self.get_admin_auth_config(auth_info),
+                "revoked_password_sessions": len(pw_hashes),
+                "cleared_current_session": cleared_current,
+            }
 
     def _resolve_target_any_locked(
         self,
@@ -3945,6 +4364,7 @@ class HubState:
                 "code_counts": code_counts,
                 "mcp_sessions": len(self.mcp_sessions),
                 "sse_sessions": len(self.sse_sessions),
+                "auth": self.get_admin_auth_config(),
             }
 
     def check_update(self, tag: str = "", include_releases: bool = False) -> dict[str, Any]:
@@ -5518,13 +5938,24 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             return auth[7:].strip()
         return ""
 
-    def _is_admin_authorized(self, query_params: dict[str, list[str]] | None = None) -> bool:
+    def _resolve_admin_auth(
+        self,
+        query_params: dict[str, list[str]] | None = None,
+        allow_session: bool = True,
+    ) -> dict[str, Any] | None:
         tok = self._bearer_token()
         if not tok and query_params:
             tok = (query_params.get("token") or [""])[0].strip()
         if not tok:
-            return False
-        return hmac.compare_digest(tok, self.state.token)
+            return None
+        return self.state.authenticate_admin_credential(tok, allow_session=allow_session)
+
+    def _is_admin_authorized(
+        self,
+        query_params: dict[str, list[str]] | None = None,
+        allow_session: bool = True,
+    ) -> bool:
+        return self._resolve_admin_auth(query_params=query_params, allow_session=allow_session) is not None
 
     def _public_hub_url(self) -> str:
         eff_url = self.state.get_effective_public_url()
@@ -5620,11 +6051,34 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, ui_file.read_bytes(), "text/html; charset=utf-8")
             return
 
-        if path == "/api/admin/overview":
-            if not self._is_admin_authorized(qs):
+        if path == "/api/auth/status":
+            self._send_json(200, self.state.get_public_auth_status())
+            return
+
+        if path == "/api/admin/auth/config":
+            auth_info = self._resolve_admin_auth(qs)
+            if auth_info is None:
                 self._send_json(401, {"error": "unauthorized"})
                 return
-            self._send_json(200, self.state.get_overview(self._public_hub_url()))
+            self._send_json(200, self.state.get_admin_auth_config(auth_info))
+            return
+
+        if path == "/api/admin/auth/mcp_token":
+            auth_info = self._resolve_admin_auth(qs)
+            if auth_info is None:
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            self._send_json(200, {"ok": True, "token": self.state.token})
+            return
+
+        if path == "/api/admin/overview":
+            auth_info = self._resolve_admin_auth(qs)
+            if auth_info is None:
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            ov = self.state.get_overview(self._public_hub_url())
+            ov["auth"] = self.state.get_admin_auth_config(auth_info)
+            self._send_json(200, ov)
             return
 
         if path == "/api/admin/codes":
@@ -5777,7 +6231,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/mcp":
-            if not self._is_admin_authorized(qs):
+            if not self._is_admin_authorized(qs, allow_session=False):
                 self._send_json(401, {"error": "unauthorized"})
                 return
             self._send_json(
@@ -5796,7 +6250,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/mcp":
-            if not self._is_admin_authorized():
+            if not self._is_admin_authorized(allow_session=False):
                 self._send_json(401, {"error": "unauthorized"})
                 return
             sid = self.headers.get("Mcp-Session-Id", "").strip()
@@ -5822,6 +6276,22 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
 
         if path == "/api/agent/upload_file":
             self._handle_agent_upload_file(qs)
+            return
+
+        if path == "/api/admin/auth/login":
+            self._handle_admin_login()
+            return
+
+        if path == "/api/admin/auth/logout":
+            self._handle_admin_logout()
+            return
+
+        if path == "/api/admin/auth/password":
+            self._handle_admin_password()
+            return
+
+        if path == "/api/admin/auth/revoke_sessions":
+            self._handle_admin_revoke_sessions()
             return
 
         if path == "/api/admin/code":
@@ -5920,6 +6390,76 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json(400, {"error": f"invalid json: {exc}"})
             return None
+
+    def _handle_admin_login(self) -> None:
+        try:
+            body = self._read_body(max_bytes=64 * 1024)
+            data = json.loads(body.decode("utf-8")) if body else {}
+            if not isinstance(data, dict):
+                self._send_json(400, {"ok": False, "error": "json body must be an object"})
+                return
+        except Exception as exc:
+            self._send_json(400, {"ok": False, "error": f"invalid json: {exc}"})
+            return
+
+        status, res = self.state.login_admin(
+            mode=str(data.get("mode") or ""),
+            password=str(data.get("password") or ""),
+            token=str(data.get("token") or ""),
+            client_ip=self._client_ip(),
+        )
+        self._send_json(status, res)
+
+    def _handle_admin_logout(self) -> None:
+        auth_info = self._resolve_admin_auth()
+        if auth_info is None:
+            self._send_json(401, {"ok": False, "error": "unauthorized"})
+            return
+        res = self.state.logout_admin_session(str(auth_info.get("session_hash") or ""))
+        self._send_json(200, res)
+
+    def _handle_admin_revoke_sessions(self) -> None:
+        auth_info = self._resolve_admin_auth()
+        if auth_info is None:
+            self._send_json(401, {"ok": False, "error": "unauthorized"})
+            return
+        res = self.state.revoke_other_admin_sessions(str(auth_info.get("session_hash") or ""))
+        self._send_json(200, res)
+
+    def _handle_admin_password(self) -> None:
+        auth_info = self._resolve_admin_auth()
+        if auth_info is None:
+            self._send_json(401, {"ok": False, "error": "unauthorized"})
+            return
+        try:
+            body = self._read_body(max_bytes=64 * 1024)
+            data = json.loads(body.decode("utf-8")) if body else {}
+            if not isinstance(data, dict):
+                self._send_json(400, {"ok": False, "error": "json body must be an object"})
+                return
+        except Exception as exc:
+            self._send_json(400, {"ok": False, "error": f"invalid json: {exc}"})
+            return
+
+        action = str(data.get("action") or "set").strip().lower()
+        current_password = str(data.get("current_password") or "")
+        if action in ("clear", "disable", "remove"):
+            status, res = self.state.clear_admin_password(
+                current_password=current_password,
+                auth_info=auth_info,
+            )
+            self._send_json(status, res)
+            return
+        if action not in ("set", "update", "change"):
+            self._send_json(400, {"ok": False, "error": "action must be 'set' or 'clear'"})
+            return
+        new_password = str(data.get("new_password") or "")
+        status, res = self.state.set_admin_password(
+            new_password=new_password,
+            current_password=current_password,
+            auth_info=auth_info,
+        )
+        self._send_json(status, res)
 
     def _handle_admin_create_code(self) -> None:
         data = self._read_admin_json()
@@ -6650,7 +7190,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"ok": True})
 
     def _handle_mcp_post(self) -> None:
-        if not self._is_admin_authorized():
+        if not self._is_admin_authorized(allow_session=False):
             self._send_json(401, {"error": "unauthorized"})
             return
         try:
@@ -6704,7 +7244,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         self._send_json(200, resp, extra_headers)
 
     def _handle_sse_connect(self, qs: dict[str, list[str]]) -> None:
-        if not self._is_admin_authorized(qs):
+        if not self._is_admin_authorized(qs, allow_session=False):
             self._send_json(401, {"error": "unauthorized"})
             return
 
@@ -6746,7 +7286,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
                 self.state.sse_sessions.pop(session_id, None)
 
     def _handle_sse_message(self, qs: dict[str, list[str]]) -> None:
-        if not self._is_admin_authorized(qs):
+        if not self._is_admin_authorized(qs, allow_session=False):
             self._send_json(401, {"error": "unauthorized"})
             return
         session_id = (qs.get("session_id") or [""])[0].strip()
@@ -6854,6 +7394,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", default=os.environ.get("MCP_HUB_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("MCP_HUB_PORT", "8787")))
     parser.add_argument("--token", default=os.environ.get("MCP_HUB_TOKEN", ""))
+    parser.add_argument(
+        "--admin-password",
+        default=os.environ.get("MCP_HUB_ADMIN_PASSWORD", ""),
+        help="Optional initial Web Console admin password (can also be configured/changed in Web Console).",
+    )
+    parser.add_argument(
+        "--auth-file",
+        default=os.environ.get("MCP_HUB_AUTH_FILE", ""),
+        help="Path to JSON file for persisting Web Console admin password and sessions (default: <hub_dir>/.admin_auth.json; set 'off' to disable).",
+    )
     parser.add_argument("--public-url", default=os.environ.get("MCP_HUB_PUBLIC_URL", ""))
     parser.add_argument(
         "--tls-cert",
@@ -7109,6 +7659,14 @@ def main(argv: list[str] | None = None) -> int:
     else:
         profiles_file_path = BASE_DIR / ".target_profiles.json"
 
+    auth_file_arg = args.auth_file.strip()
+    if auth_file_arg.lower() in ("off", "none", "disabled", "0", "false"):
+        auth_file_path: Path | None = None
+    elif auth_file_arg:
+        auth_file_path = Path(auth_file_arg)
+    else:
+        auth_file_path = BASE_DIR / ".admin_auth.json"
+
     state = HubState(
         token=token,
         public_url=args.public_url,
@@ -7120,6 +7678,8 @@ def main(argv: list[str] | None = None) -> int:
         tls_enabled=ssl_ctx is not None,
         codes_file=codes_file_path,
         profiles_file=profiles_file_path,
+        admin_password=args.admin_password,
+        auth_file=auth_file_path,
     )
     server = OpsHubServer((args.host, args.port), state, ssl_context=ssl_ctx)
     actual_port = server.server_address[1]
@@ -7182,6 +7742,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"[{SERVER_NAME}] Cloudflare Tunnel:   OFF")
     print(f"[{SERVER_NAME}] Readonly mode:       {'ON' if state.readonly else 'OFF'}")
+    auth_pub = state.get_public_auth_status()
+    if auth_pub["password_enabled"]:
+        print(f"[{SERVER_NAME}] Admin Password:      ON (source={auth_pub['password_source']})")
+    else:
+        print(f"[{SERVER_NAME}] Admin Password:      OFF (login with MCP_HUB_TOKEN to configure in Web Console)")
     if generated:
         print(f"[{SERVER_NAME}] Generated Bearer Token (set MCP_HUB_TOKEN to persist): {token}")
     else:

@@ -4803,6 +4803,215 @@ sys.exit(0)
         self.assertIn("/api/admin/targets/logs", ui_html)
         self.assertIn("/api/admin/targets/profile", ui_html)
 
+    def test_admin_password_dual_login_persistence_and_ui(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ops-hub-auth-test-"))
+        self.temp_dirs.append(tmp_dir)
+        auth_file = tmp_dir / ".admin_auth.json"
+
+        state = hub.HubState(
+            token=self.admin_token,
+            readonly=True,
+            auth_file=auth_file,
+        )
+        srv = hub.OpsHubServer(("127.0.0.1", 0), state)
+        port = srv.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+
+        def _req(path: str, method: str = "GET", payload: dict | None = None, bearer: str = "") -> tuple[int, dict]:
+            hdrs: dict[str, str] = {}
+            data = None
+            if bearer:
+                hdrs["Authorization"] = f"Bearer {bearer}"
+            if payload is not None:
+                data = json.dumps(payload).encode("utf-8")
+                hdrs["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"{base}{path}", data=data, headers=hdrs, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return resp.status, json.loads(raw) if raw else {}
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8")
+                return exc.code, json.loads(raw) if raw else {}
+
+        try:
+            # 1) Initial public status: no password configured yet
+            st, pub = _req("/api/auth/status")
+            self.assertEqual(st, 200)
+            self.assertFalse(pub["password_enabled"])
+            self.assertTrue(pub["token_enabled"])
+            self.assertEqual(pub["password_source"], "none")
+
+            # Password login before configuration fails cleanly with 400
+            st, res = _req("/api/admin/auth/login", "POST", {"mode": "password", "password": "MyPassword123"})
+            self.assertEqual(st, 400)
+            self.assertFalse(res["ok"])
+
+            # 2) Login via MCP_HUB_TOKEN issues an adm_ session token
+            st, tok_login = _req("/api/admin/auth/login", "POST", {"mode": "token", "token": self.admin_token})
+            self.assertEqual(st, 200, tok_login)
+            self.assertTrue(tok_login["ok"])
+            self.assertEqual(tok_login["auth_method"], "token")
+            tok_sess = tok_login["access_token"]
+            self.assertTrue(tok_sess.startswith("adm_"))
+
+            # Web session works for admin APIs, but is rejected on /mcp (MCP strictly requires MCP_HUB_TOKEN)
+            st, ov = _req("/api/admin/overview", bearer=tok_sess)
+            self.assertEqual(st, 200)
+            self.assertEqual(ov["auth"]["auth_method"], "token")
+            self.assertTrue(ov["auth"]["via_session"])
+
+            st, _ = _req(
+                "/mcp",
+                "POST",
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                bearer=tok_sess,
+            )
+            self.assertEqual(st, 401)
+
+            # 3) Configure custom admin password from panel (short password rejected)
+            st, short_res = _req(
+                "/api/admin/auth/password",
+                "POST",
+                {"action": "set", "new_password": "12345"},
+                bearer=tok_sess,
+            )
+            self.assertEqual(st, 400, short_res)
+
+            st, set_res = _req(
+                "/api/admin/auth/password",
+                "POST",
+                {"action": "set", "new_password": "OpsPass#2026"},
+                bearer=tok_sess,
+            )
+            self.assertEqual(st, 200, set_res)
+            self.assertTrue(set_res["password_enabled"])
+            self.assertEqual(set_res["password_source"], "custom")
+            self.assertTrue(set_res.get("access_token", "").startswith("adm_"))
+            # Verify plaintext password is NOT stored on disk
+            raw_disk = auth_file.read_text(encoding="utf-8")
+            self.assertNotIn("OpsPass#2026", raw_disk)
+            self.assertIn("pbkdf2_sha256", raw_disk)
+
+            # Public status now reports password_enabled=True
+            st, pub2 = _req("/api/auth/status")
+            self.assertEqual(st, 200)
+            self.assertTrue(pub2["password_enabled"])
+            self.assertEqual(pub2["password_source"], "custom")
+
+            # 4) Wrong password fails (401); correct password succeeds (200)
+            st, bad_pw = _req("/api/admin/auth/login", "POST", {"mode": "password", "password": "wrong-password"})
+            self.assertEqual(st, 401, bad_pw)
+
+            st, pw_login = _req("/api/admin/auth/login", "POST", {"mode": "password", "password": "OpsPass#2026"})
+            self.assertEqual(st, 200, pw_login)
+            self.assertEqual(pw_login["auth_method"], "password")
+            pw_sess_1 = pw_login["access_token"]
+            self.assertTrue(pw_sess_1.startswith("adm_"))
+
+            # Second device session
+            st, pw_login2 = _req("/api/admin/auth/login", "POST", {"mode": "password", "password": "OpsPass#2026"})
+            self.assertEqual(st, 200)
+            pw_sess_2 = pw_login2["access_token"]
+
+            # Password-authenticated admin can fetch MCP_HUB_TOKEN on demand for MCP config tab
+            st, mcp_tok_res = _req("/api/admin/auth/mcp_token", bearer=pw_sess_1)
+            self.assertEqual(st, 200, mcp_tok_res)
+            self.assertEqual(mcp_tok_res["token"], self.admin_token)
+
+            # 5) Changing password while logged in via password requires correct current_password
+            st, wrong_cur = _req(
+                "/api/admin/auth/password",
+                "POST",
+                {"action": "set", "current_password": "wrong", "new_password": "NewOpsPass#2026"},
+                bearer=pw_sess_1,
+            )
+            self.assertEqual(st, 400, wrong_cur)
+
+            st, chg_res = _req(
+                "/api/admin/auth/password",
+                "POST",
+                {"action": "set", "current_password": "OpsPass#2026", "new_password": "NewOpsPass#2026"},
+                bearer=pw_sess_1,
+            )
+            self.assertEqual(st, 200, chg_res)
+            pw_sess_rotated = chg_res["access_token"]
+            self.assertNotEqual(pw_sess_rotated, pw_sess_1)
+            # Other device session is revoked; rotated current session stays valid
+            st, _ = _req("/api/admin/overview", bearer=pw_sess_2)
+            self.assertEqual(st, 401)
+            st, ov_rot = _req("/api/admin/overview", bearer=pw_sess_rotated)
+            self.assertEqual(st, 200)
+            self.assertEqual(ov_rot["auth"]["auth_method"], "password")
+
+            # Logout invalidates session
+            st, out_res = _req("/api/admin/auth/logout", "POST", {}, bearer=pw_sess_rotated)
+            self.assertEqual(st, 200, out_res)
+            self.assertTrue(out_res["revoked"])
+            st, _ = _req("/api/admin/overview", bearer=pw_sess_rotated)
+            self.assertEqual(st, 401)
+
+            # Create a fresh password session before restart to verify persistence across restarts
+            st, pre_restart_login = _req(
+                "/api/admin/auth/login",
+                "POST",
+                {"mode": "password", "password": "NewOpsPass#2026"},
+            )
+            self.assertEqual(st, 200)
+            persisted_sess = pre_restart_login["access_token"]
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=3)
+
+        # 6) Reload HubState from same auth_file (even with a different env admin_password -> custom wins)
+        state2 = hub.HubState(
+            token=self.admin_token,
+            readonly=True,
+            admin_password="EnvPassword999",
+            auth_file=auth_file,
+        )
+        self.assertEqual(state2.get_public_auth_status()["password_source"], "custom")
+        # Persisted session survives restart
+        auth_ok = state2.authenticate_admin_credential(persisted_sess, allow_session=True)
+        self.assertIsNotNone(auth_ok)
+        self.assertEqual(auth_ok["auth_method"], "password")
+        # Custom password works, env password does not override custom
+        st_ok, _ = state2.login_admin(mode="password", password="NewOpsPass#2026", client_ip="127.0.0.1")
+        self.assertEqual(st_ok, 200)
+        st_env, _ = state2.login_admin(mode="password", password="EnvPassword999", client_ip="127.0.0.2")
+        self.assertEqual(st_env, 401)
+
+        # Clearing password via direct MCP_HUB_TOKEN bypasses current_password and disables env fallback
+        tok_auth = state2.authenticate_admin_credential(self.admin_token)
+        clr_st, clr_res = state2.clear_admin_password(auth_info=tok_auth)
+        self.assertEqual(clr_st, 200, clr_res)
+        self.assertFalse(clr_res["password_enabled"])
+        self.assertIsNone(state2.authenticate_admin_credential(persisted_sess, allow_session=True))
+
+        # After restart, cleared password stays disabled even if env password is still set
+        state3 = hub.HubState(
+            token=self.admin_token,
+            readonly=True,
+            admin_password="EnvPassword999",
+            auth_file=auth_file,
+        )
+        self.assertFalse(state3.get_public_auth_status()["password_enabled"])
+
+        # 7) Verify Web Console HTML contains dual login, security panel, and quick copy target buttons
+        ui_st, _, ui_body = self._http("/")
+        self.assertEqual(ui_st, 200)
+        ui_html = ui_body.decode("utf-8")
+        self.assertIn("loginModePasswordBtn", ui_html)
+        self.assertIn("loginModeTokenBtn", ui_html)
+        self.assertIn("tab-security", ui_html)
+        self.assertIn("adminPasswordForm", ui_html)
+        self.assertIn("data-copy-target-name", ui_html)
+        self.assertIn("/api/admin/auth/login", ui_html)
+        self.assertIn("/api/admin/auth/password", ui_html)
+
 
 if __name__ == "__main__":
     unittest.main()
