@@ -65,6 +65,10 @@ ADMIN_SESSION_MAX_COUNT = 64
 ADMIN_SESSION_PREFIX = "adm_"
 LOGIN_MAX_FAILURES = 10
 LOGIN_LOCKOUT_SECONDS = 60
+PERSISTED_AGENT_MAX_OFFLINE_SECONDS = 30 * 24 * 3600
+PERSISTED_AGENT_SEEN_SAVE_INTERVAL = 3600
+MAX_PERSISTED_AGENTS = 500
+STATIC_JOIN_KEY_MARKER = "__static_join_key__"
 
 UPDATE_FILES = [
     "hub.py",
@@ -2628,10 +2632,21 @@ class AgentRecord:
         user: str,
         remote_ip: str,
         idle_minutes: int,
+        agent_token_hash: str = "",
+        join_code: str = "",
+        join_key_hash: str = "",
+        persistent: bool = False,
+        registered_at: float | None = None,
+        last_poll_at: float | None = None,
+        last_seen_at: float | None = None,
+        last_task_at: float | None = None,
     ) -> None:
         self.agent_id = agent_id
         self.name = name
         self.agent_token = agent_token
+        self.agent_token_hash = (agent_token_hash or "").strip() or (
+            _hash_session_token(agent_token) if agent_token else ""
+        )
         self.hostname = hostname
         self.os_info = os_info
         self.arch = arch
@@ -2640,16 +2655,26 @@ class AgentRecord:
         self.user = user
         self.remote_ip = remote_ip
         self.idle_minutes = idle_minutes
+        self.join_code = (join_code or "").strip()
+        self.join_key_hash = (join_key_hash or "").strip()
+        self.persistent = bool(persistent)
         now = time.time()
-        self.registered_at = now
-        self.last_poll_at = now
-        self.last_task_at = now
+        self.registered_at = now if registered_at is None else float(registered_at)
+        self.last_poll_at = now if last_poll_at is None else float(last_poll_at)
+        if last_seen_at is not None:
+            self.last_seen_at = float(last_seen_at)
+        elif self.last_poll_at > 0:
+            self.last_seen_at = self.last_poll_at
+        else:
+            self.last_seen_at = self.registered_at
+        self.last_persisted_seen_at = self.last_seen_at
+        self.last_task_at = now if last_task_at is None else float(last_task_at)
         self.disconnected = False
         self.task_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self.pending_tasks: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
 
     def is_online(self, offline_after: int) -> bool:
-        if self.disconnected:
+        if self.disconnected or self.last_poll_at <= 0:
             return False
         return (time.time() - self.last_poll_at) <= offline_after
 
@@ -2663,10 +2688,12 @@ class AgentRecord:
             idle_total_sec = max(60, int(self.idle_minutes) * 60)
             idle_remaining = int(max(0, idle_total_sec - max(0.0, now - self.last_task_at))) if online else 0
             idle_expires_at = (self.last_task_at + idle_total_sec) if online else None
+        seen_ref = self.last_poll_at if self.last_poll_at > 0 else self.last_seen_at
         return {
             "name": self.name,
             "agent_id": self.agent_id,
             "status": "online" if online else "offline",
+            "persistent": self.persistent,
             "hostname": self.hostname,
             "os": self.os_info,
             "arch": self.arch,
@@ -2679,7 +2706,7 @@ class AgentRecord:
             "idle_expires_at": idle_expires_at,
             "last_task_seconds_ago": int(max(0, now - self.last_task_at)),
             "registered_seconds_ago": int(max(0, now - self.registered_at)),
-            "last_seen_seconds_ago": int(max(0, now - self.last_poll_at)),
+            "last_seen_seconds_ago": int(max(0, now - seen_ref)),
         }
 
 
@@ -2700,6 +2727,7 @@ class HubState:
         tls_enabled: bool = False,
         tunnel_manager: CloudflareTunnelManager | None = None,
         codes_file: Path | str | None = None,
+        agents_file: Path | str | None = None,
         profiles_file: Path | str | None = None,
         admin_password: str = "",
         auth_file: Path | str | None = None,
@@ -2721,6 +2749,7 @@ class HubState:
         self.github_api_base = (github_api_base or "").strip()
         self.install_dir = (install_dir or BASE_DIR).resolve()
         self.codes_file: Path | None = Path(codes_file).resolve() if codes_file else None
+        self.agents_file: Path | None = Path(agents_file).resolve() if agents_file else None
         self.profiles_file: Path | None = Path(profiles_file).resolve() if profiles_file else None
         self.auth_file: Path | None = Path(auth_file).resolve() if auth_file else None
         self._env_admin_password: str = (admin_password or "").strip()
@@ -2742,6 +2771,7 @@ class HubState:
         self.staged_files: dict[str, dict[str, Any]] = {}
         self.upload_grants: dict[str, dict[str, Any]] = {}
         self._load_persisted_codes()
+        self._load_persisted_agents()
         self._load_persisted_profiles()
         self._load_persisted_auth()
 
@@ -2938,6 +2968,168 @@ class HubState:
             os.replace(tmp_path, self.codes_file)
         except OSError as exc:
             sys.stderr.write(f"[{SERVER_NAME}] Warning: failed to persist join codes to {self.codes_file}: {exc}\n")
+
+    def _is_persisted_agent_allowed_locked(
+        self,
+        join_code: str,
+        join_key_hash: str,
+    ) -> bool:
+        if join_code == STATIC_JOIN_KEY_MARKER:
+            if not self.static_join_key or not join_key_hash:
+                return False
+            expected_hash = _hash_session_token(self.static_join_key)
+            return hmac.compare_digest(expected_hash, join_key_hash)
+        if not join_code:
+            return False
+        meta = self.join_codes.get(join_code)
+        if meta is not None:
+            if bool(meta.get("revoked", False)):
+                return False
+            return self._is_persisted_code(meta)
+        return True
+
+    def _load_persisted_agents(self) -> None:
+        if self.agents_file is None or not self.agents_file.is_file():
+            return
+        try:
+            raw = json.loads(self.agents_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            sys.stderr.write(f"[{SERVER_NAME}] Warning: failed to load persisted agents from {self.agents_file}: {exc}\n")
+            return
+        items = raw.get("agents") if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            return
+        now = time.time()
+        pruned = False
+        loaded: list[AgentRecord] = []
+        seen_ids: set[str] = set()
+        with self.lock:
+            for item in items:
+                if not isinstance(item, dict):
+                    pruned = True
+                    continue
+                agent_id = str(item.get("agent_id") or "").strip()
+                token_hash = str(item.get("agent_token_hash") or "").strip().lower()
+                if not agent_id or agent_id in seen_ids or len(token_hash) != 64:
+                    pruned = True
+                    continue
+                try:
+                    bytes.fromhex(token_hash)
+                except ValueError:
+                    pruned = True
+                    continue
+                try:
+                    idle_val = int(item.get("idle_minutes", 0))
+                except (TypeError, ValueError):
+                    idle_val = -1
+                if idle_val != 0:
+                    pruned = True
+                    continue
+                join_code = str(item.get("join_code") or "").strip()
+                join_key_hash = str(item.get("join_key_hash") or "").strip().lower()
+                if not self._is_persisted_agent_allowed_locked(join_code, join_key_hash):
+                    pruned = True
+                    continue
+                try:
+                    reg_at = float(item.get("registered_at") or now)
+                    seen_at = float(item.get("last_seen_at") or reg_at)
+                    task_at = float(item.get("last_task_at") or seen_at)
+                except (TypeError, ValueError):
+                    pruned = True
+                    continue
+                if (now - seen_at) > PERSISTED_AGENT_MAX_OFFLINE_SECONDS:
+                    pruned = True
+                    continue
+                name = str(item.get("name") or "").strip() or normalize_target_name(str(item.get("hostname") or ""), "")
+                rec = AgentRecord(
+                    agent_id=agent_id,
+                    name=name,
+                    agent_token="",
+                    agent_token_hash=token_hash,
+                    hostname=str(item.get("hostname") or "unknown"),
+                    os_info=str(item.get("os") or "unknown"),
+                    arch=str(item.get("arch") or "unknown"),
+                    runtime=str(item.get("runtime") or "unknown"),
+                    cwd=str(item.get("cwd") or "/"),
+                    user=str(item.get("user") or "unknown"),
+                    remote_ip=str(item.get("remote_ip") or ""),
+                    idle_minutes=0,
+                    join_code=join_code,
+                    join_key_hash=join_key_hash,
+                    persistent=True,
+                    registered_at=reg_at,
+                    last_poll_at=0.0,
+                    last_seen_at=seen_at,
+                    last_task_at=task_at,
+                )
+                seen_ids.add(agent_id)
+                loaded.append(rec)
+
+            if len(loaded) > MAX_PERSISTED_AGENTS:
+                loaded.sort(key=lambda a: a.last_seen_at, reverse=True)
+                loaded = loaded[:MAX_PERSISTED_AGENTS]
+                pruned = True
+
+            for rec in loaded:
+                self.agents[rec.agent_id] = rec
+
+            if pruned:
+                self._save_persisted_agents_locked()
+
+    def _save_persisted_agents_locked(self) -> None:
+        if self.agents_file is None:
+            return
+        now = time.time()
+        persisted_records = [
+            ag
+            for ag in self.agents.values()
+            if ag.persistent
+            and not ag.disconnected
+            and bool(ag.agent_token_hash)
+            and int(ag.idle_minutes) == 0
+            and (now - ag.last_seen_at) <= PERSISTED_AGENT_MAX_OFFLINE_SECONDS
+        ]
+        if len(persisted_records) > MAX_PERSISTED_AGENTS:
+            persisted_records.sort(key=lambda a: a.last_seen_at, reverse=True)
+            persisted_records = persisted_records[:MAX_PERSISTED_AGENTS]
+        serialized = [
+            {
+                "agent_id": ag.agent_id,
+                "name": ag.name,
+                "agent_token_hash": ag.agent_token_hash,
+                "hostname": ag.hostname,
+                "os": ag.os_info,
+                "arch": ag.arch,
+                "runtime": ag.runtime,
+                "cwd": ag.cwd,
+                "user": ag.user,
+                "remote_ip": ag.remote_ip,
+                "idle_minutes": ag.idle_minutes,
+                "join_code": ag.join_code,
+                "join_key_hash": ag.join_key_hash,
+                "registered_at": ag.registered_at,
+                "last_seen_at": ag.last_seen_at,
+                "last_task_at": ag.last_task_at,
+            }
+            for ag in persisted_records
+        ]
+        payload = json.dumps(
+            {"version": 1, "agents": serialized},
+            ensure_ascii=False,
+            indent=2,
+        ).encode("utf-8")
+        try:
+            self.agents_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.agents_file.with_name(f".{self.agents_file.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+            tmp_path.write_bytes(payload)
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+            os.replace(tmp_path, self.agents_file)
+        except OSError as exc:
+            sys.stderr.write(f"[{SERVER_NAME}] Warning: failed to persist agents to {self.agents_file}: {exc}\n")
 
     def _load_persisted_profiles(self) -> None:
         if self.profiles_file is None or not self.profiles_file.is_file():
@@ -3892,6 +4084,9 @@ class HubState:
             self.cleanup_expired_codes()
             now = time.time()
             code_meta = self.join_codes.get(code)
+            join_code_ref = ""
+            join_key_hash = ""
+            can_persist_code = False
             if code_meta is not None:
                 status = self._join_code_status(code_meta, now)
                 if status == "revoked":
@@ -3904,9 +4099,14 @@ class HubState:
                 code_name_override = code_meta.get("name_override", "")
                 code_idle = int(code_meta.get("idle_minutes", 30))
                 effective_idle = int(idle_minutes) if idle_minutes is not None else code_idle
+                join_code_ref = code
+                can_persist_code = self._is_persisted_code(code_meta)
             elif self.static_join_key and hmac.compare_digest(code, self.static_join_key):
                 code_name_override = ""
                 effective_idle = int(idle_minutes) if idle_minutes is not None else 30
+                join_code_ref = STATIC_JOIN_KEY_MARKER
+                join_key_hash = _hash_session_token(self.static_join_key)
+                can_persist_code = True
             else:
                 return None, "invalid or expired join code"
 
@@ -3916,6 +4116,8 @@ class HubState:
             assigned_name = self._assign_target_name_locked(base_name)
             agent_id = f"agt_{secrets.token_hex(6)}"
             agent_token = secrets.token_hex(24)
+            clamped_idle = max(0, min(1440, int(effective_idle)))
+            is_persistent = bool(can_persist_code and clamped_idle == 0)
             rec = AgentRecord(
                 agent_id=agent_id,
                 name=assigned_name,
@@ -3927,9 +4129,14 @@ class HubState:
                 cwd=cwd or "/",
                 user=user or "unknown",
                 remote_ip=remote_ip,
-                idle_minutes=max(0, min(1440, int(effective_idle))),
+                idle_minutes=clamped_idle,
+                join_code=join_code_ref,
+                join_key_hash=join_key_hash,
+                persistent=is_persistent,
             )
             self.agents[agent_id] = rec
+            if rec.persistent:
+                self._save_persisted_agents_locked()
             if code_meta is not None:
                 code_meta["registered_targets"].append({
                     "agent_id": rec.agent_id,
@@ -3951,8 +4158,13 @@ class HubState:
             for aid, ag in self.agents.items()
             if ag.name == base_name and not ag.is_online(self.offline_after)
         ]
+        removed_persistent = False
         for aid in offline_same:
+            if self.agents[aid].persistent:
+                removed_persistent = True
             del self.agents[aid]
+        if removed_persistent:
+            self._save_persisted_agents_locked()
 
         live_names = {
             ag.name for ag in self.agents.values() if ag.is_online(self.offline_after)
@@ -3968,13 +4180,29 @@ class HubState:
     def authenticate_agent(self, agent_id: str, bearer_token: str) -> AgentRecord | None:
         if not agent_id or not bearer_token:
             return None
+        provided_hash = _hash_session_token(bearer_token)
         with self.lock:
             ag = self.agents.get(agent_id)
-            if ag is None or ag.disconnected:
+            if ag is None or ag.disconnected or not ag.agent_token_hash:
                 return None
-            if not hmac.compare_digest(ag.agent_token, bearer_token):
+            if not hmac.compare_digest(ag.agent_token_hash, provided_hash):
                 return None
             return ag
+
+    def touch_agent_poll(self, ag: AgentRecord, remote_ip: str = "") -> None:
+        now = time.time()
+        with self.lock:
+            was_reconnecting = ag.last_poll_at <= 0.0
+            ag.last_poll_at = now
+            ag.last_seen_at = now
+            if remote_ip:
+                ag.remote_ip = remote_ip
+            if ag.persistent and (
+                was_reconnecting
+                or (now - ag.last_persisted_seen_at) >= PERSISTED_AGENT_SEEN_SAVE_INTERVAL
+            ):
+                ag.last_persisted_seen_at = now
+                self._save_persisted_agents_locked()
 
     @staticmethod
     def _normalize_ip_key(ip: str) -> str:
@@ -4075,11 +4303,16 @@ class HubState:
                 and other.name == cleaned
                 and not other.is_online(self.offline_after)
             ]
+            removed_persistent = False
             for aid in offline_conflicts:
+                if self.agents[aid].persistent:
+                    removed_persistent = True
                 del self.agents[aid]
 
             old_name = ag.name
             ag.name = cleaned
+            if ag.persistent or removed_persistent:
+                self._save_persisted_agents_locked()
 
             alias_remembered = False
             raw_host = (ag.hostname or "").strip()
@@ -4172,10 +4405,14 @@ class HubState:
         res = self.dispatch_task(ag, "shutdown", {}, wait_timeout=8.0)
         with self.lock:
             ag.disconnected = True
+            was_persistent = ag.persistent
+            ag.persistent = False
             for tid, (ev, holder) in list(ag.pending_tasks.items()):
                 holder.update({"ok": False, "error": "target disconnected"})
                 ev.set()
             ag.pending_tasks.clear()
+            if was_persistent:
+                self._save_persisted_agents_locked()
         return {
             "ok": True,
             "target": ag.name,
@@ -4306,8 +4543,20 @@ class HubState:
             meta["revoked_at"] = now
             if self._is_persisted_code(meta):
                 self._save_persisted_codes_locked()
+            seen_ids: set[str] = set()
+            persisted_agents_changed = False
+            for ag in self.agents.values():
+                if ag.join_code == code:
+                    if ag.persistent:
+                        ag.persistent = False
+                        persisted_agents_changed = True
+                    if disconnect_targets:
+                        if ag.is_online(self.offline_after):
+                            seen_ids.add(ag.agent_id)
+                            targets_to_disconnect.append(ag.agent_id)
+                        else:
+                            ag.disconnected = True
             if disconnect_targets:
-                seen_ids: set[str] = set()
                 for entry in meta.get("registered_targets", []):
                     aid = str(entry.get("agent_id") or "")
                     if not aid or aid in seen_ids:
@@ -4316,6 +4565,8 @@ class HubState:
                     if ag is not None and ag.is_online(self.offline_after):
                         seen_ids.add(aid)
                         targets_to_disconnect.append(aid)
+            if persisted_agents_changed:
+                self._save_persisted_agents_locked()
 
         disconnected: list[dict[str, Any]] = []
         for aid in targets_to_disconnect:
@@ -4356,8 +4607,13 @@ class HubState:
                 for aid, ag in self.agents.items()
                 if not ag.is_online(self.offline_after)
             ]
+            removed_persistent = False
             for aid in to_delete:
+                if self.agents[aid].persistent:
+                    removed_persistent = True
                 del self.agents[aid]
+            if removed_persistent:
+                self._save_persisted_agents_locked()
             return len(to_delete)
 
     def get_overview(self, hub_url: str) -> dict[str, Any]:
@@ -7784,14 +8040,22 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(401, {"ok": False, "error": "unauthorized"})
             return
 
-        ag.last_poll_at = time.time()
+        self.state.touch_agent_poll(ag, self._client_ip())
+        if getattr(self.server, "_stop_sse", False):
+            if proto == "line":
+                self._send_text(503, "STATUS=SHUTTING_DOWN\n")
+            else:
+                self._send_json(503, {"ok": False, "error": "hub shutting down"})
+            return
         task: dict[str, Any] | None = None
         try:
             task = ag.task_queue.get(timeout=wait_sec)
         except queue.Empty:
             task = None
 
-        ag.last_poll_at = time.time()
+        now = time.time()
+        ag.last_poll_at = now
+        ag.last_seen_at = now
         if ag.disconnected:
             if proto == "line":
                 self._send_text(410, "STATUS=DISCONNECTED\n")
@@ -7800,6 +8064,12 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if task is None:
+            if getattr(self.server, "_stop_sse", False):
+                if proto == "line":
+                    self._send_text(503, "STATUS=SHUTTING_DOWN\n")
+                else:
+                    self._send_json(503, {"ok": False, "error": "hub shutting down"})
+                return
             if proto == "line":
                 self._send_text(204, "")
             else:
@@ -7826,7 +8096,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             if ag is None:
                 self._send_text(401, "STATUS=UNAUTHORIZED\n")
                 return
-            ag.last_poll_at = time.time()
+            self.state.touch_agent_poll(ag, self._client_ip())
             kv = _parse_line_kv(body)
             exit_code_raw = kv.get("EXIT_CODE", "0")
             try:
@@ -7864,7 +8134,7 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         if ag is None:
             self._send_json(401, {"ok": False, "error": "unauthorized"})
             return
-        ag.last_poll_at = time.time()
+        self.state.touch_agent_poll(ag, self._client_ip())
         result = data.get("result")
         if not isinstance(result, dict):
             result = {"ok": False, "error": "missing result payload"}
@@ -8069,6 +8339,17 @@ class OpsHubServer(ThreadingHTTPServer):
             except Exception:
                 pass
         super().shutdown()
+        with self.hub_state.lock:
+            has_persistent = False
+            for ag in self.hub_state.agents.values():
+                if ag.persistent and not ag.disconnected:
+                    has_persistent = True
+                try:
+                    ag.task_queue.put_nowait(None)  # type: ignore[arg-type]
+                except Exception:
+                    pass
+            if has_persistent:
+                self.hub_state._save_persisted_agents_locked()
 
     def server_close(self) -> None:
         self.hub_state.cleanup_staging_dir()
@@ -8193,6 +8474,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--codes-file",
         default=os.environ.get("MCP_HUB_CODES_FILE", ""),
         help="Path to JSON file for persisting permanent join codes across restarts (default: <hub_dir>/.join_codes.json; set 'off' to disable).",
+    )
+    parser.add_argument(
+        "--agents-file",
+        default=os.environ.get("MCP_HUB_AGENTS_FILE", ""),
+        help="Path to JSON file for persisting long-lived agent sessions across restarts (default: <hub_dir>/.agents.json; set 'off' to disable).",
     )
     parser.add_argument(
         "--profiles-file",
@@ -8351,6 +8637,14 @@ def main(argv: list[str] | None = None) -> int:
     else:
         codes_file_path = BASE_DIR / ".join_codes.json"
 
+    agents_file_arg = args.agents_file.strip()
+    if agents_file_arg.lower() in ("off", "none", "disabled", "0", "false"):
+        agents_file_path: Path | None = None
+    elif agents_file_arg:
+        agents_file_path = Path(agents_file_arg)
+    else:
+        agents_file_path = BASE_DIR / ".agents.json"
+
     profiles_file_arg = args.profiles_file.strip()
     if profiles_file_arg.lower() in ("off", "none", "disabled", "0", "false"):
         profiles_file_path: Path | None = None
@@ -8377,6 +8671,7 @@ def main(argv: list[str] | None = None) -> int:
         github_token=args.github_token,
         tls_enabled=ssl_ctx is not None,
         codes_file=codes_file_path,
+        agents_file=agents_file_path,
         profiles_file=profiles_file_path,
         admin_password=args.admin_password,
         auth_file=auth_file_path,
@@ -8442,6 +8737,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"[{SERVER_NAME}] Cloudflare Tunnel:   OFF")
     print(f"[{SERVER_NAME}] Readonly mode:       {'ON' if state.readonly else 'OFF'}")
+    persisted_agents_count = sum(1 for ag in state.agents.values() if ag.persistent)
+    if persisted_agents_count:
+        print(f"[{SERVER_NAME}] Persisted Agents:    {persisted_agents_count} restored (awaiting heartbeat)")
     auth_pub = state.get_public_auth_status()
     if auth_pub["password_enabled"]:
         print(f"[{SERVER_NAME}] Admin Password:      ON (source={auth_pub['password_source']})")

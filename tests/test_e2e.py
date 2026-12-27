@@ -5261,6 +5261,287 @@ sys.exit(0)
         decompressed_tools = json.loads(gzip.decompress(body_gz).decode("utf-8"))
         self.assertEqual(len(decompressed_tools["result"]["tools"]), 18)
 
+    def test_persistent_long_lived_agent_sessions_across_hub_restart(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="mcp_test_persist_agents_"))
+        self.temp_dirs.append(tmp_dir)
+        codes_path = tmp_dir / ".join_codes.json"
+        agents_path = tmp_dir / ".agents.json"
+
+        # 1. Start Hub #1 with both codes_file and agents_file enabled
+        state1 = hub.HubState(
+            token="restart-admin-tok",
+            readonly=False,
+            codes_file=codes_path,
+            agents_file=agents_path,
+        )
+        srv1 = hub.OpsHubServer(("127.0.0.1", 0), state1)
+        port = srv1.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+        t1.start()
+
+        perm_proc = None
+        short_proc = None
+        srv2 = None
+        try:
+            perm_code = state1.create_join_code(name_override="long-node", permanent=True)["code"]
+            short_code = state1.create_join_code(name_override="short-node")["code"]
+
+            # Connect real Python agents: one with permanent code, one with short-lived code
+            perm_wd = tmp_dir / "ops-agent-long"
+            perm_wd.mkdir(parents=True)
+            perm_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(ROOT_DIR / "agents" / "agent.py"),
+                    "--hub",
+                    base_url,
+                    "--code",
+                    perm_code,
+                    "--workdir",
+                    str(perm_wd),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.spawned_procs.append(perm_proc)
+
+            short_wd = tmp_dir / "ops-agent-short"
+            short_wd.mkdir(parents=True)
+            short_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(ROOT_DIR / "agents" / "agent.py"),
+                    "--hub",
+                    base_url,
+                    "--code",
+                    short_code,
+                    "--workdir",
+                    str(short_wd),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.spawned_procs.append(short_proc)
+
+            deadline = time.time() + 10.0
+            long_aid = ""
+            short_aid = ""
+            while time.time() < deadline:
+                tgts = {t["name"]: t for t in state1.list_targets()}
+                if "long-node" in tgts and "short-node" in tgts:
+                    long_aid = tgts["long-node"]["agent_id"]
+                    short_aid = tgts["short-node"]["agent_id"]
+                    self.assertTrue(tgts["long-node"]["persistent"])
+                    self.assertFalse(tgts["short-node"]["persistent"])
+                    break
+                time.sleep(0.1)
+            self.assertTrue(long_aid, "long-node did not register on Hub #1")
+            self.assertTrue(short_aid, "short-node did not register on Hub #1")
+
+            # Rename long-node before restart and verify persisted file stores only hashed token (no plaintext)
+            ren = state1.rename_target(long_aid, "prod-survivor")
+            self.assertTrue(ren["ok"])
+            self.assertTrue(agents_path.is_file())
+            saved_raw = agents_path.read_text(encoding="utf-8")
+            saved_doc = json.loads(saved_raw)
+            self.assertEqual(len(saved_doc["agents"]), 1)
+            saved_entry = saved_doc["agents"][0]
+            self.assertEqual(saved_entry["agent_id"], long_aid)
+            self.assertEqual(saved_entry["name"], "prod-survivor")
+            self.assertEqual(len(saved_entry["agent_token_hash"]), 64)
+            self.assertNotIn("agent_token\"", saved_raw)
+            with state1.lock:
+                plain_tok = state1.agents[long_aid].agent_token
+            self.assertTrue(plain_tok)
+            self.assertNotIn(plain_tok, saved_raw)
+
+            # 2. Simulate Hub restart on the exact same port
+            srv1.shutdown()
+            srv1.server_close()
+            t1.join(timeout=3.0)
+
+            state2 = hub.HubState(
+                token="restart-admin-tok",
+                readonly=False,
+                codes_file=codes_path,
+                agents_file=agents_path,
+            )
+            # Before any heartbeat arrives, restored agent is NOT falsely marked online
+            self.assertEqual(state2.list_targets(include_offline=False), [])
+            offline_before = state2.list_targets(include_offline=True)
+            self.assertEqual(len(offline_before), 1)
+            self.assertEqual(offline_before[0]["agent_id"], long_aid)
+            self.assertEqual(offline_before[0]["name"], "prod-survivor")
+            self.assertEqual(offline_before[0]["status"], "offline")
+            self.assertLess(offline_before[0]["last_seen_seconds_ago"], 60)
+
+            srv2 = hub.OpsHubServer(("127.0.0.1", port), state2)
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+
+            # 3. Long-lived agent automatically resumes online with SAME agent_id & name; short-lived agent exits on 401
+            deadline2 = time.time() + 15.0
+            resumed = None
+            while time.time() < deadline2:
+                for t in state2.list_targets(include_offline=False):
+                    if t["agent_id"] == long_aid:
+                        resumed = t
+                        break
+                if resumed is not None:
+                    break
+                time.sleep(0.15)
+            self.assertIsNotNone(resumed, "long-lived agent did not resume after Hub restart")
+            self.assertEqual(resumed["name"], "prod-survivor")
+            self.assertEqual(resumed["status"], "online")
+            self.assertTrue(resumed["persistent"])
+
+            # Verify exec_cmd works seamlessly on the resumed target without re-running join command
+            ag_resumed, err_res = state2.resolve_target("prod-survivor")
+            self.assertIsNone(err_res)
+            self.assertIsNotNone(ag_resumed)
+            exec_res = state2.dispatch_task(ag_resumed, "exec_cmd", {"cmd": "echo survived_restart_ok"}, wait_timeout=10.0)
+            self.assertTrue(exec_res.get("ok"), exec_res)
+            self.assertIn("survived_restart_ok", exec_res.get("stdout", ""))
+
+            # Short-lived agent gets 401 from restarted Hub and exits cleanly
+            short_out, _ = short_proc.communicate(timeout=12)
+            self.assertEqual(short_proc.returncode, 0)
+            self.assertIn("DISCONNECTED status=401", short_out)
+            self.assertFalse(short_wd.exists())
+
+            # Permanent code 'uses' did NOT increase on restart recovery
+            self.assertEqual(state2.join_codes[perm_code]["uses"], 1)
+
+            # 4. Explicit disconnect removes persistent agent from disk so it won't resurrect on next restart
+            disc = state2.disconnect_target("prod-survivor")
+            self.assertTrue(disc["ok"])
+            perm_out, _ = perm_proc.communicate(timeout=10)
+            self.assertEqual(perm_proc.returncode, 0)
+            self.assertFalse(perm_wd.exists())
+            saved_after_disc = json.loads(agents_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_after_disc["agents"], [])
+
+            srv2.shutdown()
+            srv2.server_close()
+            t2.join(timeout=3.0)
+            srv2 = None
+        finally:
+            if srv2 is not None:
+                try:
+                    srv2.shutdown()
+                    srv2.server_close()
+                except Exception:
+                    pass
+            for p in (perm_proc, short_proc):
+                if p is not None and p.poll() is None:
+                    p.terminate()
+
+        # 5. Lifecycle edge cases: finite non-expiring code, revoke, purge_offline, static_join_key rotation, stale pruning
+        codes_e = tmp_dir / "edge_codes.json"
+        agents_e = tmp_dir / "edge_agents.json"
+        st_e1 = hub.HubState(
+            token="t",
+            static_join_key="static-key-v1",
+            codes_file=codes_e,
+            agents_file=agents_e,
+        )
+        # (a) Non-expiring code with max_uses=1 and idle=0 persists and survives restart without consuming uses
+        fin_code = st_e1.create_join_code(name_override="finite-perm", ttl_minutes=0, idle_minutes=0, max_uses=1)["code"]
+        fin_rec, err = st_e1.register_agent(fin_code, "h-fin", "", "Linux", "x64", "py", "/", "root", "1.1.1.1", None)
+        self.assertIsNone(err)
+        self.assertTrue(fin_rec.persistent)
+        fin_tok = fin_rec.agent_token
+
+        # (b) Permanent code with explicit --idle 30 is NOT persisted, while default idle=0 IS persisted
+        perm_e = st_e1.create_join_code(name_override="perm-edge", permanent=True)["code"]
+        temp_idle_rec, err = st_e1.register_agent(perm_e, "h-idle30", "", "Linux", "x64", "py", "/", "root", "1.1.1.2", 30)
+        self.assertIsNone(err)
+        self.assertFalse(temp_idle_rec.persistent)
+        perm_off_rec, err = st_e1.register_agent(perm_e, "h-permoff", "", "Linux", "x64", "py", "/", "root", "1.1.1.7", None)
+        self.assertIsNone(err)
+        self.assertTrue(perm_off_rec.persistent)
+        perm_off_tok = perm_off_rec.agent_token
+
+        # (c) Static join key with idle=0 persists
+        static_rec, err = st_e1.register_agent("static-key-v1", "h-static", "", "Linux", "x64", "py", "/", "root", "1.1.1.3", 0)
+        self.assertIsNone(err)
+        self.assertTrue(static_rec.persistent)
+        static_tok = static_rec.agent_token
+
+        # (d) Revoked permanent code without disconnect_targets stays online now, but is NOT restored after restart
+        rev_code = st_e1.create_join_code(name_override="rev-perm", permanent=True)["code"]
+        rev_rec, err = st_e1.register_agent(rev_code, "h-rev", "", "Linux", "x64", "py", "/", "root", "1.1.1.4", None)
+        self.assertIsNone(err)
+        self.assertTrue(rev_rec.persistent)
+        rev_tok = rev_rec.agent_token
+        self.assertTrue(st_e1.revoke_join_code(rev_code, disconnect_targets=False)["ok"])
+        self.assertIsNotNone(st_e1.authenticate_agent(rev_rec.agent_id, rev_tok))
+
+        # Reload with same static_join_key -> fin_rec, perm_off_rec, static_rec restored; temp_idle_rec & rev_rec NOT restored
+        st_e2 = hub.HubState(
+            token="t",
+            static_join_key="static-key-v1",
+            codes_file=codes_e,
+            agents_file=agents_e,
+        )
+        self.assertIsNotNone(st_e2.authenticate_agent(fin_rec.agent_id, fin_tok))
+        self.assertIsNotNone(st_e2.authenticate_agent(perm_off_rec.agent_id, perm_off_tok))
+        self.assertIsNotNone(st_e2.authenticate_agent(static_rec.agent_id, static_tok))
+        self.assertIsNone(st_e2.authenticate_agent(temp_idle_rec.agent_id, temp_idle_rec.agent_token))
+        self.assertIsNone(st_e2.authenticate_agent(rev_rec.agent_id, rev_tok))
+
+        # Revoke active perm_e with disconnect_targets=True while perm_off_rec is offline -> immediately blocked
+        self.assertTrue(st_e2.revoke_join_code(perm_e, disconnect_targets=True)["ok"])
+        self.assertIsNone(st_e2.authenticate_agent(perm_off_rec.agent_id, perm_off_tok))
+
+        # Purging inactive (used) fin_code does not drop already-persisted fin_rec
+        self.assertGreaterEqual(st_e2.purge_inactive_codes(), 1)
+        st_e2b = hub.HubState(
+            token="t",
+            static_join_key="static-key-v1",
+            codes_file=codes_e,
+            agents_file=agents_e,
+        )
+        self.assertIsNotNone(st_e2b.authenticate_agent(fin_rec.agent_id, fin_tok))
+
+        # Rotating static_join_key invalidates persisted static_rec on reload
+        st_e3 = hub.HubState(
+            token="t",
+            static_join_key="static-key-v2",
+            codes_file=codes_e,
+            agents_file=agents_e,
+        )
+        self.assertIsNone(st_e3.authenticate_agent(static_rec.agent_id, static_tok))
+
+        # Purge offline removes persisted agents from disk
+        self.assertEqual(st_e3.purge_offline_targets(), 1)
+        st_e4 = hub.HubState(token="t", codes_file=codes_e, agents_file=agents_e)
+        self.assertIsNone(st_e4.authenticate_agent(fin_rec.agent_id, fin_tok))
+        p_code2 = st_e4.create_join_code(name_override="purge-me", permanent=True)["code"]
+        p_rec2, _ = st_e4.register_agent(p_code2, "h-purge", "", "Linux", "x64", "py", "/", "root", "1.1.1.5", None)
+        p_tok2 = p_rec2.agent_token
+        st_e5 = hub.HubState(token="t", codes_file=codes_e, agents_file=agents_e)
+        self.assertIsNotNone(st_e5.authenticate_agent(p_rec2.agent_id, p_tok2))
+        self.assertEqual(st_e5.purge_offline_targets(), 1)
+        st_e6 = hub.HubState(token="t", codes_file=codes_e, agents_file=agents_e)
+        self.assertIsNone(st_e6.authenticate_agent(p_rec2.agent_id, p_tok2))
+
+        # Stale offline persisted agent (> 30 days) is pruned on load
+        p_rec3, _ = st_e6.register_agent(p_code2, "h-stale", "", "Linux", "x64", "py", "/", "root", "1.1.1.6", None)
+        p_tok3 = p_rec3.agent_token
+        stale_doc = json.loads(agents_e.read_text(encoding="utf-8"))
+        stale_doc["agents"][0]["last_seen_at"] = time.time() - (hub.PERSISTED_AGENT_MAX_OFFLINE_SECONDS + 120)
+        agents_e.write_text(json.dumps(stale_doc), encoding="utf-8")
+        st_e7 = hub.HubState(token="t", codes_file=codes_e, agents_file=agents_e)
+        self.assertIsNone(st_e7.authenticate_agent(p_rec3.agent_id, p_tok3))
+
+        # CLI --agents-file parsing check
+        parsed_cli = hub.parse_args(["--agents-file", str(agents_path)])
+        self.assertEqual(parsed_cli.agents_file, str(agents_path))
+
 
 if __name__ == "__main__":
     unittest.main()

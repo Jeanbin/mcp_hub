@@ -4,7 +4,9 @@ __pycache__/
 .update_backup/
 .tls/
 .join_codes.json
+.agents.json
 .target_profiles.json
+.admin_auth.json
 *.zip
 *.tar.gz
 *.tgz
