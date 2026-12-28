@@ -215,6 +215,13 @@ docker compose -f deploy/docker-compose.cf-tunnel.yml --profile quick up -d ops-
 
 > **重要**：客户端里只保留 **一种** 接入方式（推荐仅留 `ops-hub-stdio`），切勿同时挂载 `ops-hub-http` 与 `ops-hub-stdio`，否则会重复占用双倍工具 Schema 上下文。
 > Bridge 可选参数：`--spill-bytes <N>`（覆盖落盘阈值，`0` 为关闭；默认 `exec_cmd` 6KB / `read_file` 10KB）、`--tools-profile core|full`（`core` 仅暴露 9 个高频运维工具，进一步降低每轮 Schema 占用）、`--output-dir <DIR>`、`--download-dir <DIR>`、`--all-tools`（显示全部工具）、`--raw`（关闭重写与落盘，原样透传 Hub JSON）。
+>
+> **同网直连加速（LAN Direct Bypass，默认开启）**：固定云服务器部署 `hub.py` 时，若目标主机（Python / Node / PowerShell Agent）与本机 Bridge 处于同一局域网（同公网出口 IP、同 `/24` 私网段或命中的 `--lan-direct-subnets`），Hub 会自动撮合目标反向直连本机 Bridge，实现 `exec_cmd` / `read_file` / `patch_file` / `upload_file` 与大文件 `upload_local_file` / `download_remote_file` 全链路走局域网直传（不占云服务器带宽，审计日志与 Bridge 日志均会标明 `lan_direct`；写操作仍经云端 Hub 权威校验只读模式与 Profile 守卫，并异步回传审计日志）；跨网或内网不可达时自动静音回落云端 Hub 中转。
+> - Bridge 相关参数：`--lan-direct-port 18787`（固定监听端口，便于 Windows 防火墙放行一次）、`--lan-direct-host <本机内网IP>`（多网卡时手动指定）、`--lan-direct-subnets "10.0.0.0/8,172.16.0.0/12"`（跨网段互通企业内网）、`--no-lan-direct`（强制全部走 Hub 中转）。
+> - Windows 本机一次性放行内网端口示例（管理员 PowerShell）：
+>   ```powershell
+>   New-NetFirewallRule -DisplayName "Ops MCP Bridge LAN Direct" -Direction Inbound -Protocol TCP -LocalPort 18787 -Action Allow -Profile Private,Domain
+>   ```
 
 ---
 

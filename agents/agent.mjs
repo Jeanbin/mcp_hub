@@ -479,7 +479,7 @@ function uploadFileTask(task) {
   }
 }
 
-function fetchFileTask(task, { hub, agentId, agentToken, insecure = false }) {
+function fetchFileTask(task, { hub, agentId, agentToken, insecure = false, apiPrefix = "/api/agent" }) {
   return new Promise((resolve) => {
     const remotePath = String(task.remote_path || "").trim();
     const fileId = String(task.file_id || "").trim();
@@ -510,7 +510,7 @@ function fetchFileTask(task, { hub, agentId, agentToken, insecure = false }) {
     }
 
     const qs = new URLSearchParams({ id: agentId, file_id: fileId, token: dlToken }).toString();
-    const u = new URL(`${hub}/api/agent/file?${qs}`);
+    const u = new URL(`${hub}${apiPrefix}/file?${qs}`);
     const mod = u.protocol === "https:" ? https : http;
     const opts = {
       protocol: u.protocol,
@@ -601,7 +601,7 @@ function fetchFileTask(task, { hub, agentId, agentToken, insecure = false }) {
   });
 }
 
-function pushFileTask(task, { hub, agentId, agentToken, insecure }) {
+function pushFileTask(task, { hub, agentId, agentToken, insecure, apiPrefix = "/api/agent" }) {
   return new Promise((resolve) => {
     const remotePath = String(task.remote_path || "").trim();
     const grantId = String(task.grant_id || "").trim();
@@ -625,7 +625,7 @@ function pushFileTask(task, { hub, agentId, agentToken, insecure }) {
     }
 
     const qs = new URLSearchParams({ id: agentId, grant_id: grantId, token: upToken }).toString();
-    const u = new URL(`${hub}/api/agent/upload_file?${qs}`);
+    const u = new URL(`${hub}${apiPrefix}/upload_file?${qs}`);
     const mod = u.protocol === "https:" ? https : http;
     const opts = {
       protocol: u.protocol,
@@ -708,6 +708,63 @@ function pushFileTask(task, { hub, agentId, agentToken, insecure }) {
   });
 }
 
+function isLoopbackHost(hubUrl) {
+  try {
+    const h = (new URL(hubUrl).hostname || "").toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h.startsWith("127.");
+  } catch (_) {
+    return false;
+  }
+}
+
+function isLanIPv4(ip, allowLoopback) {
+  const parts = String(ip || "").split(".").map((n) => Number(n));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  if (a === 127) return !!allowLoopback;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function detectLanIps(hubUrl) {
+  const allowLoopback = isLoopbackHost(hubUrl);
+  const found = [];
+  const seen = new Set();
+  const add = (ip) => {
+    if (!isLanIPv4(ip, allowLoopback)) return;
+    if (!seen.has(ip)) {
+      seen.add(ip);
+      found.push(ip);
+    }
+  };
+  try {
+    const ifaces = os.networkInterfaces() || {};
+    for (const entries of Object.values(ifaces)) {
+      for (const item of entries || []) {
+        const fam = typeof item.family === "number" ? (item.family === 4 ? "IPv4" : "") : String(item.family || "");
+        if (fam !== "IPv4") continue;
+        if (item.internal && !allowLoopback) continue;
+        add(item.address);
+      }
+    }
+  } catch (_) {}
+  if (allowLoopback) add("127.0.0.1");
+  return found.slice(0, 8);
+}
+
+async function executeStandardTask(action, task, ctx) {
+  if (action === "exec_cmd") return await execCmd(task);
+  if (action === "read_file") return readFileTask(task);
+  if (action === "patch_file") return patchFileTask(task);
+  if (action === "upload_file") return uploadFileTask(task);
+  if (action === "fetch_file") return await fetchFileTask(task, ctx);
+  if (action === "push_file") return await pushFileTask(task, ctx);
+  return { ok: false, error: `unsupported action: ${action}` };
+}
+
 function cleanupWorkdir(workdir) {
   if (!workdir) return;
   try {
@@ -752,6 +809,8 @@ async function main() {
     runtime: `node-${process.version}`,
     cwd: process.cwd(),
     user: username,
+    lan_ips: detectLanIps(hub),
+    direct_capable: true,
   };
   if (args.idle !== null) {
     regPayload.idle_minutes = args.idle;
@@ -781,6 +840,107 @@ async function main() {
 
   let lastTaskAt = Date.now();
   let consecutiveErrors = 0;
+  let directGen = 0;
+
+  async function runDirectLoop(gen, directUrl, directToken, leaseSec) {
+    let directLastAt = Date.now();
+    let directErrs = 0;
+    const leaseMs = leaseSec * 1000;
+    while (!stopRequested && directGen === gen) {
+      if (leaseMs > 0 && Date.now() - directLastAt >= leaseMs) {
+        logLine(`LAN_DIRECT_IDLE_CLOSED url=${directUrl}`);
+        break;
+      }
+      const dpoll = await httpJson(
+        `${directUrl}/api/direct/poll?id=${encodeURIComponent(agent_id)}&wait=25`,
+        {
+          method: "GET",
+          token: directToken,
+          timeoutMs: 35000,
+          insecure: args.insecure,
+        }
+      );
+      if (stopRequested || directGen !== gen) break;
+      if (dpoll.status === 204) {
+        directErrs = 0;
+        continue;
+      }
+      if (dpoll.status === 401 || dpoll.status === 410) {
+        logLine(`LAN_DIRECT_CLOSED status=${dpoll.status}`);
+        break;
+      }
+      if (dpoll.status !== 200 || !dpoll.data || typeof dpoll.data !== "object") {
+        directErrs += 1;
+        if (directErrs >= 3) {
+          logLine(`LAN_DIRECT_LOST url=${directUrl}`);
+          break;
+        }
+        await sleepMs(Math.min(2000, directErrs * 500));
+        continue;
+      }
+      directErrs = 0;
+      const dtask = dpoll.data.task;
+      if (!dtask || typeof dtask !== "object") continue;
+      directLastAt = Date.now();
+      lastTaskAt = Date.now();
+      const dtaskId = String(dtask.task_id || "");
+      const daction = String(dtask.action || "");
+      if (daction === "direct_close") {
+        logLine("LAN_DIRECT_CLOSED_BY_BRIDGE");
+        break;
+      }
+      const dresult = await executeStandardTask(daction, dtask, {
+        hub: directUrl,
+        agentId: agent_id,
+        agentToken: directToken,
+        insecure: args.insecure,
+        apiPrefix: "/api/direct",
+      });
+      await httpJson(`${directUrl}/api/direct/result`, {
+        method: "POST",
+        payload: { agent_id, task_id: dtaskId, result: dresult },
+        token: directToken,
+        timeoutMs: 20000,
+        insecure: args.insecure,
+      });
+    }
+  }
+
+  async function handleConnectDirect(task) {
+    const rawUrls = Array.isArray(task.direct_urls) ? task.direct_urls : [];
+    const directToken = String(task.direct_token || "").trim();
+    const leaseSec = Math.max(30, Math.min(1800, parseInt(task.lease_seconds || 300, 10) || 300));
+    const probeMs = Math.max(300, Math.min(5000, parseInt(task.probe_timeout_ms || 1200, 10) || 1200));
+    if (!rawUrls.length || !directToken) {
+      return { ok: false, error: "invalid connect_direct parameters" };
+    }
+    let matchedUrl = "";
+    const tried = [];
+    for (const item of rawUrls.slice(0, 8)) {
+      const cand = String(item || "").trim().replace(/\/+$/, "");
+      if (!cand) continue;
+      tried.push(cand);
+      const res = await httpJson(`${cand}/api/direct/hello`, {
+        method: "POST",
+        payload: { agent_id },
+        token: directToken,
+        timeoutMs: probeMs,
+        insecure: args.insecure,
+      });
+      if (res.status === 200 && res.data && res.data.ok) {
+        matchedUrl = cand;
+        break;
+      }
+    }
+    if (!matchedUrl) {
+      return { ok: false, error: "direct_unreachable", tried };
+    }
+    directGen += 1;
+    const myGen = directGen;
+    logLine(`LAN_DIRECT_CONNECTED url=${matchedUrl} lease=${leaseSec}s`);
+    runDirectLoop(myGen, matchedUrl, directToken, leaseSec).catch(() => {});
+    return { ok: true, direct_url: matchedUrl };
+  }
 
   try {
     while (!stopRequested) {
@@ -825,6 +985,7 @@ async function main() {
       let result;
 
       if (action === "shutdown") {
+        directGen += 1;
         await httpJson(`${hub}/api/agent/result?proto=json`, {
           method: "POST",
           payload: { agent_id, task_id: taskId, result: { ok: true, stopping: true } },
@@ -834,30 +995,19 @@ async function main() {
         });
         logLine("SHUTDOWN_BY_HUB exiting");
         break;
-      } else if (action === "exec_cmd") {
-        result = await execCmd(task);
-      } else if (action === "read_file") {
-        result = readFileTask(task);
-      } else if (action === "patch_file") {
-        result = patchFileTask(task);
-      } else if (action === "upload_file") {
-        result = uploadFileTask(task);
-      } else if (action === "fetch_file") {
-        result = await fetchFileTask(task, {
-          hub,
-          agentId: agent_id,
-          agentToken: agent_token,
-          insecure: args.insecure,
-        });
-      } else if (action === "push_file") {
-        result = await pushFileTask(task, {
-          hub,
-          agentId: agent_id,
-          agentToken: agent_token,
-          insecure: args.insecure,
-        });
+      } else if (action === "connect_direct") {
+        result = await handleConnectDirect(task);
+      } else if (action === "direct_close") {
+        directGen += 1;
+        result = { ok: true };
       } else {
-        result = { ok: false, error: `unsupported action: ${action}` };
+        result = await executeStandardTask(action, task, {
+          hub,
+          agentId: agent_id,
+          agentToken: agent_token,
+          insecure: args.insecure,
+          apiPrefix: "/api/agent",
+        });
       }
 
       await httpJson(`${hub}/api/agent/result?proto=json`, {
@@ -869,6 +1019,7 @@ async function main() {
       });
     }
   } finally {
+    directGen += 1;
     cleanupWorkdir(args.workdir);
   }
 }

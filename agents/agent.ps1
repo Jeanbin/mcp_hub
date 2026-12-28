@@ -1,11 +1,15 @@
 param(
     [Parameter(Mandatory = $true)][string]$Hub,
-    [Parameter(Mandatory = $true)][string]$Code,
+    [string]$Code = "",
     [string]$Name = "",
     [string]$Idle = "",
     [string]$Workdir = "",
     [string]$LogFile = "",
-    [switch]$Insecure
+    [switch]$Insecure,
+    [switch]$DirectOnly,
+    [string]$DirectAgentId = "",
+    [string]$DirectToken = "",
+    [int]$DirectLeaseSec = 300
 )
 
 $ErrorActionPreference = "Stop"
@@ -678,7 +682,8 @@ function Invoke-FetchFileTask {
         $Task,
         [string]$HubBase,
         [string]$AgentId,
-        [string]$AgentToken
+        [string]$AgentToken,
+        [string]$ApiPrefix = "/api/agent"
     )
     $remotePath = if ($Task.PSObject.Properties["remote_path"] -and $null -ne $Task.remote_path) { ([string]$Task.remote_path).Trim() } else { "" }
     $fileId = if ($Task.PSObject.Properties["file_id"] -and $null -ne $Task.file_id) { ([string]$Task.file_id).Trim() } else { "" }
@@ -708,7 +713,7 @@ function Invoke-FetchFileTask {
         $encId = [System.Uri]::EscapeDataString($AgentId)
         $encFid = [System.Uri]::EscapeDataString($fileId)
         $encTok = [System.Uri]::EscapeDataString($dlToken)
-        $url = "$HubBase/api/agent/file?id=$encId&file_id=$encFid&token=$encTok"
+        $url = "$HubBase$ApiPrefix/file?id=$encId&file_id=$encFid&token=$encTok"
 
         $req = [System.Net.HttpWebRequest]::Create($url)
         $req.Method = "GET"
@@ -798,7 +803,8 @@ function Invoke-PushFileTask {
         $Task,
         [string]$HubBase,
         [string]$AgentId,
-        [string]$AgentToken
+        [string]$AgentToken,
+        [string]$ApiPrefix = "/api/agent"
     )
     $remotePath = if ($Task.PSObject.Properties["remote_path"] -and $null -ne $Task.remote_path) { ([string]$Task.remote_path).Trim() } else { "" }
     $grantId = if ($Task.PSObject.Properties["grant_id"] -and $null -ne $Task.grant_id) { ([string]$Task.grant_id).Trim() } else { "" }
@@ -831,7 +837,7 @@ function Invoke-PushFileTask {
         $encId = [System.Uri]::EscapeDataString($AgentId)
         $encGid = [System.Uri]::EscapeDataString($grantId)
         $encTok = [System.Uri]::EscapeDataString($upToken)
-        $url = "$HubBase/api/agent/upload_file?id=$encId&grant_id=$encGid&token=$encTok"
+        $url = "$HubBase$ApiPrefix/upload_file?id=$encId&grant_id=$encGid&token=$encTok"
 
         $req = [System.Net.HttpWebRequest]::Create($url)
         $req.Method = "POST"
@@ -927,6 +933,78 @@ function Invoke-PushFileTask {
     }
 }
 
+function Get-LanIps {
+    param([string]$HubUrl)
+    $allowLoopback = $false
+    try {
+        $u = [System.Uri]::new($HubUrl)
+        $h = $u.Host.ToLowerInvariant()
+        if ($h -eq "localhost" -or $h -eq "127.0.0.1" -or $h -eq "::1" -or $h.StartsWith("127.")) {
+            $allowLoopback = $true
+        }
+    } catch {}
+    $found = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object System.Collections.Generic.HashSet[string]
+    try {
+        foreach ($ni in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($ni.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+            $props = $ni.GetIPProperties()
+            foreach ($ua in $props.UnicastAddresses) {
+                $addr = $ua.Address
+                if ($addr.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { continue }
+                $bytes = $addr.GetAddressBytes()
+                $a = [int]$bytes[0]; $b = [int]$bytes[1]
+                $isLan = $false
+                if ($a -eq 127) { $isLan = $allowLoopback }
+                elseif ($a -eq 10) { $isLan = $true }
+                elseif ($a -eq 172 -and $b -ge 16 -and $b -le 31) { $isLan = $true }
+                elseif ($a -eq 192 -and $b -eq 168) { $isLan = $true }
+                elseif ($a -eq 100 -and $b -ge 64 -and $b -le 127) { $isLan = $true }
+                if (-not $isLan) { continue }
+                $s = $addr.IPAddressToString
+                if ($seen.Add($s)) {
+                    $found.Add($s)
+                    if ($found.Count -ge 8) { break }
+                }
+            }
+            if ($found.Count -ge 8) { break }
+        }
+    } catch {}
+    if ($allowLoopback -and $seen.Add("127.0.0.1")) {
+        $found.Add("127.0.0.1")
+    }
+    return ,@($found.ToArray())
+}
+
+function Invoke-StandardTask {
+    param(
+        [string]$Action,
+        $Task,
+        [string]$BaseUrl,
+        [string]$AgentId,
+        [string]$Token,
+        [string]$ApiPrefix = "/api/agent"
+    )
+    if ($Action -eq "exec_cmd") { return Invoke-ExecCmdTask -Task $Task }
+    if ($Action -eq "read_file") { return Invoke-ReadFileTask -Task $Task }
+    if ($Action -eq "patch_file") { return Invoke-PatchFileTask -Task $Task }
+    if ($Action -eq "upload_file") { return Invoke-UploadFileTask -Task $Task }
+    if ($Action -eq "fetch_file") { return Invoke-FetchFileTask -Task $Task -HubBase $BaseUrl -AgentId $AgentId -AgentToken $Token -ApiPrefix $ApiPrefix }
+    if ($Action -eq "push_file") { return Invoke-PushFileTask -Task $Task -HubBase $BaseUrl -AgentId $AgentId -AgentToken $Token -ApiPrefix $ApiPrefix }
+    return @{ ok = $false; error = "unsupported action: $Action" }
+}
+
+function Stop-DirectWorkerProcess {
+    param($Proc)
+    if ($null -eq $Proc) { return }
+    try {
+        if (-not $Proc.HasExited) {
+            $Proc.Kill()
+        }
+    } catch {}
+    try { $Proc.Dispose() } catch {}
+}
+
 function Remove-AgentWorkdir {
     param([string]$DirPath)
     if (-not $DirPath) { return }
@@ -949,6 +1027,49 @@ function Remove-AgentWorkdir {
 }
 
 $hubBase = $Hub.TrimEnd("/")
+if ($DirectOnly) {
+    if (-not $hubBase -or -not $DirectAgentId -or -not $DirectToken) {
+        exit 1
+    }
+    $dSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $dLastSec = $dSw.Elapsed.TotalSeconds
+    $dErrs = 0
+    while (-not $script:StopRequested) {
+        if ($DirectLeaseSec -gt 0 -and ($dSw.Elapsed.TotalSeconds - $dLastSec) -ge $DirectLeaseSec) {
+            break
+        }
+        $encId = [System.Uri]::EscapeDataString($DirectAgentId)
+        $dpoll = Invoke-HubJson -Url "$hubBase/api/direct/poll?id=$encId&wait=25" -Method "GET" -Token $DirectToken -TimeoutSec 35
+        if ($dpoll.Status -eq 204) {
+            $dErrs = 0
+            continue
+        }
+        if ($dpoll.Status -eq 401 -or $dpoll.Status -eq 410) {
+            break
+        }
+        if ($dpoll.Status -ne 200 -or $null -eq $dpoll.Data) {
+            $dErrs += 1
+            if ($dErrs -ge 3) { break }
+            Start-Sleep -Milliseconds ([Math]::Min(2000, $dErrs * 500))
+            continue
+        }
+        $dErrs = 0
+        $dtask = if ($dpoll.Data.PSObject.Properties["task"]) { $dpoll.Data.task } else { $null }
+        if ($null -eq $dtask) { continue }
+        $dLastSec = $dSw.Elapsed.TotalSeconds
+        $dTaskId = if ($dtask.PSObject.Properties["task_id"] -and $null -ne $dtask.task_id) { [string]$dtask.task_id } else { "" }
+        $dAction = if ($dtask.PSObject.Properties["action"] -and $null -ne $dtask.action) { [string]$dtask.action } else { "" }
+        if ($dAction -eq "direct_close") { break }
+        $dResult = Invoke-StandardTask -Action $dAction -Task $dtask -BaseUrl $hubBase -AgentId $DirectAgentId -Token $DirectToken -ApiPrefix "/api/direct"
+        $null = Invoke-HubJson -Url "$hubBase/api/direct/result" -Method "POST" -Token $DirectToken -TimeoutSec 20 -Payload @{
+            agent_id = $DirectAgentId
+            task_id  = $dTaskId
+            result   = $dResult
+        }
+    }
+    exit 0
+}
+
 if (-not $hubBase -or -not $Code) {
     [Console]::Error.WriteLine("Usage: agent.ps1 -Hub <url> -Code <code> [-Name <name>] [-Idle <min>] [-Workdir <dir>] [-Insecure]")
     exit 1
@@ -964,15 +1085,18 @@ $userName = try { [System.Environment]::UserName } catch { $env:USERNAME }
 if (-not $userName) { $userName = "unknown" }
 $runtimeInfo = "powershell-$($PSVersionTable.PSVersion.ToString())"
 
+$lanIps = Get-LanIps -HubUrl $hubBase
 $regPayload = @{
-    code     = $Code
-    hostname = $hostName
-    name     = $Name
-    os       = $osInfo
-    arch     = $archInfo
-    runtime  = $runtimeInfo
-    cwd      = (Get-Location).Path
-    user     = $userName
+    code           = $Code
+    hostname       = $hostName
+    name           = $Name
+    os             = $osInfo
+    arch           = $archInfo
+    runtime        = $runtimeInfo
+    cwd            = (Get-Location).Path
+    user           = $userName
+    lan_ips        = @($lanIps)
+    direct_capable = [bool]($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath -PathType Leaf))
 }
 
 $parsedIdle = $null
@@ -1009,6 +1133,7 @@ Write-AgentLog -Message "REGISTERED target=$targetName id=$agentId runtime=$runt
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 $lastTaskSec = $stopwatch.Elapsed.TotalSeconds
 $consecutiveErrors = 0
+$directWorkerProc = $null
 
 try {
     while (-not $script:StopRequested) {
@@ -1051,6 +1176,8 @@ try {
         $action = if ($task.PSObject.Properties["action"] -and $null -ne $task.action) { [string]$task.action } else { "" }
 
         if ($action -eq "shutdown") {
+            Stop-DirectWorkerProcess -Proc $directWorkerProc
+            $directWorkerProc = $null
             $null = Invoke-HubJson -Url "$hubBase/api/agent/result?proto=json" -Method "POST" -Token $agentToken -TimeoutSec 10 -Payload @{
                 agent_id = $agentId
                 task_id  = $taskId
@@ -1058,20 +1185,60 @@ try {
             }
             Write-AgentLog -Message "SHUTDOWN_BY_HUB exiting"
             break
-        } elseif ($action -eq "exec_cmd") {
-            $result = Invoke-ExecCmdTask -Task $task
-        } elseif ($action -eq "read_file") {
-            $result = Invoke-ReadFileTask -Task $task
-        } elseif ($action -eq "patch_file") {
-            $result = Invoke-PatchFileTask -Task $task
-        } elseif ($action -eq "upload_file") {
-            $result = Invoke-UploadFileTask -Task $task
-        } elseif ($action -eq "fetch_file") {
-            $result = Invoke-FetchFileTask -Task $task -HubBase $hubBase -AgentId $agentId -AgentToken $agentToken
-        } elseif ($action -eq "push_file") {
-            $result = Invoke-PushFileTask -Task $task -HubBase $hubBase -AgentId $agentId -AgentToken $agentToken
+        } elseif ($action -eq "connect_direct") {
+            $rawUrls = if ($task.PSObject.Properties["direct_urls"] -and $null -ne $task.direct_urls) { @($task.direct_urls) } else { @() }
+            $dTok = if ($task.PSObject.Properties["direct_token"] -and $null -ne $task.direct_token) { ([string]$task.direct_token).Trim() } else { "" }
+            $dLease = 300
+            if ($task.PSObject.Properties["lease_seconds"] -and $null -ne $task.lease_seconds) {
+                try { $dLease = [Math]::Max(30, [Math]::Min(1800, [int]$task.lease_seconds)) } catch {}
+            }
+            $probeSec = 2
+            if ($task.PSObject.Properties["probe_timeout_ms"] -and $null -ne $task.probe_timeout_ms) {
+                try { $probeSec = [Math]::Max(1, [Math]::Min(5, [int][Math]::Ceiling([double]$task.probe_timeout_ms / 1000.0))) } catch {}
+            }
+            $matchedUrl = ""
+            if ($rawUrls.Count -gt 0 -and $dTok -and $PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath -PathType Leaf)) {
+                foreach ($candRaw in ($rawUrls | Select-Object -First 8)) {
+                    $cand = ([string]$candRaw).Trim().TrimEnd("/")
+                    if (-not $cand) { continue }
+                    $hello = Invoke-HubJson -Url "$cand/api/direct/hello" -Method "POST" -Token $dTok -TimeoutSec $probeSec -Payload @{ agent_id = $agentId }
+                    if ($hello.Status -eq 200 -and $null -ne $hello.Data -and $hello.Data.ok) {
+                        $matchedUrl = $cand
+                        break
+                    }
+                }
+            }
+            if (-not $matchedUrl) {
+                $result = @{ ok = $false; error = "direct_unreachable" }
+            } else {
+                Stop-DirectWorkerProcess -Proc $directWorkerProc
+                $directWorkerProc = $null
+                $psExe = (Get-Process -Id $PID).MainModule.FileName
+                $argList = @(
+                    "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", "`"$PSCommandPath`"",
+                    "-Hub", "`"$matchedUrl`"",
+                    "-DirectOnly",
+                    "-DirectAgentId", "`"$agentId`"",
+                    "-DirectToken", "`"$dTok`"",
+                    "-DirectLeaseSec", "$dLease"
+                )
+                if ($Insecure) { $argList += "-Insecure" }
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = $psExe
+                $psi.Arguments = ($argList -join " ")
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $directWorkerProc = [System.Diagnostics.Process]::Start($psi)
+                Write-AgentLog -Message "LAN_DIRECT_CONNECTED url=$matchedUrl lease=${dLease}s"
+                $result = @{ ok = $true; direct_url = $matchedUrl }
+            }
+        } elseif ($action -eq "direct_close") {
+            Stop-DirectWorkerProcess -Proc $directWorkerProc
+            $directWorkerProc = $null
+            $result = @{ ok = $true }
         } else {
-            $result = @{ ok = $false; error = "unsupported action: $action" }
+            $result = Invoke-StandardTask -Action $action -Task $task -BaseUrl $hubBase -AgentId $agentId -Token $agentToken -ApiPrefix "/api/agent"
         }
 
         $null = Invoke-HubJson -Url "$hubBase/api/agent/result?proto=json" -Method "POST" -Token $agentToken -TimeoutSec 20 -Payload @{
@@ -1081,6 +1248,7 @@ try {
         }
     }
 } finally {
+    Stop-DirectWorkerProcess -Proc $directWorkerProc
     Remove-AgentWorkdir -DirPath $Workdir
 }
 

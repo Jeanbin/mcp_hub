@@ -5542,6 +5542,399 @@ sys.exit(0)
         parsed_cli = hub.parse_args(["--agents-file", str(agents_path)])
         self.assertEqual(parsed_cli.agents_file, str(agents_path))
 
+    def test_lan_direct_network_matching_and_readonly_classifier(self) -> None:
+        # Same public IP matches
+        ok, reason = hub._is_same_network("203.0.113.10", ["192.168.1.5"], "203.0.113.10", ["192.168.1.8"])
+        self.assertTrue(ok)
+        self.assertEqual(reason, "same_public_ip")
+
+        # Same /24 private LAN matches even if remote_ip differs (e.g. dual NAT / VPN)
+        ok, reason = hub._is_same_network("203.0.113.10", ["192.168.50.10"], "198.51.100.20", ["192.168.50.99"])
+        self.assertTrue(ok)
+        self.assertEqual(reason, "same_lan_subnet")
+
+        # Configured cross-subnet CIDR matches
+        ok, reason = hub._is_same_network(
+            "203.0.113.10", ["10.1.2.3"], "198.51.100.20", ["10.9.8.7"], extra_subnets=["10.0.0.0/8"]
+        )
+        self.assertTrue(ok)
+        self.assertEqual(reason, "configured_subnet")
+
+        # Different networks do not match
+        ok, reason = hub._is_same_network("203.0.113.10", ["192.168.1.5"], "198.51.100.20", ["10.20.30.40"])
+        self.assertFalse(ok)
+        self.assertEqual(reason, "different_network")
+
+        # Direct URL sanitizer blocks public IPs, metadata IPs, and loopback unless allowed
+        sanitized = hub._sanitize_direct_urls(
+            [
+                "http://169.254.169.254:80",
+                "http://8.8.8.8:18787",
+                "http://127.0.0.1:18787",
+                "http://192.168.1.10:18787",
+                "http://100.64.1.2:18787",
+            ],
+            allow_loopback=False,
+        )
+        self.assertEqual(sanitized, ["http://192.168.1.10:18787", "http://100.64.1.2:18787"])
+
+        # Same /24 URL is prioritized first for agent
+        ordered = hub._sort_direct_urls_for_agent(
+            ["http://172.18.0.1:18787", "http://192.168.50.10:18787", "http://10.0.0.5:18787"],
+            ["192.168.50.88"],
+        )
+        self.assertEqual(ordered[0], "http://192.168.50.10:18787")
+
+        # Bridge conservative readonly classifier
+        import mcp_stdio_bridge as bridge_mod
+
+        self.assertTrue(bridge_mod._is_strictly_readonly_cmd("ls -la /tmp", "Linux 6.1"))
+        self.assertTrue(bridge_mod._is_strictly_readonly_cmd("ps aux | grep python | head -n 5", "Linux 6.1"))
+        self.assertTrue(bridge_mod._is_strictly_readonly_cmd("systemctl status nginx", "Linux 6.1"))
+        self.assertFalse(bridge_mod._is_strictly_readonly_cmd("systemctl restart nginx", "Linux 6.1"))
+        self.assertFalse(bridge_mod._is_strictly_readonly_cmd("echo hi > /tmp/x", "Linux 6.1"))
+        self.assertFalse(bridge_mod._is_strictly_readonly_cmd("rm -rf /tmp/foo", "Linux 6.1"))
+        self.assertFalse(bridge_mod._is_strictly_readonly_cmd("find /tmp -delete", "Linux 6.1"))
+        self.assertTrue(bridge_mod._is_strictly_readonly_cmd("Get-Process | Sort-Object CPU", "Windows 10.0"))
+        self.assertFalse(bridge_mod._is_strictly_readonly_cmd("Restart-Service Spooler", "Windows 10.0"))
+
+    def test_lan_direct_full_bypass_security_streaming_and_fallback(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="mcp_test_landirect_"))
+        self.temp_dirs.append(tmp_dir)
+
+        code = self._tool_call("create_join_command", {"name": "lan-py", "max_uses": 3})["data"]["code"]
+        py_wd = tmp_dir / "ops-agent-lan-py"
+        py_wd.mkdir(parents=True)
+        py_proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT_DIR / "agents" / "agent.py"),
+                "--hub",
+                self.base_url,
+                "--code",
+                code,
+                "--workdir",
+                str(py_wd),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.spawned_procs.append(py_proc)
+        py_tgt = self._wait_for_target("lan-py")
+        self.assertTrue(py_tgt.get("direct_capable"))
+        self.assertTrue(bool(py_tgt.get("lan_ips")))
+
+        # Start Bridge in raw mode with LAN direct enabled
+        bridge_proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT_DIR / "mcp_stdio_bridge.py"),
+                "--url",
+                f"{self.base_url}/mcp",
+                "--token",
+                self.admin_token,
+                "--raw",
+                "--lan-direct",
+                "--lan-direct-port",
+                "0",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        self.spawned_procs.append(bridge_proc)
+
+        def bridge_rpc(req_obj: dict) -> dict:
+            assert bridge_proc.stdin is not None and bridge_proc.stdout is not None
+            bridge_proc.stdin.write(json.dumps(req_obj, ensure_ascii=False) + "\n")
+            bridge_proc.stdin.flush()
+            line = bridge_proc.stdout.readline()
+            self.assertTrue(line, "bridge returned EOF unexpectedly")
+            return json.loads(line)
+
+        def bridge_call(req_id: int, name: str, arguments: dict) -> tuple[dict, bool]:
+            resp = bridge_rpc({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            })
+            self.assertIn("result", resp, f"unexpected rpc response: {resp}")
+            res = resp["result"]
+            data = json.loads(res["content"][0]["text"])
+            return data, bool(res.get("isError", False))
+
+        init_resp = bridge_rpc({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": hub.PROTOCOL_VERSION_STREAMABLE,
+                "capabilities": {},
+                "clientInfo": {"name": "lan-test", "version": "1.0"},
+            },
+        })
+        self.assertIn("result", init_resp)
+
+        # 1. Readonly exec_cmd goes directly over LAN without Hub relay
+        ro_cmd = "whoami" if os.name == "nt" else "uname -s"
+        exec_data, exec_err = bridge_call(2, "exec_cmd", {"target": "lan-py", "cmd": ro_cmd})
+        self.assertFalse(exec_err, f"exec failed: {exec_data}")
+        self.assertTrue(exec_data["ok"])
+        self.assertEqual(exec_data.get("transport"), "lan_direct")
+
+        # 2. Switch Hub to readonly -> write ops via LAN direct MUST still be blocked by Hub authority
+        self.state.set_mode(readonly=True)
+        ro_write, ro_write_err = bridge_call(
+            3,
+            "upload_file",
+            {"target": "lan-py", "remote_path": str(tmp_dir / "blocked.txt"), "content": "nope"},
+        )
+        self.assertTrue(ro_write_err)
+        self.assertTrue(ro_write.get("readonly_blocked"))
+
+        ro_patch, ro_patch_err = bridge_call(
+            4,
+            "patch_file",
+            {"target": "lan-py", "remote_path": str(tmp_dir / "blocked.txt"), "old_text": "a", "new_text": "b"},
+        )
+        self.assertTrue(ro_patch_err)
+        self.assertTrue(ro_patch.get("readonly_blocked"))
+
+        # 3. Switch back to read-write -> upload_file, patch_file, read_file all traverse LAN direct
+        self.state.set_mode(readonly=False)
+        target_txt = tmp_dir / "lan_note.txt"
+        up_data, up_err = bridge_call(
+            5,
+            "upload_file",
+            {"target": "lan-py", "remote_path": str(target_txt), "content": "line1\nhello=world\n"},
+        )
+        self.assertFalse(up_err, f"upload_file failed: {up_data}")
+        self.assertEqual(up_data.get("transport"), "lan_direct")
+
+        patch_data, patch_err = bridge_call(
+            6,
+            "patch_file",
+            {"target": "lan-py", "remote_path": str(target_txt), "old_text": "hello=world", "new_text": "hello=lan_direct"},
+        )
+        self.assertFalse(patch_err, f"patch_file failed: {patch_data}")
+        self.assertEqual(patch_data.get("transport"), "lan_direct")
+
+        read_data, read_err = bridge_call(7, "read_file", {"target": "lan-py", "path": str(target_txt)})
+        self.assertFalse(read_err, f"read_file failed: {read_data}")
+        self.assertEqual(read_data.get("transport"), "lan_direct")
+        self.assertIn("hello=lan_direct", read_data.get("content", ""))
+
+        # 4. Zero-relay streaming upload_local_file & download_remote_file over LAN direct
+        src_bin = tmp_dir / "src_payload.bin"
+        dst_remote = tmp_dir / "remote_payload.bin"
+        dst_local = tmp_dir / "downloaded_payload.bin"
+        raw_blob = os.urandom(256 * 1024 + 137)
+        expected_sha = hashlib.sha256(raw_blob).hexdigest()
+        src_bin.write_bytes(raw_blob)
+
+        ul_data, ul_err = bridge_call(
+            8,
+            "upload_local_file",
+            {"target": "lan-py", "local_path": str(src_bin), "remote_path": str(dst_remote)},
+        )
+        self.assertFalse(ul_err, f"upload_local_file failed: {ul_data}")
+        self.assertEqual(ul_data.get("transport"), "lan_direct")
+        self.assertEqual(ul_data.get("sha256"), expected_sha)
+        self.assertEqual(dst_remote.read_bytes(), raw_blob)
+
+        dl_data, dl_err = bridge_call(
+            9,
+            "download_remote_file",
+            {"target": "lan-py", "remote_path": str(dst_remote), "local_path": str(dst_local)},
+        )
+        self.assertFalse(dl_err, f"download_remote_file failed: {dl_data}")
+        self.assertEqual(dl_data.get("transport"), "lan_direct")
+        self.assertEqual(dl_data.get("sha256"), expected_sha)
+        self.assertEqual(dst_local.read_bytes(), raw_blob)
+
+        # 5. Audit logs must be recorded on cloud Hub with transport=lan_direct
+        deadline = time.time() + 5.0
+        found_lan_audit = False
+        while time.time() < deadline:
+            logs_res = self.state.get_target_logs("lan-py", limit=50)
+            logs_list = logs_res.get("logs") or []
+            if any((item.get("request") or {}).get("transport") == "lan_direct" for item in logs_list):
+                found_lan_audit = True
+                break
+            time.sleep(0.1)
+        self.assertTrue(found_lan_audit, "expected LAN direct audit entry on Hub")
+
+        # 6. Node.js agent LAN direct verification if node is installed
+        if shutil.which("node"):
+            node_wd = tmp_dir / "ops-agent-lan-node"
+            node_wd.mkdir(parents=True)
+            node_proc = subprocess.Popen(
+                [
+                    "node",
+                    str(ROOT_DIR / "agents" / "agent.mjs"),
+                    "--hub",
+                    self.base_url,
+                    "--code",
+                    code,
+                    "--name",
+                    "lan-node",
+                    "--workdir",
+                    str(node_wd),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.spawned_procs.append(node_proc)
+            node_tgt = self._wait_for_target("lan-node")
+            self.assertTrue(node_tgt.get("direct_capable"))
+
+            node_exec, node_err = bridge_call(10, "exec_cmd", {"target": "lan-node", "cmd": ro_cmd})
+            self.assertFalse(node_err, f"node exec failed: {node_exec}")
+            self.assertEqual(node_exec.get("transport"), "lan_direct")
+
+        # 7. PowerShell agent LAN direct verification on Windows
+        if os.name == "nt":
+            ps_bin = shutil.which("powershell") or shutil.which("pwsh")
+            if ps_bin:
+                ps_code = self._tool_call("create_join_command", {"name": "lan-ps"})["data"]["code"]
+                ps_wd = tmp_dir / "ops-agent-lan-ps"
+                ps_wd.mkdir(parents=True)
+                ps_proc = subprocess.Popen(
+                    [
+                        ps_bin,
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(ROOT_DIR / "agents" / "agent.ps1"),
+                        "-Hub",
+                        self.base_url,
+                        "-Code",
+                        ps_code,
+                        "-Workdir",
+                        str(ps_wd),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                self.spawned_procs.append(ps_proc)
+                ps_tgt = self._wait_for_target("lan-ps")
+                self.assertTrue(ps_tgt.get("direct_capable"))
+
+                ps_exec, ps_err = bridge_call(11, "exec_cmd", {"target": "lan-ps", "cmd": "whoami"})
+                self.assertFalse(ps_err, f"ps exec failed: {ps_exec}")
+                self.assertEqual(ps_exec.get("transport"), "lan_direct")
+
+        # 8. Different-network target transparently falls back to cloud Hub relay
+        diff_code = self._tool_call("create_join_command", {"name": "remote-cloud"})["data"]["code"]
+        rem_wd = tmp_dir / "ops-agent-remote"
+        rem_wd.mkdir(parents=True)
+        rem_proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT_DIR / "agents" / "agent.py"),
+                "--hub",
+                self.base_url,
+                "--code",
+                diff_code,
+                "--workdir",
+                str(rem_wd),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.spawned_procs.append(rem_proc)
+        rem_tgt = self._wait_for_target("remote-cloud")
+        # Simulate target in a totally different public & private network
+        with self.state.lock:
+            ag_rem = self.state.agents[rem_tgt["agent_id"]]
+            ag_rem.remote_ip = "203.0.113.99"
+            ag_rem.lan_ips = ["10.250.250.9"]
+
+        fb_data, fb_err = bridge_call(12, "exec_cmd", {"target": "remote-cloud", "cmd": ro_cmd})
+        self.assertFalse(fb_err, f"fallback exec failed: {fb_data}")
+        self.assertTrue(fb_data["ok"])
+        self.assertIsNone(fb_data.get("transport"))
+
+        # Clean shutdown of bridge
+        assert bridge_proc.stdin is not None
+        bridge_proc.stdin.close()
+        bridge_proc.wait(timeout=5)
+
+        # 9. Verify compact (non-raw) mode preserves clean header while using LAN direct, and --no-lan-direct disables bypass
+        bridge_compact = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT_DIR / "mcp_stdio_bridge.py"),
+                "--url",
+                f"{self.base_url}/mcp",
+                "--token",
+                self.admin_token,
+                "--lan-direct",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        self.spawned_procs.append(bridge_compact)
+        assert bridge_compact.stdin is not None and bridge_compact.stdout is not None and bridge_compact.stderr is not None
+        bridge_compact.stdin.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "exec_cmd", "arguments": {"target": "lan-py", "cmd": ro_cmd}},
+        }) + "\n")
+        bridge_compact.stdin.flush()
+        compact_resp = json.loads(bridge_compact.stdout.readline())
+        compact_text = compact_resp["result"]["content"][0]["text"]
+        self.assertTrue(compact_text.startswith("[exec_cmd target=lan-py ok=true exit=0]"))
+        bridge_compact.stdin.close()
+        bridge_compact.wait(timeout=5)
+        compact_stderr = bridge_compact.stderr.read()
+        self.assertIn("LAN direct connected: target=lan-py", compact_stderr)
+
+        bridge_nolandirect = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT_DIR / "mcp_stdio_bridge.py"),
+                "--url",
+                f"{self.base_url}/mcp",
+                "--token",
+                self.admin_token,
+                "--raw",
+                "--no-lan-direct",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        self.spawned_procs.append(bridge_nolandirect)
+        assert bridge_nolandirect.stdin is not None and bridge_nolandirect.stdout is not None
+        bridge_nolandirect.stdin.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "exec_cmd", "arguments": {"target": "lan-py", "cmd": ro_cmd}},
+        }) + "\n")
+        bridge_nolandirect.stdin.flush()
+        no_lan_resp = json.loads(bridge_nolandirect.stdout.readline())
+        no_lan_data = json.loads(no_lan_resp["result"]["content"][0]["text"])
+        self.assertTrue(no_lan_data["ok"])
+        self.assertIsNone(no_lan_data.get("transport"))
+        bridge_nolandirect.stdin.close()
+        bridge_nolandirect.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

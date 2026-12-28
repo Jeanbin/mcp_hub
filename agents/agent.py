@@ -9,6 +9,7 @@ import getpass
 import gzip
 import hashlib
 import http.client
+import ipaddress
 import json
 import locale
 import os
@@ -20,6 +21,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -453,6 +455,7 @@ def _fetch_file(
     agent_id: str,
     agent_token: str,
     ssl_ctx: ssl.SSLContext | None = None,
+    api_prefix: str = "/api/agent",
 ) -> dict:
     remote_path = str(task.get("remote_path") or "").strip()
     file_id = str(task.get("file_id") or "").strip()
@@ -476,7 +479,7 @@ def _fetch_file(
         tmp_path = os.path.join(parent, tmp_name) if parent else tmp_name
 
         qs = urllib.parse.urlencode({"id": agent_id, "file_id": file_id, "token": dl_token})
-        url = f"{hub}/api/agent/file?{qs}"
+        url = f"{hub}{api_prefix}/file?{qs}"
         headers = {
             "User-Agent": USER_AGENT,
             "Authorization": f"Bearer {agent_token}",
@@ -532,6 +535,7 @@ def _push_file(
     agent_id: str,
     agent_token: str,
     ssl_ctx: ssl.SSLContext | None = None,
+    api_prefix: str = "/api/agent",
 ) -> dict:
     remote_path = str(task.get("remote_path") or "").strip()
     grant_id = str(task.get("grant_id") or "").strip()
@@ -560,7 +564,7 @@ def _push_file(
         }
 
     qs = urllib.parse.urlencode({"id": agent_id, "grant_id": grant_id, "token": up_token})
-    parsed = urllib.parse.urlparse(f"{hub}/api/agent/upload_file?{qs}")
+    parsed = urllib.parse.urlparse(f"{hub}{api_prefix}/upload_file?{qs}")
     if parsed.scheme == "https":
         conn: http.client.HTTPConnection = http.client.HTTPSConnection(
             parsed.hostname or "127.0.0.1",
@@ -632,6 +636,227 @@ def _push_file(
             pass
 
 
+def _is_loopback_hub(hub_url: str) -> bool:
+    host = (urllib.parse.urlparse(hub_url).hostname or "").strip().lower()
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _detect_lan_ips(hub_url: str = "") -> list[str]:
+    include_loopback = _is_loopback_hub(hub_url)
+    cgnat = ipaddress.IPv4Network("100.64.0.0/10")
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(ip_str: str) -> None:
+        raw = (ip_str or "").strip()
+        if not raw:
+            return
+        try:
+            addr = ipaddress.ip_address(raw)
+        except ValueError:
+            return
+        if not isinstance(addr, ipaddress.IPv4Address):
+            return
+        if addr.is_unspecified or addr.is_multicast or addr.is_link_local or addr.is_reserved:
+            return
+        if addr.is_loopback and not include_loopback:
+            return
+        if not addr.is_loopback and not (addr.is_private or addr in cgnat):
+            return
+        norm = str(addr)
+        if norm not in seen:
+            seen.add(norm)
+            found.append(norm)
+
+    for target_ip, target_port in (("8.8.8.8", 80), ("1.1.1.1", 80), ("10.255.255.255", 1), ("192.168.0.1", 1)):
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(0.2)
+            sock.connect((target_ip, target_port))
+            _add(sock.getsockname()[0])
+        except OSError:
+            pass
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            if info[4]:
+                _add(str(info[4][0]))
+    except OSError:
+        pass
+
+    if include_loopback:
+        _add("127.0.0.1")
+    return found[:8]
+
+
+def _execute_standard_task(
+    action: str,
+    task: dict,
+    base_url: str,
+    agent_id: str,
+    token: str,
+    ssl_ctx: ssl.SSLContext | None,
+    api_prefix: str = "/api/agent",
+) -> dict:
+    if action == "exec_cmd":
+        return _exec_cmd(task)
+    if action == "read_file":
+        return _read_file(task)
+    if action == "patch_file":
+        return _patch_file(task)
+    if action == "upload_file":
+        return _upload_file(task)
+    if action == "fetch_file":
+        return _fetch_file(task, base_url, agent_id, token, ssl_ctx, api_prefix=api_prefix)
+    if action == "push_file":
+        return _push_file(task, base_url, agent_id, token, ssl_ctx, api_prefix=api_prefix)
+    return {"ok": False, "error": f"unsupported action: {action}"}
+
+
+class _DirectChannelManager:
+    """Manages an optional LAN-direct polling thread alongside the primary Hub loop."""
+
+    def __init__(self, agent_id: str, ssl_ctx: ssl.SSLContext | None, on_activity) -> None:
+        self.agent_id = agent_id
+        self.ssl_ctx = ssl_ctx
+        self.on_activity = on_activity
+        self._lock = threading.Lock()
+        self._stop_event: threading.Event | None = None
+        self._thread: threading.Thread | None = None
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._stop_event is not None:
+                self._stop_event.set()
+            self._stop_event = None
+            self._thread = None
+
+    def connect(self, task: dict) -> dict:
+        raw_urls = task.get("direct_urls")
+        direct_token = str(task.get("direct_token") or "").strip()
+        try:
+            lease_s = max(30, min(1800, int(task.get("lease_seconds") or 300)))
+        except (TypeError, ValueError):
+            lease_s = 300
+        try:
+            probe_ms = max(300, min(5000, int(task.get("probe_timeout_ms") or 1200)))
+        except (TypeError, ValueError):
+            probe_ms = 1200
+
+        if not isinstance(raw_urls, list) or not raw_urls or not direct_token:
+            return {"ok": False, "error": "invalid connect_direct parameters"}
+
+        probe_timeout = max(0.3, probe_ms / 1000.0)
+        matched_url = ""
+        tried: list[str] = []
+        for item in raw_urls[:8]:
+            cand = str(item or "").strip().rstrip("/")
+            if not cand:
+                continue
+            tried.append(cand)
+            st, resp, _ = _http_json(
+                f"{cand}/api/direct/hello",
+                method="POST",
+                payload={"agent_id": self.agent_id},
+                token=direct_token,
+                timeout=probe_timeout,
+                ssl_ctx=self.ssl_ctx,
+            )
+            if st == 200 and isinstance(resp, dict) and resp.get("ok"):
+                matched_url = cand
+                break
+
+        if not matched_url:
+            return {"ok": False, "error": "direct_unreachable", "tried": tried}
+
+        stop_ev = threading.Event()
+        with self._lock:
+            if self._stop_event is not None:
+                self._stop_event.set()
+            self._stop_event = stop_ev
+            t = threading.Thread(
+                target=self._run_loop,
+                args=(matched_url, direct_token, lease_s, stop_ev),
+                daemon=True,
+            )
+            self._thread = t
+            t.start()
+
+        _log_line(f"LAN_DIRECT_CONNECTED url={matched_url} lease={lease_s}s")
+        return {"ok": True, "direct_url": matched_url}
+
+    def _run_loop(self, direct_url: str, direct_token: str, lease_s: int, stop_ev: threading.Event) -> None:
+        last_activity = time.monotonic()
+        consecutive_errors = 0
+        while not _STOP_REQUESTED and not stop_ev.is_set():
+            if lease_s > 0 and (time.monotonic() - last_activity) >= lease_s:
+                _log_line(f"LAN_DIRECT_IDLE_CLOSED url={direct_url}")
+                break
+            poll_status, poll_data, _ = _http_json(
+                f"{direct_url}/api/direct/poll?id={urllib.parse.quote(self.agent_id)}&wait=25",
+                method="GET",
+                token=direct_token,
+                timeout=35,
+                ssl_ctx=self.ssl_ctx,
+            )
+            if _STOP_REQUESTED or stop_ev.is_set():
+                break
+            if poll_status == 204:
+                consecutive_errors = 0
+                continue
+            if poll_status in (401, 410):
+                _log_line(f"LAN_DIRECT_CLOSED status={poll_status}")
+                break
+            if poll_status != 200 or not isinstance(poll_data, dict):
+                consecutive_errors += 1
+                if consecutive_errors >= 3:
+                    _log_line(f"LAN_DIRECT_LOST url={direct_url}")
+                    break
+                time.sleep(min(2.0, consecutive_errors * 0.5))
+                continue
+
+            consecutive_errors = 0
+            task = poll_data.get("task")
+            if not isinstance(task, dict):
+                continue
+            last_activity = time.monotonic()
+            self.on_activity()
+            task_id = str(task.get("task_id") or "")
+            action = str(task.get("action") or "")
+            if action == "direct_close":
+                _log_line("LAN_DIRECT_CLOSED_BY_BRIDGE")
+                break
+            result = _execute_standard_task(
+                action,
+                task,
+                direct_url,
+                self.agent_id,
+                direct_token,
+                self.ssl_ctx,
+                api_prefix="/api/direct",
+            )
+            _http_json(
+                f"{direct_url}/api/direct/result",
+                method="POST",
+                payload={"agent_id": self.agent_id, "task_id": task_id, "result": result},
+                token=direct_token,
+                timeout=20,
+                ssl_ctx=self.ssl_ctx,
+            )
+
+
 def _cleanup_workdir(workdir: str) -> None:
     if not workdir:
         return
@@ -697,6 +922,8 @@ def main(argv: list[str] | None = None) -> int:
         "runtime": f"python-{platform.python_version()}",
         "cwd": os.getcwd(),
         "user": user,
+        "lan_ips": _detect_lan_ips(hub),
+        "direct_capable": True,
     }
     if args.idle is not None:
         reg_payload["idle_minutes"] = args.idle
@@ -729,6 +956,12 @@ def main(argv: list[str] | None = None) -> int:
 
     last_task_at = time.monotonic()
     consecutive_errors = 0
+
+    def _touch_activity() -> None:
+        nonlocal last_task_at
+        last_task_at = time.monotonic()
+
+    direct_mgr = _DirectChannelManager(agent_id=agent_id, ssl_ctx=ssl_ctx, on_activity=_touch_activity)
 
     try:
         while not _STOP_REQUESTED:
@@ -768,6 +1001,7 @@ def main(argv: list[str] | None = None) -> int:
             action = str(task.get("action") or "")
 
             if action == "shutdown":
+                direct_mgr.stop()
                 _http_json(
                     f"{hub}/api/agent/result?proto=json",
                     method="POST",
@@ -778,20 +1012,21 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _log_line("SHUTDOWN_BY_HUB exiting")
                 break
-            elif action == "exec_cmd":
-                result = _exec_cmd(task)
-            elif action == "read_file":
-                result = _read_file(task)
-            elif action == "patch_file":
-                result = _patch_file(task)
-            elif action == "upload_file":
-                result = _upload_file(task)
-            elif action == "fetch_file":
-                result = _fetch_file(task, hub, agent_id, agent_token, ssl_ctx)
-            elif action == "push_file":
-                result = _push_file(task, hub, agent_id, agent_token, ssl_ctx)
+            elif action == "connect_direct":
+                result = direct_mgr.connect(task)
+            elif action == "direct_close":
+                direct_mgr.stop()
+                result = {"ok": True}
             else:
-                result = {"ok": False, "error": f"unsupported action: {action}"}
+                result = _execute_standard_task(
+                    action,
+                    task,
+                    hub,
+                    agent_id,
+                    agent_token,
+                    ssl_ctx,
+                    api_prefix="/api/agent",
+                )
 
             _http_json(
                 f"{hub}/api/agent/result?proto=json",
@@ -802,6 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
                 ssl_ctx=ssl_ctx,
             )
     finally:
+        direct_mgr.stop()
         _cleanup_workdir(args.workdir)
 
     return 0

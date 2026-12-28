@@ -205,6 +205,13 @@ docker compose -f deploy/docker-compose.cf-tunnel.yml --profile quick up -d ops-
 
 > **Important**: Configure only **one** connection method in your client (do not mount both `ops-hub-http` and `ops-hub-stdio` at the same time, or tool schemas will consume double context).
 > **Bridge options**: `--spill-bytes <N>` (override auto-spill threshold; `0` disables; defaults: `exec_cmd` 6KB / `read_file` 10KB), `--tools-profile core|full` (`core` exposes only the 9 high-frequency ops tools to further reduce per-turn schema overhead), `--output-dir <DIR>`, `--download-dir <DIR>`, `--all-tools` (include `push_staged_file`), `--raw` (pass Hub JSON through untouched).
+>
+> **LAN Direct Bypass (enabled by default)**: Keep `hub.py` on a fixed cloud server while automatically bypassing relay traffic for same-network targets (same egress public IP, same `/24` private subnet, or configured `--lan-direct-subnets`). The Hub brokers a reverse LAN connection from the agent (Python / Node / PowerShell) directly to the local Bridge so `exec_cmd`, `read_file`, `patch_file`, `upload_file`, and streaming `upload_local_file` / `download_remote_file` run over local Gigabit LAN (recorded as `lan_direct` in Hub audit logs and Bridge stderr) while preserving Hub-authoritative readonly/profile-guard enforcement and async audit logging. Non-LAN or unreachable targets fall back transparently to the cloud Hub.
+> - LAN-direct Bridge flags: `--lan-direct-port 18787` (fixed local port for firewall rules), `--lan-direct-host <LAN_IP>` (explicit local IPv4), `--lan-direct-subnets "10.0.0.0/8,172.16.0.0/12"` (routable private CIDRs), `--no-lan-direct` (disable bypass).
+> - Windows one-time firewall allow rule (Administrator PowerShell):
+>   ```powershell
+>   New-NetFirewallRule -DisplayName "Ops MCP Bridge LAN Direct" -Direction Inbound -Protocol TCP -LocalPort 18787 -Action Allow -Profile Private,Domain
+>   ```
 
 ---
 

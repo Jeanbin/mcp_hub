@@ -2616,6 +2616,193 @@ def apply_release_update(
     }
 
 
+def _is_loopback_ip(ip_str: str) -> bool:
+    raw = (ip_str or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("::ffff:"):
+        raw = raw[7:]
+    try:
+        return ipaddress.ip_address(raw).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_lan_ipv4(addr: ipaddress.IPv4Address, allow_loopback: bool = False) -> bool:
+    if addr.is_unspecified or addr.is_multicast or addr.is_link_local or addr.is_reserved:
+        return False
+    if addr.is_loopback:
+        return allow_loopback
+    # RFC1918 private networks or RFC6598 CGNAT / Tailscale / EasyTier virtual LAN (100.64.0.0/10)
+    if addr.is_private:
+        return True
+    cgnat = ipaddress.IPv4Network("100.64.0.0/10")
+    return addr in cgnat
+
+
+def _sanitize_lan_ips(raw_ips: Any, allow_loopback: bool = False, max_items: int = 8) -> list[str]:
+    if isinstance(raw_ips, str):
+        items = [s.strip() for s in raw_ips.split(",") if s.strip()]
+    elif isinstance(raw_ips, (list, tuple)):
+        items = [str(s).strip() for s in raw_ips if s is not None and str(s).strip()]
+    else:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if item.startswith("::ffff:"):
+            item = item[7:]
+        try:
+            addr = ipaddress.ip_address(item)
+        except ValueError:
+            continue
+        if not isinstance(addr, ipaddress.IPv4Address):
+            continue
+        if not _is_lan_ipv4(addr, allow_loopback=allow_loopback):
+            continue
+        norm = str(addr)
+        if norm not in seen:
+            seen.add(norm)
+            result.append(norm)
+            if len(result) >= max_items:
+                break
+    return result
+
+
+def _sanitize_direct_urls(raw_urls: Any, allow_loopback: bool = False, max_items: int = 8) -> list[str]:
+    if not isinstance(raw_urls, (list, tuple)):
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_urls:
+        raw = str(item or "").strip().rstrip("/")
+        if not raw:
+            continue
+        try:
+            parsed = urlparse(raw)
+        except Exception:
+            continue
+        if parsed.scheme not in ("http", "https"):
+            continue
+        host = (parsed.hostname or "").strip()
+        port = parsed.port
+        if not host or port is None or port < 1 or port > 65535:
+            continue
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            continue
+        if not isinstance(addr, ipaddress.IPv4Address):
+            continue
+        if not _is_lan_ipv4(addr, allow_loopback=allow_loopback):
+            continue
+        norm = f"{parsed.scheme}://{addr}:{port}"
+        if norm not in seen:
+            seen.add(norm)
+            result.append(norm)
+            if len(result) >= max_items:
+                break
+    return result
+
+
+def _normalize_remote_ip(ip_str: str) -> str:
+    raw = (ip_str or "").strip()
+    if raw.startswith("::ffff:"):
+        raw = raw[7:]
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError:
+        return raw
+
+
+def _is_same_network(
+    bridge_remote_ip: str,
+    bridge_lan_ips: list[str],
+    agent_remote_ip: str,
+    agent_lan_ips: list[str],
+    extra_subnets: list[str] | None = None,
+) -> tuple[bool, str]:
+    b_rem = _normalize_remote_ip(bridge_remote_ip)
+    a_rem = _normalize_remote_ip(agent_remote_ip)
+    if b_rem and a_rem and b_rem == a_rem:
+        if _is_loopback_ip(b_rem):
+            return True, "local_loopback"
+        return True, "same_public_ip"
+
+    b_addrs: list[ipaddress.IPv4Address] = []
+    for ip_s in bridge_lan_ips:
+        try:
+            ip_obj = ipaddress.ip_address(ip_s)
+            if isinstance(ip_obj, ipaddress.IPv4Address) and not ip_obj.is_loopback:
+                b_addrs.append(ip_obj)
+        except ValueError:
+            continue
+
+    a_addrs: list[ipaddress.IPv4Address] = []
+    for ip_s in agent_lan_ips:
+        try:
+            ip_obj = ipaddress.ip_address(ip_s)
+            if isinstance(ip_obj, ipaddress.IPv4Address) and not ip_obj.is_loopback:
+                a_addrs.append(ip_obj)
+        except ValueError:
+            continue
+
+    for b_ip in b_addrs:
+        b_net24 = ipaddress.IPv4Network(f"{b_ip}/24", strict=False)
+        for a_ip in a_addrs:
+            if a_ip in b_net24:
+                return True, "same_lan_subnet"
+
+    if extra_subnets:
+        for cidr in extra_subnets:
+            raw_cidr = str(cidr or "").strip()
+            if not raw_cidr:
+                continue
+            try:
+                net = ipaddress.ip_network(raw_cidr, strict=False)
+            except ValueError:
+                continue
+            if not isinstance(net, ipaddress.IPv4Network):
+                continue
+            if any(b_ip in net for b_ip in b_addrs) and any(a_ip in net for a_ip in a_addrs):
+                return True, "configured_subnet"
+
+    return False, "different_network"
+
+
+def _sort_direct_urls_for_agent(direct_urls: list[str], agent_lan_ips: list[str]) -> list[str]:
+    agent_addrs: list[ipaddress.IPv4Address] = []
+    for ip_s in agent_lan_ips:
+        try:
+            ip_obj = ipaddress.ip_address(ip_s)
+            if isinstance(ip_obj, ipaddress.IPv4Address):
+                agent_addrs.append(ip_obj)
+        except ValueError:
+            continue
+    if not agent_addrs:
+        return list(direct_urls)
+
+    def _score(url_str: str) -> tuple[int, int]:
+        try:
+            host = urlparse(url_str).hostname or ""
+            addr = ipaddress.ip_address(host)
+            if not isinstance(addr, ipaddress.IPv4Address):
+                return (3, 0)
+            for a_ip in agent_addrs:
+                if addr in ipaddress.IPv4Network(f"{a_ip}/24", strict=False):
+                    return (0, 0)
+            for a_ip in agent_addrs:
+                if addr in ipaddress.IPv4Network(f"{a_ip}/16", strict=False):
+                    return (1, 0)
+            return (2, 0)
+        except ValueError:
+            return (3, 0)
+
+    indexed = list(enumerate(direct_urls))
+    indexed.sort(key=lambda item: (_score(item[1])[0], item[0]))
+    return [u for _, u in indexed]
+
+
 class AgentRecord:
     """In-memory state for a connected remote target agent."""
 
@@ -2640,6 +2827,8 @@ class AgentRecord:
         last_poll_at: float | None = None,
         last_seen_at: float | None = None,
         last_task_at: float | None = None,
+        lan_ips: list[str] | None = None,
+        direct_capable: bool = False,
     ) -> None:
         self.agent_id = agent_id
         self.name = name
@@ -2654,6 +2843,8 @@ class AgentRecord:
         self.cwd = cwd
         self.user = user
         self.remote_ip = remote_ip
+        self.lan_ips = _sanitize_lan_ips(lan_ips or [], allow_loopback=_is_loopback_ip(remote_ip))
+        self.direct_capable = bool(direct_capable)
         self.idle_minutes = idle_minutes
         self.join_code = (join_code or "").strip()
         self.join_key_hash = (join_key_hash or "").strip()
@@ -2701,6 +2892,8 @@ class AgentRecord:
             "user": self.user,
             "cwd": self.cwd,
             "remote_ip": self.remote_ip,
+            "lan_ips": list(self.lan_ips),
+            "direct_capable": self.direct_capable,
             "idle_minutes": self.idle_minutes,
             "idle_remaining_seconds": idle_remaining,
             "idle_expires_at": idle_expires_at,
@@ -3061,6 +3254,8 @@ class HubState:
                     last_poll_at=0.0,
                     last_seen_at=seen_at,
                     last_task_at=task_at,
+                    lan_ips=item.get("lan_ips") if isinstance(item.get("lan_ips"), list) else [],
+                    direct_capable=bool(item.get("direct_capable", False)),
                 )
                 seen_ids.add(agent_id)
                 loaded.append(rec)
@@ -3104,6 +3299,8 @@ class HubState:
                 "cwd": ag.cwd,
                 "user": ag.user,
                 "remote_ip": ag.remote_ip,
+                "lan_ips": list(ag.lan_ips),
+                "direct_capable": ag.direct_capable,
                 "idle_minutes": ag.idle_minutes,
                 "join_code": ag.join_code,
                 "join_key_hash": ag.join_key_hash,
@@ -4075,6 +4272,8 @@ class HubState:
         user: str,
         remote_ip: str,
         idle_minutes: int | None = None,
+        lan_ips: list[str] | None = None,
+        direct_capable: bool = False,
     ) -> tuple[AgentRecord | None, str | None]:
         code = (code or "").strip()
         if not code:
@@ -4133,6 +4332,8 @@ class HubState:
                 join_code=join_code_ref,
                 join_key_hash=join_key_hash,
                 persistent=is_persistent,
+                lan_ips=lan_ips,
+                direct_capable=direct_capable,
             )
             self.agents[agent_id] = rec
             if rec.persistent:
@@ -7304,6 +7505,18 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             self._handle_admin_upload_stream(qs)
             return
 
+        if path == "/api/admin/direct/negotiate":
+            self._handle_admin_direct_negotiate()
+            return
+
+        if path == "/api/admin/direct/authorize":
+            self._handle_admin_direct_authorize()
+            return
+
+        if path == "/api/admin/direct/audit":
+            self._handle_admin_direct_audit()
+            return
+
         if path == "/mcp":
             self._handle_mcp_post(qs)
             return
@@ -7946,6 +8159,346 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
         finally:
             self.state.delete_staged_file(file_id)
 
+    def _handle_admin_direct_negotiate(self) -> None:
+        data = self._read_admin_json()
+        if data is None:
+            return
+
+        target = str(data.get("target") or "").strip()
+        bridge_id = str(data.get("bridge_id") or "").strip()[:64]
+        direct_token = str(data.get("direct_token") or "").strip()
+        try:
+            lease_seconds = max(30, min(1800, int(data.get("lease_seconds") or 300)))
+        except (TypeError, ValueError):
+            lease_seconds = 300
+        try:
+            probe_timeout_ms = max(300, min(5000, int(data.get("probe_timeout_ms") or 1200)))
+        except (TypeError, ValueError):
+            probe_timeout_ms = 1200
+        raw_extra = data.get("extra_subnets")
+        extra_subnets = [str(x).strip() for x in raw_extra] if isinstance(raw_extra, list) else []
+
+        ag, err = self.state.resolve_target(target)
+        if err or ag is None:
+            self._send_json(400, {"ok": False, "eligible": False, "connected": False, "error": err or "target not found"})
+            return
+
+        if not ag.direct_capable:
+            self._send_json(200, {
+                "ok": True,
+                "eligible": False,
+                "connected": False,
+                "reason": "agent_not_capable",
+                "target": ag.name,
+                "agent_id": ag.agent_id,
+            })
+            return
+
+        bridge_remote_ip = self._client_ip()
+        both_loopback = _is_loopback_ip(bridge_remote_ip) and _is_loopback_ip(ag.remote_ip)
+        direct_urls = _sanitize_direct_urls(data.get("direct_urls"), allow_loopback=both_loopback)
+        bridge_lan_ips = _sanitize_lan_ips(data.get("bridge_lan_ips"), allow_loopback=both_loopback)
+        if not bridge_lan_ips and direct_urls:
+            extracted_hosts = [urlparse(u).hostname or "" for u in direct_urls]
+            bridge_lan_ips = _sanitize_lan_ips(extracted_hosts, allow_loopback=both_loopback)
+
+        same_net, match_reason = _is_same_network(
+            bridge_remote_ip=bridge_remote_ip,
+            bridge_lan_ips=bridge_lan_ips,
+            agent_remote_ip=ag.remote_ip,
+            agent_lan_ips=ag.lan_ips,
+            extra_subnets=extra_subnets,
+        )
+        if not same_net:
+            self._send_json(200, {
+                "ok": True,
+                "eligible": False,
+                "connected": False,
+                "reason": match_reason,
+                "target": ag.name,
+                "agent_id": ag.agent_id,
+            })
+            return
+
+        if not direct_urls or len(direct_token) < 16:
+            self._send_json(200, {
+                "ok": True,
+                "eligible": False,
+                "connected": False,
+                "reason": "invalid_direct_endpoints",
+                "target": ag.name,
+                "agent_id": ag.agent_id,
+            })
+            return
+
+        sorted_urls = _sort_direct_urls_for_agent(direct_urls, ag.lan_ips)
+        wait_timeout = min(15.0, max(4.0, len(sorted_urls) * (probe_timeout_ms / 1000.0) + 3.0))
+        res = self.state.dispatch_task(
+            ag,
+            "connect_direct",
+            {
+                "bridge_id": bridge_id,
+                "direct_urls": sorted_urls,
+                "direct_token": direct_token,
+                "lease_seconds": lease_seconds,
+                "probe_timeout_ms": probe_timeout_ms,
+            },
+            wait_timeout=wait_timeout,
+        )
+        if res.get("ok"):
+            self._send_json(200, {
+                "ok": True,
+                "eligible": True,
+                "connected": True,
+                "target": ag.name,
+                "agent_id": ag.agent_id,
+                "hostname": ag.hostname,
+                "os": ag.os_info,
+                "runtime": ag.runtime,
+                "direct_url": str(res.get("direct_url") or ""),
+                "match_reason": match_reason,
+                "readonly": self.state.readonly,
+            })
+            return
+
+        self._send_json(200, {
+            "ok": True,
+            "eligible": True,
+            "connected": False,
+            "reason": str(res.get("error") or "direct_unreachable"),
+            "target": ag.name,
+            "agent_id": ag.agent_id,
+            "match_reason": match_reason,
+        })
+
+    def _handle_admin_direct_authorize(self) -> None:
+        data = self._read_admin_json()
+        if data is None:
+            return
+
+        t0 = time.time()
+        action = str(data.get("action") or "").strip()
+        target = str(data.get("target") or "").strip()
+        agent_id = str(data.get("agent_id") or "").strip()
+        mcp_sid = str(data.get("session_id") or "").strip() or (self.headers.get("Mcp-Session-Id") or "").strip()
+        op_source = (self.headers.get("X-Ops-Source") or "").strip().lower() or "mcp"
+
+        ag: AgentRecord | None = None
+        err: str | None = None
+        if agent_id:
+            with self.state.lock:
+                cand = self.state.agents.get(agent_id)
+                if cand is not None and not cand.disconnected and cand.is_online(self.state.offline_after):
+                    ag = cand
+        if ag is None and target:
+            ag, err = self.state.resolve_target(target)
+        if ag is None:
+            self._send_json(200, {
+                "ok": False,
+                "allowed": False,
+                "error_payload": {"ok": False, "error": err or "target is offline or not found"},
+            })
+            return
+
+        hk = compute_profile_key(ag.hostname, ag.name)
+
+        if action == "exec_cmd":
+            cmd = str(data.get("cmd") or "")
+            cwd = str(data.get("cwd") or "")
+            req_meta = {"cmd": cmd, "cwd": cwd, "transport": "lan_direct"}
+            deny_reason = validate_command(cmd)
+            if deny_reason:
+                self.state.record_target_log(
+                    host_key=hk,
+                    target=ag.name,
+                    agent_id=ag.agent_id,
+                    source=op_source,
+                    action="exec_cmd",
+                    ok=False,
+                    status="denied",
+                    duration_ms=int((time.time() - t0) * 1000),
+                    request=req_meta,
+                    response={"error": deny_reason},
+                )
+                self._send_json(200, {
+                    "ok": True,
+                    "allowed": False,
+                    "error_payload": {"ok": False, "error": deny_reason},
+                })
+                return
+
+            ro_reason = validate_readonly_command(cmd, target_os=ag.os_info)
+            if self.state.readonly and ro_reason:
+                ro_err = f"[READONLY MODE] {ro_reason}. Switch Hub to read-write mode in Web Console to run write commands."
+                self.state.record_target_log(
+                    host_key=hk,
+                    target=ag.name,
+                    agent_id=ag.agent_id,
+                    source=op_source,
+                    action="exec_cmd",
+                    ok=False,
+                    status="readonly_blocked",
+                    duration_ms=int((time.time() - t0) * 1000),
+                    request=req_meta,
+                    response={"error": ro_err},
+                )
+                self._send_json(200, {
+                    "ok": True,
+                    "allowed": False,
+                    "error_payload": {"ok": False, "readonly_blocked": True, "error": ro_err},
+                })
+                return
+
+            if ro_reason is not None:
+                guard_err = _check_profile_guard(self.state, ag, mcp_sid, op_source, "exec_cmd")
+                if guard_err is not None:
+                    self.state.record_target_log(
+                        host_key=hk,
+                        target=ag.name,
+                        agent_id=ag.agent_id,
+                        source=op_source,
+                        action="exec_cmd",
+                        ok=False,
+                        status="profile_guard_blocked",
+                        duration_ms=int((time.time() - t0) * 1000),
+                        request=req_meta,
+                        response={"error": guard_err["error"]},
+                    )
+                    self._send_json(200, {
+                        "ok": True,
+                        "allowed": False,
+                        "error_payload": guard_err,
+                    })
+                    return
+
+        elif action in ("patch_file", "upload_file", "upload_local_file"):
+            remote_path = str(data.get("remote_path") or "").strip()
+            req_meta = {"remote_path": remote_path, "transport": "lan_direct"}
+            if self.state.readonly:
+                if action == "patch_file":
+                    ro_err = "[READONLY MODE] patch_file is disabled while Hub is in readonly mode. Switch Hub to read-write mode in Web Console first."
+                elif action == "upload_file":
+                    ro_err = "[READONLY MODE] upload_file is disabled while Hub is in readonly mode. Switch Hub to read-write mode in Web Console first."
+                else:
+                    ro_err = "[READONLY MODE] file upload is disabled while Hub is in readonly mode. Switch Hub to read-write mode in Web Console first."
+                self.state.record_target_log(
+                    host_key=hk,
+                    target=ag.name,
+                    agent_id=ag.agent_id,
+                    source=op_source,
+                    action=action,
+                    ok=False,
+                    status="readonly_blocked",
+                    duration_ms=int((time.time() - t0) * 1000),
+                    request=req_meta,
+                    response={"error": ro_err},
+                )
+                self._send_json(200, {
+                    "ok": True,
+                    "allowed": False,
+                    "error_payload": {"ok": False, "readonly_blocked": True, "error": ro_err},
+                })
+                return
+
+            guard_err = _check_profile_guard(self.state, ag, mcp_sid, op_source, action)
+            if guard_err is not None:
+                self.state.record_target_log(
+                    host_key=hk,
+                    target=ag.name,
+                    agent_id=ag.agent_id,
+                    source=op_source,
+                    action=action,
+                    ok=False,
+                    status="profile_guard_blocked",
+                    duration_ms=int((time.time() - t0) * 1000),
+                    request=req_meta,
+                    response={"error": guard_err["error"]},
+                )
+                self._send_json(200, {
+                    "ok": True,
+                    "allowed": False,
+                    "error_payload": guard_err,
+                })
+                return
+
+        elif action not in ("read_file", "download_remote_file"):
+            self._send_json(400, {"ok": False, "allowed": False, "error": f"unsupported action: {action}"})
+            return
+
+        self._send_json(200, {
+            "ok": True,
+            "allowed": True,
+            "target": ag.name,
+            "agent_id": ag.agent_id,
+            "os": ag.os_info,
+            "readonly": self.state.readonly,
+        })
+
+    def _handle_admin_direct_audit(self) -> None:
+        data = self._read_admin_json()
+        if data is None:
+            return
+
+        agent_id = str(data.get("agent_id") or "").strip()
+        target = str(data.get("target") or "").strip()
+        action = str(data.get("action") or "").strip() or "direct_op"
+        ok_flag = bool(data.get("ok", False))
+        status_str = str(data.get("status") or ("ok" if ok_flag else "error")).strip()
+        try:
+            duration_ms = max(0, int(data.get("duration_ms") or 0))
+        except (TypeError, ValueError):
+            duration_ms = 0
+        mcp_sid = str(data.get("session_id") or "").strip() or (self.headers.get("Mcp-Session-Id") or "").strip()
+        op_source = (self.headers.get("X-Ops-Source") or "").strip().lower() or "mcp"
+
+        ag: AgentRecord | None = None
+        if agent_id:
+            with self.state.lock:
+                ag = self.state.agents.get(agent_id)
+        if ag is None and target:
+            ag, _ = self.state.resolve_target(target)
+        if ag is None:
+            self._send_json(200, {"ok": True, "recorded": False})
+            return
+
+        with self.state.lock:
+            ag.last_task_at = time.time()
+
+        hk = compute_profile_key(ag.hostname, ag.name)
+        raw_req = data.get("request")
+        req_dict = dict(raw_req) if isinstance(raw_req, dict) else {}
+        req_dict["transport"] = "lan_direct"
+
+        raw_resp = data.get("response")
+        resp_dict: dict[str, Any] = {}
+        if isinstance(raw_resp, dict):
+            for k, v in raw_resp.items():
+                if isinstance(v, str) and k in ("stdout", "stderr", "content", "error"):
+                    resp_dict[k] = _truncate_audit_text(v)
+                else:
+                    resp_dict[k] = v
+
+        self.state.record_target_log(
+            host_key=hk,
+            target=ag.name,
+            agent_id=ag.agent_id,
+            source=op_source,
+            action=action,
+            ok=ok_flag,
+            status=status_str,
+            duration_ms=duration_ms,
+            request=req_dict,
+            response=resp_dict,
+        )
+
+        out: dict[str, Any] = {"ok": True, "recorded": True}
+        if action == "exec_cmd" and op_source == "mcp" and ok_flag and not self.state.has_target_profile(hk):
+            if self.state.mark_session_profile_hinted(mcp_sid, hk):
+                out["profile_hint"] = (
+                    "No profile saved for this target yet; call upsert_target_profile once you discover key paths, process manager, or restart rules."
+                )
+        self._send_json(200, out)
+
     def _handle_agent_register(self, qs: dict[str, list[str]]) -> None:
         proto = (qs.get("proto") or ["json"])[0].strip().lower()
         try:
@@ -7966,6 +8519,8 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             user = kv.get("user", "")
             idle_raw = kv.get("idle_minutes", "").strip()
             idle_minutes = int(idle_raw) if idle_raw.isdigit() else None
+            lan_ips_raw: Any = kv.get("lan_ips", "")
+            direct_capable = _parse_bool_value(kv.get("direct_capable", False))
         else:
             try:
                 data = json.loads(body.decode("utf-8")) if body else {}
@@ -7985,7 +8540,10 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
                 idle_minutes = _parse_optional_int(idle_val)
             except (TypeError, ValueError):
                 idle_minutes = None
+            lan_ips_raw = data.get("lan_ips")
+            direct_capable = _parse_bool_value(data.get("direct_capable", False))
 
+        client_ip = self._client_ip()
         rec, err = self.state.register_agent(
             code=code,
             hostname=hostname,
@@ -7995,8 +8553,10 @@ class HubHTTPHandler(BaseHTTPRequestHandler):
             runtime=runtime,
             cwd=cwd,
             user=user,
-            remote_ip=self._client_ip(),
+            remote_ip=client_ip,
             idle_minutes=idle_minutes,
+            lan_ips=_sanitize_lan_ips(lan_ips_raw, allow_loopback=_is_loopback_ip(client_ip)),
+            direct_capable=direct_capable,
         )
         if err or rec is None:
             if proto == "line":
