@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency outbound remote agent (Python 3.7+ stdlib)."""
-
-from __future__ import annotations
+"""Zero-dependency outbound remote agent (Python 3.6+ stdlib)."""
 
 import argparse
 import base64
@@ -23,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import List, Optional, Set, Tuple
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,17 +66,17 @@ def _extract_error_message(resp: object, raw_err: str) -> str:
 def _http_json(
     url: str,
     method: str = "GET",
-    payload: dict | None = None,
+    payload: Optional[dict] = None,
     token: str = "",
-    timeout: int = 35,
-    ssl_ctx: ssl.SSLContext | None = None,
-) -> tuple[int, dict | None, str]:
+    timeout: float = 35,
+    ssl_ctx: Optional[ssl.SSLContext] = None,
+) -> Tuple[int, Optional[dict], str]:
     headers = {
         "Accept": "application/json",
         "Accept-Encoding": "gzip",
         "User-Agent": USER_AGENT,
     }
-    data: bytes | None = None
+    data: Optional[bytes] = None
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
@@ -127,7 +126,7 @@ def _decode_bytes(data: bytes) -> str:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         if os.name == "nt":
-            seen: set[str] = set()
+            seen: Set[str] = set()
             for enc in ("mbcs", locale.getpreferredencoding(False), "gb18030"):
                 if not enc:
                     continue
@@ -142,7 +141,7 @@ def _decode_bytes(data: bytes) -> str:
         return data.decode("utf-8", errors="replace")
 
 
-def _truncate_bytes(data: bytes, max_bytes: int) -> tuple[str, bool]:
+def _truncate_bytes(data: bytes, max_bytes: int) -> Tuple[str, bool]:
     if len(data) <= max_bytes:
         return _decode_bytes(data), False
     chunk = data[:max_bytes]
@@ -165,7 +164,7 @@ def _find_powershell_bin() -> str:
     return "powershell.exe"
 
 
-def _build_windows_shell_cmd(cmd: str) -> list[str]:
+def _build_windows_shell_cmd(cmd: str) -> List[str]:
     wrapped = "\n".join([
         "try { [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}",
         "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}",
@@ -189,7 +188,7 @@ def _build_windows_shell_cmd(cmd: str) -> list[str]:
     ]
 
 
-def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+def _kill_process_tree(proc: subprocess.Popen) -> None:
     if os.name == "nt":
         try:
             subprocess.run(
@@ -209,7 +208,7 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
-def _filter_text_lines(text: str, grep_text: str, tail_lines: int | None) -> str:
+def _filter_text_lines(text: str, grep_text: str, tail_lines: Optional[int]) -> str:
     if not text or (not grep_text and tail_lines is None):
         return text
     lines = text.splitlines(keepends=True)
@@ -226,7 +225,7 @@ def _exec_cmd(task: dict) -> dict:
     max_bytes = max(512, min(262144, int(task.get("max_bytes", 32768))))
     cwd = str(task.get("cwd") or "").strip() or None
     grep_text = str(task.get("grep") or "")
-    tail_lines: int | None = None
+    tail_lines: Optional[int] = None
     if task.get("tail_lines") is not None:
         try:
             tail_lines = max(1, min(5000, int(task["tail_lines"])))
@@ -246,7 +245,7 @@ def _exec_cmd(task: dict) -> dict:
     if os.name == "nt":
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-    proc: subprocess.Popen[bytes] | None = None
+    proc: Optional[subprocess.Popen] = None
     try:
         proc = subprocess.Popen(shell_cmd, **popen_kwargs)
         stdout_bytes, stderr_bytes = proc.communicate(timeout=timeout_s)
@@ -454,7 +453,7 @@ def _fetch_file(
     hub: str,
     agent_id: str,
     agent_token: str,
-    ssl_ctx: ssl.SSLContext | None = None,
+    ssl_ctx: Optional[ssl.SSLContext] = None,
     api_prefix: str = "/api/agent",
 ) -> dict:
     remote_path = str(task.get("remote_path") or "").strip()
@@ -534,7 +533,7 @@ def _push_file(
     hub: str,
     agent_id: str,
     agent_token: str,
-    ssl_ctx: ssl.SSLContext | None = None,
+    ssl_ctx: Optional[ssl.SSLContext] = None,
     api_prefix: str = "/api/agent",
 ) -> dict:
     remote_path = str(task.get("remote_path") or "").strip()
@@ -646,11 +645,11 @@ def _is_loopback_hub(hub_url: str) -> bool:
         return False
 
 
-def _detect_lan_ips(hub_url: str = "") -> list[str]:
+def _detect_lan_ips(hub_url: str = "") -> List[str]:
     include_loopback = _is_loopback_hub(hub_url)
     cgnat = ipaddress.IPv4Network("100.64.0.0/10")
-    found: list[str] = []
-    seen: set[str] = set()
+    found: List[str] = []
+    seen: Set[str] = set()
 
     def _add(ip_str: str) -> None:
         raw = (ip_str or "").strip()
@@ -707,7 +706,7 @@ def _execute_standard_task(
     base_url: str,
     agent_id: str,
     token: str,
-    ssl_ctx: ssl.SSLContext | None,
+    ssl_ctx: Optional[ssl.SSLContext],
     api_prefix: str = "/api/agent",
 ) -> dict:
     if action == "exec_cmd":
@@ -728,13 +727,13 @@ def _execute_standard_task(
 class _DirectChannelManager:
     """Manages an optional LAN-direct polling thread alongside the primary Hub loop."""
 
-    def __init__(self, agent_id: str, ssl_ctx: ssl.SSLContext | None, on_activity) -> None:
+    def __init__(self, agent_id: str, ssl_ctx: Optional[ssl.SSLContext], on_activity) -> None:
         self.agent_id = agent_id
         self.ssl_ctx = ssl_ctx
         self.on_activity = on_activity
         self._lock = threading.Lock()
-        self._stop_event: threading.Event | None = None
-        self._thread: threading.Thread | None = None
+        self._stop_event: Optional[threading.Event] = None
+        self._thread: Optional[threading.Thread] = None
 
     def stop(self) -> None:
         with self._lock:
@@ -760,7 +759,7 @@ class _DirectChannelManager:
 
         probe_timeout = max(0.3, probe_ms / 1000.0)
         matched_url = ""
-        tried: list[str] = []
+        tried: List[str] = []
         for item in raw_urls[:8]:
             cand = str(item or "").strip().rstrip("/")
             if not cand:
@@ -878,7 +877,7 @@ def _cleanup_workdir(workdir: str) -> None:
         pass
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:

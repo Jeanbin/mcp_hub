@@ -60,7 +60,7 @@ download_file() {
 check_py() {
   _bin="$1"
   command -v "$_bin" >/dev/null 2>&1 || return 1
-  "$_bin" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)' >/dev/null 2>&1
+  "$_bin" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 6) else 1)' >/dev/null 2>&1
 }
 
 check_node() {
@@ -69,8 +69,7 @@ check_node() {
 }
 
 WORKDIR="/tmp/ops-agent-$$"
-mkdir -p "$WORKDIR"
-chmod 700 "$WORKDIR" 2>/dev/null || true
+(umask 077 && mkdir -p "$WORKDIR")
 
 RUNTIME=""
 AGENT_FILE=""
@@ -93,7 +92,7 @@ elif command -v base64 >/dev/null 2>&1; then
   AGENT_FILE="agent.sh"
   RUNNER="/bin/sh"
 else
-  echo "[ops-agent] Error: no supported runtime (python3>=3.7, node>=14, or sh+base64)." >&2
+  echo "[ops-agent] Error: no supported runtime (python3>=3.6, node>=14, or sh+base64)." >&2
   rm -rf "$WORKDIR"
   exit 1
 fi
@@ -104,7 +103,6 @@ if ! download_file "${HUB}/dl/${AGENT_FILE}" "$AGENT_PATH"; then
   rm -rf "$WORKDIR"
   exit 1
 fi
-chmod 700 "$AGENT_PATH" 2>/dev/null || true
 
 set -- --hub "$HUB" --code "$CODE" --workdir "$WORKDIR"
 if [ -n "$IDLE" ]; then

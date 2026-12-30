@@ -13,7 +13,7 @@ mcp_hub/
 ├── agents/
 │   ├── join.sh                # Linux one-line join bootstrapper (auto-selects python3/node/sh)
 │   ├── join.ps1               # Windows one-line join bootstrapper (auto-selects python/node/powershell)
-│   ├── agent.py               # Python 3.7+ remote agent (stdlib, Linux & Windows)
+│   ├── agent.py               # Python 3.6+ remote agent (stdlib, Linux & Windows)
 │   ├── agent.mjs              # Node.js 14+ remote agent (built-in modules, Linux & Windows)
 │   ├── agent.sh               # Linux POSIX /bin/sh + curl/wget fallback agent
 │   └── agent.ps1              # Windows pure PowerShell 5.1/7 zero-dependency fallback agent

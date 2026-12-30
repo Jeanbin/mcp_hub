@@ -13,7 +13,7 @@ D:\tools\mcp_hub\
 ├── agents/
 │   ├── join.sh                # Linux 一键接入入口脚本（自动选 python3/node/sh）
 │   ├── join.ps1               # Windows 一键接入入口脚本（自动选 python/node/powershell）
-│   ├── agent.py               # Python 3.7+ 远程 Agent（标准库，支持 Linux/Windows）
+│   ├── agent.py               # Python 3.6+ 远程 Agent（标准库，支持 Linux/Windows）
 │   ├── agent.mjs              # Node.js 14+ 远程 Agent（内置模块，支持 Linux/Windows）
 │   ├── agent.sh               # Linux POSIX /bin/sh + curl/wget 兜底 Agent
 │   └── agent.ps1              # Windows 纯 PowerShell 5.1/7 零依赖兜底 Agent

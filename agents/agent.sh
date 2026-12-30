@@ -1,5 +1,5 @@
 #!/bin/sh
-# Zero-dependency POSIX sh fallback agent using curl, wget, nc, or bash /dev/tcp + base64 (?proto=line)
+# Zero-dependency POSIX sh fallback agent using curl or wget + base64 (?proto=line)
 
 HUB=""
 CODE=""
@@ -42,8 +42,7 @@ trap on_signal INT TERM
 trap cleanup EXIT
 
 TMP_DIR="${WORKDIR:-/tmp/ops-agent-$$}"
-mkdir -p "$TMP_DIR"
-chmod 700 "$TMP_DIR" 2>/dev/null || true
+(umask 077 && mkdir -p "$TMP_DIR")
 HTTP_ERR_FILE="${TMP_DIR}/http_err.txt"
 
 HTTP_TOOL=""
@@ -71,31 +70,8 @@ elif command -v wget >/dev/null 2>&1; then
 fi
 
 if [ -z "$HTTP_TOOL" ]; then
-  case "$HUB" in
-    http://*)
-      if command -v bash >/dev/null 2>&1; then
-        _bt=$(bash -c 'exec 3<>/dev/tcp/127.0.0.1/0' 2>&1 || true)
-        case "$_bt" in
-          *"No such file or directory"*) ;;
-          *) HTTP_TOOL="bash-tcp" ;;
-        esac
-      fi
-      if [ -z "$HTTP_TOOL" ] && command -v nc >/dev/null 2>&1; then
-        HTTP_TOOL="nc"
-      fi
-      ;;
-  esac
-fi
-
-if [ -z "$HTTP_TOOL" ]; then
   echo "REGISTER_FAILED status=000 error=no supported HTTP POST client (curl missing; wget lacks --post-file/--post-data or --header)" >&2
   exit 1
-fi
-
-NC_HAS_W=0
-if [ "$HTTP_TOOL" = "nc" ]; then
-  _nh=$(nc --help 2>&1 || true)
-  case "$_nh" in *"-w "*|*"-w	"*|*"[-w"*|*"-w]"*) NC_HAS_W=1 ;; esac
 fi
 
 TIMEOUT_MODE="none"
@@ -186,89 +162,7 @@ http_req() {
     return
   fi
 
-  # Raw HTTP/1.0 fallback via nc or bash /dev/tcp (http:// only)
-  _no_scheme="${_url#http://}"
-  _host_port="${_no_scheme%%/*}"
-  if [ "$_host_port" = "$_no_scheme" ]; then
-    _path="/"
-  else
-    _path="/${_no_scheme#*/}"
-  fi
-  case "$_host_port" in
-    *:*)
-      _host="${_host_port%%:*}"
-      _port="${_host_port##*:}"
-      ;;
-    *)
-      _host="$_host_port"
-      _port="80"
-      ;;
-  esac
-
-  _req_file="${TMP_DIR}/raw_req.txt"
-  _raw_resp="${TMP_DIR}/raw_resp.txt"
-  : > "$_raw_resp"
-  {
-    printf '%s %s HTTP/1.0\r\n' "$_method" "$_path"
-    printf 'Host: %s\r\n' "$_host_port"
-    printf 'User-Agent: ops-agent/1.0\r\n'
-    printf 'Connection: close\r\n'
-    [ -n "$_tok" ] && printf 'Authorization: Bearer %s\r\n' "$_tok"
-    if [ "$_method" = "POST" ] && [ -n "$_body" ] && [ -f "$_body" ]; then
-      _clen=$(wc -c < "$_body" | tr -d ' ')
-      printf 'Content-Type: text/plain; charset=utf-8\r\n'
-      printf 'Content-Length: %s\r\n' "${_clen:-0}"
-      printf '\r\n'
-      cat "$_body"
-    else
-      printf '\r\n'
-    fi
-  } > "$_req_file"
-
-  if [ "$HTTP_TOOL" = "nc" ]; then
-    _fifo="${TMP_DIR}/nc_in.fifo"
-    rm -f "$_fifo"
-    if command -v mkfifo >/dev/null 2>&1 && mkfifo "$_fifo" 2>/dev/null; then
-      (cat "$_req_file"; exec sleep "$_to") >"$_fifo" 2>/dev/null &
-      _feed_pid=$!
-      if [ "$NC_HAS_W" = "1" ]; then
-        nc -w "$_to" "$_host" "$_port" <"$_fifo" >"$_raw_resp" 2>"$HTTP_ERR_FILE" || true
-      else
-        nc "$_host" "$_port" <"$_fifo" >"$_raw_resp" 2>"$HTTP_ERR_FILE" || true
-      fi
-      kill "$_feed_pid" 2>/dev/null || true
-      wait "$_feed_pid" 2>/dev/null || true
-      rm -f "$_fifo"
-    else
-      if [ "$NC_HAS_W" = "1" ]; then
-        (cat "$_req_file"; sleep 3) | nc -w "$_to" "$_host" "$_port" >"$_raw_resp" 2>"$HTTP_ERR_FILE" || true
-      else
-        (cat "$_req_file"; sleep 3) | nc "$_host" "$_port" >"$_raw_resp" 2>"$HTTP_ERR_FILE" || true
-      fi
-    fi
-  else
-    case "$TIMEOUT_MODE" in
-      gnu) timeout "$_to" bash -c 'exec 3<>"/dev/tcp/$1/$2" && cat "$3" >&3 && cat <&3 > "$4"; exec 3<&- 3>&-' _ "$_host" "$_port" "$_req_file" "$_raw_resp" 2>"$HTTP_ERR_FILE" || true ;;
-      busybox-t) timeout -t "$_to" bash -c 'exec 3<>"/dev/tcp/$1/$2" && cat "$3" >&3 && cat <&3 > "$4"; exec 3<&- 3>&-' _ "$_host" "$_port" "$_req_file" "$_raw_resp" 2>"$HTTP_ERR_FILE" || true ;;
-      *) bash -c 'exec 3<>"/dev/tcp/$1/$2" && cat "$3" >&3 && cat <&3 > "$4"; exec 3<&- 3>&-' _ "$_host" "$_port" "$_req_file" "$_raw_resp" 2>"$HTTP_ERR_FILE" || true ;;
-    esac
-  fi
-
-  _code=$(awk 'NR==1 && $1 ~ /^HTTP\/[0-9]+\.[0-9]+$/ && $2 ~ /^[0-9][0-9][0-9]$/ { print $2; exit }' "$_raw_resp" 2>/dev/null || true)
-  if [ -z "$_code" ] && [ ! -s "$HTTP_ERR_FILE" ]; then
-    if [ -s "$_raw_resp" ]; then
-      head -n 1 "$_raw_resp" > "$HTTP_ERR_FILE" 2>/dev/null || true
-    else
-      printf 'empty response from %s:%s\n' "$_host" "$_port" > "$HTTP_ERR_FILE"
-    fi
-  fi
-  awk 'BEGIN{in_body=0} {
-    sub(/\r$/, "")
-    if (in_body) { print; next }
-    if ($0 == "") { in_body=1 }
-  }' "$_raw_resp" > "$_out" 2>/dev/null || true
-  [ -z "$_code" ] && _code="000"
-  printf '%s' "$_code"
+  printf '000'
 }
 
 run_cmd_script() {
@@ -572,14 +466,6 @@ EOF
           EXIT_CODE=1
           ERR_MSG="download failed with HTTP ${DL_CODE}"
         else
-          # For raw nc/dev-tcp fallback, re-extract exact binary tail if SIZE_BYTES is known
-          if [ "$HTTP_TOOL" != "curl" ] && [ "$HTTP_TOOL" != "wget" ] && [ -n "$EXP_SIZE" ] && [ -f "${TMP_DIR}/raw_resp.txt" ]; then
-            if [ "$EXP_SIZE" -eq 0 ] 2>/dev/null; then
-              : > "$TMP_DEST"
-            else
-              tail -c "$EXP_SIZE" "${TMP_DIR}/raw_resp.txt" > "$TMP_DEST" 2>/dev/null || true
-            fi
-          fi
           VERIFY_OK=1
           if [ -n "$EXP_SHA" ]; then
             ACT_SHA=""

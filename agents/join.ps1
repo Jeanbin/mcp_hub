@@ -83,7 +83,7 @@ function Find-PythonRuntime {
         @{ Cmd = "python3"; PrefixArgs = @() },
         @{ Cmd = "py"; PrefixArgs = @("-3") }
     )
-    $probeExpr = "import sys; print('OPS_PY_OK') if sys.version_info >= (3, 7) else sys.exit(1)"
+    $probeExpr = "import sys; print('OPS_PY_OK') if sys.version_info >= (3, 6) else sys.exit(1)"
     foreach ($c in $candidates) {
         $found = Get-Command $c.Cmd -ErrorAction SilentlyContinue
         if (-not $found -or -not $found.Source) { continue }
@@ -193,7 +193,7 @@ if ($reqRuntime -eq "auto" -or $reqRuntime -eq "python") {
         $runnerPath = $pyRt.FilePath
         $prefixArgs = $pyRt.PrefixArgs
     } elseif ($reqRuntime -eq "python") {
-        [Console]::Error.WriteLine("[ops-agent] Error: python (>= 3.7) runtime requested but not found.")
+        [Console]::Error.WriteLine("[ops-agent] Error: python (>= 3.6) runtime requested but not found.")
         Remove-Item -LiteralPath $workdir -Recurse -Force -ErrorAction SilentlyContinue
         exit 1
     }
